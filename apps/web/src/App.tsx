@@ -120,6 +120,7 @@ export function App() {
 
   // Control Plane filters & Dry-Run Policy Simulator
   const [policySearch, setPolicySearch] = useState('');
+  const [sidebarSearch, setSidebarSearch] = useState('');
   const [nobodyWatchingOnly, setNobodyWatchingOnly] = useState(false);
   const [simBotId, setSimBotId] = useState('bot_deal_desk');
   const [simCapability, setSimCapability] = useState('workspace_write');
@@ -135,6 +136,51 @@ export function App() {
   function selectTab(next: NavTab) {
     setTab(next);
     setDrawerOpen(false);
+  }
+
+  function selectCoworker(bot: Bot) {
+    if (!state) return;
+    const direct = state.channels.find((c) => c.kind !== 'group_multi_bot' && c.botIds.includes(bot.id));
+    const fallback = state.channels.find((c) => c.botIds.includes(bot.id));
+    if (direct) setActiveChannelId(direct.id);
+    else if (fallback) setActiveChannelId(fallback.id);
+    setTab('workspace');
+    setMobilePane('chat');
+    setDrawerOpen(false);
+  }
+
+  function renderBotIcon(slug: string) {
+    if (slug.includes('secops')) {
+      return (
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        </svg>
+      );
+    }
+    if (slug.includes('release')) {
+      return (
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z" />
+          <path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z" />
+        </svg>
+      );
+    }
+    if (slug.includes('helpdesk') || slug.includes('it')) {
+      return (
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+          <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+        </svg>
+      );
+    }
+    return (
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="3" y="8" width="18" height="12" rx="3" />
+        <path d="M12 2v6" />
+        <circle cx="9" cy="14" r="1.2" fill="currentColor" />
+        <circle cx="15" cy="14" r="1.2" fill="currentColor" />
+      </svg>
+    );
   }
 
   async function handleInstallClick() {
@@ -458,10 +504,15 @@ export function App() {
       {/* Left Navigation Sidebar (Desktop permanent / Mobile slide-over drawer) */}
       <aside className={`sidebar ${drawerOpen ? 'drawer-open' : ''}`}>
         <div className="brand-row">
-          <div className="brand-mark">GB</div>
+          <div className="brand-mark" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+          </div>
           <div>
-            <div className="brand-title">Grantbound Workforce</div>
-            <div className="brand-sub">Sovereign · Zero Telemetry</div>
+            <div className="brand-title">Grantbound</div>
+            <div className="brand-sub">Workforce · Sovereign</div>
           </div>
           <button
             className="sidebar-close-btn"
@@ -472,8 +523,8 @@ export function App() {
           </button>
         </div>
 
-        <div>
-          <div className="sidebar-label">Active Principal (Multiplayer)</div>
+        <div className="principal-pill">
+          <span className="bot-status-dot online" />
           <select
             aria-label="Active Principal"
             className="principal-select"
@@ -488,14 +539,71 @@ export function App() {
           </select>
         </div>
 
+        <div className="sidebar-search-wrap">
+          <input
+            type="text"
+            className="sidebar-search"
+            placeholder="Search workspace..."
+            aria-label="Search coworkers and channels"
+            value={sidebarSearch}
+            onChange={(e) => setSidebarSearch(e.target.value)}
+          />
+          <span className="sidebar-search-kbd">⌘K</span>
+        </div>
+
+        <div>
+          <div className="sidebar-label">AI Coworkers</div>
+          {state.bots
+            .filter((b) => b.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase()))
+            .map((b) => {
+              const isSelected = tab === 'workspace' && activeChannel?.botIds[0] === b.id && activeChannel?.kind !== 'group_multi_bot';
+              return (
+                <div key={b.id} className={`coworker-item ${isSelected ? 'active' : ''}`}>
+                  <button
+                    type="button"
+                    className="coworker-select-btn"
+                    onClick={() => selectCoworker(b)}
+                  >
+                    <span className="coworker-ico">{renderBotIcon(b.slug)}</span>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{b.name}</span>
+                    <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`kill-btn ${b.frozen ? 'resume' : ''}`}
+                    onClick={() => void toggleKill(b)}
+                    title={b.frozen ? `Resume ${b.name}` : `Kill Switch: freeze ${b.name}`}
+                  >
+                    {b.frozen ? 'Resume' : 'Kill'}
+                  </button>
+                </div>
+              );
+            })}
+        </div>
+
+        <div>
+          <div className="sidebar-label">Channels</div>
+          {state.channels
+            .filter((ch) => ch.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase()))
+            .map((ch) => {
+              const guarded = state.channelGuardrails.some((g) => g.channelId === ch.id && g.armed);
+              return (
+                <button
+                  key={ch.id}
+                  className={`channel-btn ${ch.id === activeChannelId && tab === 'workspace' ? 'active' : ''}`}
+                  onClick={() => { setActiveChannelId(ch.id); setTab('workspace'); setMobilePane('chat'); setDrawerOpen(false); }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name}</span>
+                  {guarded && <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }}>P50</span>}
+                </button>
+              );
+            })}
+        </div>
+
         <nav className="nav-stack" aria-label="Primary Navigation">
-          <div className="sidebar-label">Platform</div>
-          <button className={`nav-item ${tab === 'workspace' ? 'active' : ''}`} onClick={() => selectTab('workspace')}>
-            <span>Coworker Workspace</span>
-            {pendingApprovals.length > 0 && <span className="nav-badge">{pendingApprovals.length}</span>}
-          </button>
+          <div className="sidebar-label">Navigation</div>
           <button className={`nav-item ${tab === 'control-plane' ? 'active' : ''}`} onClick={() => selectTab('control-plane')}>
-            <span>Security Control Plane</span>
+            <span>Policies &amp; Control Plane</span>
           </button>
           <button className={`nav-item ${tab === 'routines' ? 'active' : ''}`} onClick={() => selectTab('routines')}>
             <span>Routines &amp; Memory</span>
@@ -509,41 +617,6 @@ export function App() {
             {pendingApprovals.length > 0 && <span className="nav-badge">{pendingApprovals.length}</span>}
           </button>
         </nav>
-
-        <div>
-          <div className="sidebar-label">Channels</div>
-          {state.channels.map((ch) => {
-            const guarded = state.channelGuardrails.some((g) => g.channelId === ch.id && g.armed);
-            return (
-              <button
-                key={ch.id}
-                className={`channel-btn ${ch.id === activeChannelId && tab === 'workspace' ? 'active' : ''}`}
-                onClick={() => { setActiveChannelId(ch.id); setTab('workspace'); setMobilePane('chat'); setDrawerOpen(false); }}
-              >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name}</span>
-                {guarded && <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }}>P50</span>}
-              </button>
-            );
-          })}
-        </div>
-
-        <div>
-          <div className="sidebar-label">AI Coworkers &amp; Kill Switch</div>
-          {state.bots.map((b) => (
-            <div key={b.id} className="bot-row">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.name}</span>
-              </div>
-              <button
-                className={`kill-btn ${b.frozen ? 'resume' : ''}`}
-                onClick={() => void toggleKill(b)}
-              >
-                {b.frozen ? 'Resume' : 'Kill'}
-              </button>
-            </div>
-          ))}
-        </div>
 
         <div className="sidebar-footer">
           {pwa.isInstalled ? (
@@ -656,13 +729,16 @@ export function App() {
                           </div>
                         ))}
                       </div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button className="btn btn-primary" onClick={() => void resolveApproval(ap, 'approve')}>
-                          Approve Action (HMAC-Bound)
-                        </button>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                         <button className="btn btn-danger-outline" onClick={() => void resolveApproval(ap, 'deny')}>
                           Deny Action
                         </button>
+                        <button className="btn btn-primary" onClick={() => void resolveApproval(ap, 'approve')}>
+                          🔒 Approve Action (HMAC-Bound)
+                        </button>
+                      </div>
+                      <div style={{ marginTop: 8, fontSize: 11.5, color: '#6b7280' }}>
+                        Grantbound Sandbox: Action isolated inside bot microVM. Waiting for HMAC-bound authorization.
                       </div>
                     </div>
                   );
@@ -697,7 +773,10 @@ export function App() {
             <aside className={`computer-pane ${mobilePane === 'chat' ? 'mobile-hidden' : ''}`}>
               <header className="pane-header">
                 <div>
-                  <div className="pane-title">Live Isolated Computer</div>
+                  <div className="pane-title" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    <span className={`bot-status-dot ${activeComputer?.status === 'running' ? 'online' : 'frozen'}`} />
+                    <span>Live Isolated Computer</span>
+                  </div>
                   <div className="pane-subtitle">
                     {activeComputer
                       ? `${activeComputer.driver} · Egress: ${activeComputer.egressPolicy.mode}`
