@@ -19,6 +19,7 @@ import {
   parseBotYaml,
   type EncryptedBackupEnvelope,
 } from './backup.js';
+import { chunkTextForAgUi, type ActiveRunState, type AgUiEvent } from './agui.js';
 import { GrantboundKernel, SETUP_CAPABILITY_IDS } from './kernel.js';
 import { KillSwitchController, type KillResult } from './kill-switch.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
@@ -97,6 +98,15 @@ export class WorkforceEngine {
   readonly killSwitch: KillSwitchController;
   readonly realtime: RealtimeBus;
   readonly routines: RoutineScheduler;
+  private readonly activeRuns = new Map<string, ActiveRunState>();
+
+  listActiveRuns(): ActiveRunState[] {
+    return [...this.activeRuns.values()];
+  }
+
+  private emitAgUi(event: AgUiEvent): void {
+    this.realtime.publish(event.threadId, 'agui_event', { event });
+  }
 
   constructor(options: WorkforceEngineOptions) {
     this.orgId = options.orgId ?? 'default';
@@ -714,6 +724,7 @@ export class WorkforceEngine {
 
     const runId = `run_${randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
+    const startedAt = new Date().toISOString();
     this.killSwitch.registerRun({
       runId,
       orgId: this.orgId,
@@ -721,11 +732,38 @@ export class WorkforceEngine {
       channelId: channel.id,
       controller,
       grantIds: [],
-      startedAt: new Date().toISOString(),
+      startedAt,
     });
+    const baseAgUi = {
+      threadId: channel.id,
+      runId,
+      botId: bot.id,
+      botName: bot.name,
+      botSlug: bot.slug,
+    };
+    const setRunStep = (stepName: string) => {
+      this.activeRuns.set(runId, {
+        runId,
+        channelId: channel.id,
+        botId: bot.id,
+        botName: bot.name,
+        botSlug: bot.slug,
+        actorUserId: actor.id,
+        currentStep: stepName,
+        startedAt,
+      });
+    };
+    setRunStep('Thinking');
 
     try {
-      this.realtime.publish(channel.id, 'run_started', { runId, botId: bot.id, actorUserId: actor.id });
+      this.realtime.publish(channel.id, 'run_started', {
+        runId,
+        botId: bot.id,
+        botName: bot.name,
+        botSlug: bot.slug,
+        actorUserId: actor.id,
+      });
+      this.emitAgUi({ ...baseAgUi, type: 'RUN_STARTED', timestamp: Date.now() });
 
       const currentGuard = this.store.getChannelGuardrail(channel.id);
       let assertion: SignedRunAssertion = this.kernel.signRunAssertion({
@@ -773,6 +811,7 @@ export class WorkforceEngine {
         }
       }
 
+      this.emitAgUi({ ...baseAgUi, type: 'STEP_STARTED', stepName: 'Thinking', timestamp: Date.now() });
       const turn = await this.modelRouter.complete({
         scopeKey: `${this.orgId}:${bot.id}`,
         messages,
@@ -785,6 +824,7 @@ export class WorkforceEngine {
         },
         signal: controller.signal,
       });
+      this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Thinking', timestamp: Date.now() });
 
       let finalReplyText = turn.text;
       let pendingApproval: PendingApproval | undefined;
@@ -804,6 +844,31 @@ export class WorkforceEngine {
       if (turn.toolCalls.length > 0) {
         const approvalSummaries: string[] = [];
         for (const tc of turn.toolCalls.slice(0, 5)) {
+          const toolCallId = tc.id || `tc_${randomUUID().slice(0, 8)}`;
+          this.emitAgUi({
+            ...baseAgUi,
+            type: 'TOOL_CALL_START',
+            toolCallId,
+            toolCallName: tc.name,
+            timestamp: Date.now(),
+          });
+          this.emitAgUi({
+            ...baseAgUi,
+            type: 'TOOL_CALL_ARGS',
+            toolCallId,
+            delta: JSON.stringify(tc.arguments ?? {}),
+            timestamp: Date.now(),
+          });
+          this.emitAgUi({
+            ...baseAgUi,
+            type: 'TOOL_CALL_END',
+            toolCallId,
+            timestamp: Date.now(),
+          });
+
+          setRunStep('Checking permissions');
+          this.emitAgUi({ ...baseAgUi, type: 'STEP_STARTED', stepName: 'Checking permissions', timestamp: Date.now() });
+
           const execContext = this.kernel.buildExecutionContext(assertion, sandboxScope);
           const capResource = this.kernel.gb.getResource(tc.name);
           const decision = await this.kernel.gb.authorize({
@@ -816,6 +881,28 @@ export class WorkforceEngine {
           });
 
           if (decision.effect === 'deny') {
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'CUSTOM',
+              name: 'grantbound.policy_check',
+              value: {
+                capability: tc.name,
+                effect: 'deny',
+                requiresApproval: false,
+                guardrailTriggered: assertion.externalInputGuardrail,
+                reasonCode: decision.reasonCode,
+              },
+              timestamp: Date.now(),
+            });
+            this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Checking permissions', timestamp: Date.now() });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_RESULT',
+              toolCallId,
+              role: 'tool',
+              content: `Denied by policy (${decision.reasonCode})`,
+              timestamp: Date.now(),
+            });
             this.store.appendAuditEvent({
               orgId: this.orgId,
               channelId: channel.id,
@@ -846,6 +933,20 @@ export class WorkforceEngine {
             capConfirmation !== 'none' ||
             prepared.obligations.some((o) => o.type === 'require_confirmation' || o.type === 'human_review');
 
+          this.emitAgUi({
+            ...baseAgUi,
+            type: 'CUSTOM',
+            name: 'grantbound.policy_check',
+            value: {
+              capability: tc.name,
+              effect: 'allow',
+              requiresApproval: needsConfirmation,
+              guardrailTriggered: assertion.externalInputGuardrail,
+            },
+            timestamp: Date.now(),
+          });
+          this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Checking permissions', timestamp: Date.now() });
+
           if (needsConfirmation) {
             // If unattended routine + external-input guardrail armed -> halt & quarantine
             if (initiatorKind !== 'person' && assertion.externalInputGuardrail) {
@@ -860,6 +961,14 @@ export class WorkforceEngine {
                 capability: tc.name,
                 decision: 'denied',
                 summary: `Unattended ${initiatorKind} halted by Priority-50 External-Input Guardrail`,
+              });
+              this.emitAgUi({
+                ...baseAgUi,
+                type: 'TOOL_CALL_RESULT',
+                toolCallId,
+                role: 'tool',
+                content: 'Halted unattended task due to external-input safety guardrail',
+                timestamp: Date.now(),
               });
               finalReplyText = `Halted unattended ${initiatorKind}: Priority-50 External-Input Guardrail blocked "${tc.name}".`;
             } else {
@@ -921,13 +1030,49 @@ export class WorkforceEngine {
                 summary: `${friendlyCap} — waiting for approval`,
               });
               this.realtime.publish(channel.id, 'approval_required', { approval });
-              approvalSummaries.push(`• ${friendlyCap}`);
+              this.emitAgUi({
+                ...baseAgUi,
+                type: 'CUSTOM',
+                name: 'grantbound.approval_required',
+                value: { approval },
+                timestamp: Date.now(),
+              });
+              this.emitAgUi({
+                ...baseAgUi,
+                type: 'TOOL_CALL_RESULT',
+                toolCallId,
+                role: 'tool',
+                content: `Waiting for approval: ${friendlyCap}`,
+                timestamp: Date.now(),
+              });
+              approvalSummaries.push(`- ${friendlyCap}`);
             }
           } else {
             // Safe to execute directly through Grantbound
+            setRunStep(`Running ${tc.name.replace(/_/g, ' ')}`);
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'STEP_STARTED',
+              stepName: `Running ${tc.name.replace(/_/g, ' ')}`,
+              timestamp: Date.now(),
+            });
             const receipt = await this.kernel.gb.execute({
               ...prepared.request,
               signal: controller.signal,
+            });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'STEP_FINISHED',
+              stepName: `Running ${tc.name.replace(/_/g, ' ')}`,
+              timestamp: Date.now(),
+            });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_RESULT',
+              toolCallId,
+              role: 'tool',
+              content: JSON.stringify(receipt.resultSummary ?? {}),
+              timestamp: Date.now(),
             });
 
             // Check if reading untrusted external content -> arm Priority-50 External-Input Guardrail (persisted!)
@@ -970,6 +1115,8 @@ export class WorkforceEngine {
               this.realtime.publish(channel.id, 'computer_updated', { botId: bot.id, scopeKey: sandboxScope });
             }
 
+            setRunStep('Writing response');
+            this.emitAgUi({ ...baseAgUi, type: 'STEP_STARTED', stepName: 'Writing response', timestamp: Date.now() });
             const followUp = await this.modelRouter.complete({
               scopeKey: `${this.orgId}:${bot.id}`,
               messages: [
@@ -980,17 +1127,43 @@ export class WorkforceEngine {
               preferredEndpointId: bot.modelEndpointId,
               signal: controller.signal,
             });
+            this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Writing response', timestamp: Date.now() });
             finalReplyText = followUp.text;
           }
         }
         if (approvalSummaries.length > 0) {
-          const summaryBlock = `Ready for your approval below:\n${approvalSummaries.join('\n')}`;
+          const summaryBlock = `**Ready for your approval below:**\n${approvalSummaries.join('\n')}`;
           finalReplyText = turn.text ? `${turn.text}\n\n${summaryBlock}` : summaryBlock;
         }
       }
 
+      const replyId = `msg_${randomUUID().slice(0, 8)}`;
+      setRunStep('Writing response');
+      this.emitAgUi({
+        ...baseAgUi,
+        type: 'TEXT_MESSAGE_START',
+        messageId: replyId,
+        role: 'assistant',
+        timestamp: Date.now(),
+      });
+      for (const chunk of chunkTextForAgUi(finalReplyText)) {
+        this.emitAgUi({
+          ...baseAgUi,
+          type: 'TEXT_MESSAGE_CONTENT',
+          messageId: replyId,
+          delta: chunk,
+          timestamp: Date.now(),
+        });
+      }
+      this.emitAgUi({
+        ...baseAgUi,
+        type: 'TEXT_MESSAGE_END',
+        messageId: replyId,
+        timestamp: Date.now(),
+      });
+
       const reply: ChannelMessage = {
-        id: `msg_${randomUUID().slice(0, 8)}`,
+        id: replyId,
         orgId: this.orgId,
         channelId: channel.id,
         authorId: bot.id,
@@ -1002,9 +1175,24 @@ export class WorkforceEngine {
       };
       this.store.appendMessage(reply);
       this.realtime.publish(channel.id, 'message_created', { message: reply });
+      this.emitAgUi({
+        ...baseAgUi,
+        type: 'RUN_FINISHED',
+        result: { messageId: reply.id, pendingApprovalId: pendingApproval?.requestId },
+        timestamp: Date.now(),
+      });
       this.realtime.publish(channel.id, 'run_completed', { runId, botId: bot.id });
       return { reply, pendingApproval };
+    } catch (err) {
+      this.emitAgUi({
+        ...baseAgUi,
+        type: 'RUN_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+        timestamp: Date.now(),
+      });
+      throw err;
     } finally {
+      this.activeRuns.delete(runId);
       this.killSwitch.completeRun(runId);
     }
   }

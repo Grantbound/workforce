@@ -181,7 +181,8 @@ export interface WorkforceEvent {
     | 'memory_proposed'
     | 'computer_updated'
     | 'checkpoint_reverted'
-    | 'audit_logged';
+    | 'audit_logged'
+    | 'agui_event';
   payload: Record<string, unknown>;
   at: string;
 }

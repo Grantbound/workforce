@@ -11,3 +11,5 @@ coverage/
 .terraform/
 *.tfstate
 *.tfstate.backup
+test-results/
+playwright-report/

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import './styles.css';
+import { MarkdownText } from './MarkdownText';
 import { ModelProviderForm, SetupWizard, type ProviderDraft } from './SetupWizard';
 import { usePwa } from './usePwa';
 import {
@@ -209,6 +210,43 @@ interface ChannelGuardrail {
   armedAt: string;
 }
 
+interface ActiveRunState {
+  runId: string;
+  channelId: string;
+  botId: string;
+  botName: string;
+  botSlug: string;
+  actorUserId: string;
+  currentStep: string;
+  startedAt: string;
+}
+
+interface LiveAgUiRun {
+  runId: string;
+  channelId: string;
+  botId: string;
+  botName: string;
+  botSlug: string;
+  currentStep: string;
+  completedSteps: string[];
+  streamingText: string;
+}
+
+interface AgUiWireEvent {
+  type: string;
+  threadId: string;
+  runId: string;
+  botId?: string;
+  botName?: string;
+  botSlug?: string;
+  stepName?: string;
+  toolCallName?: string;
+  delta?: string;
+  name?: string;
+  value?: Record<string, unknown>;
+  message?: string;
+}
+
 interface WorkspaceState {
   orgId: string;
   activeUser?: User;
@@ -232,6 +270,91 @@ interface WorkspaceState {
   dlpStats: { totalRedactions: number; rulesCount: number };
   usage: Record<string, UsageRec>;
   pushSubscribersCount: number;
+  activeRuns?: ActiveRunState[];
+}
+
+const BOT_ACCENTS = ['#4f46e5', '#059669', '#0284c7', '#7c3aed', '#d97706', '#e11d48', '#0d9488'];
+
+function getBotAccent(slug: string): string {
+  if (slug.includes('architect')) return '#4f46e5';
+  if (slug.includes('deal')) return '#059669';
+  if (slug.includes('secops')) return '#d97706';
+  if (slug.includes('release')) return '#0284c7';
+  if (slug.includes('finance')) return '#0d9488';
+  if (slug.includes('helpdesk') || slug.includes('support') || slug.includes('it')) return '#7c3aed';
+  let hash = 0;
+  for (let i = 0; i < slug.length; i++) hash = (hash * 31 + slug.charCodeAt(i)) >>> 0;
+  return BOT_ACCENTS[hash % BOT_ACCENTS.length]!;
+}
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
+  return `${parts[0]![0] ?? ''}${parts[parts.length - 1]![0] ?? ''}`.toUpperCase();
+}
+
+function renderBotIconSvg(slug: string, size = 15) {
+  if (slug.includes('architect')) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z" />
+      </svg>
+    );
+  }
+  if (slug.includes('secops')) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+      </svg>
+    );
+  }
+  if (slug.includes('release')) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z" />
+        <path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z" />
+      </svg>
+    );
+  }
+  if (slug.includes('deal') || slug.includes('sales') || slug.includes('finance')) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="2" y="7" width="20" height="14" rx="2" />
+        <path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2" />
+      </svg>
+    );
+  }
+  if (slug.includes('helpdesk') || slug.includes('support') || slug.includes('it')) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+        <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+      </svg>
+    );
+  }
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="8" width="18" height="12" rx="3" />
+      <path d="M12 2v6" />
+      <circle cx="9" cy="14" r="1.2" fill="currentColor" />
+      <circle cx="15" cy="14" r="1.2" fill="currentColor" />
+    </svg>
+  );
+}
+
+function BotAvatar(props: { slug: string; name?: string; size?: 'sm' | 'md'; pulse?: boolean }) {
+  const { slug, name, size = 'md', pulse = false } = props;
+  return (
+    <span
+      className={`msg-avatar ${size === 'sm' ? 'sm' : ''} ${pulse ? 'working-pulse' : ''}`}
+      style={{ background: getBotAccent(slug) }}
+      title={name}
+      aria-hidden="true"
+    >
+      {renderBotIconSvg(slug, size === 'sm' ? 14 : 16)}
+    </span>
+  );
 }
 
 type NavTab = 'workspace' | 'approvals' | 'apps' | 'automations' | 'activity' | 'settings';
@@ -264,11 +387,12 @@ function readComputerDefaultPref(): boolean {
 function ApprovalCard(props: {
   approval: Approval;
   botName?: string;
+  botSlug?: string;
   channelName?: string;
   busy: boolean;
   onResolve: (decision: 'approve' | 'deny') => void;
 }) {
-  const { approval, botName, channelName, busy, onResolve } = props;
+  const { approval, botName, botSlug, channelName, busy, onResolve } = props;
   const title = formatApprovalTitle(approval.capability, approval.input);
   const fields = formatApprovalFields(approval.input);
   const meta = getCapabilityMeta(approval.capability);
@@ -276,15 +400,18 @@ function ApprovalCard(props: {
   return (
     <div className="approval-card">
       <div className="approval-head">
-        <div>
-          <div style={{ display: 'flex', gap: 6, marginBottom: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <span className={`pill ${approval.guardrailTriggered ? 'pill-amber' : 'pill-blue'}`}>
-              {approval.guardrailTriggered ? 'Extra Review Required' : 'Approval Needed'}
-            </span>
-            {botName && <span className="pill pill-slate">{botName}</span>}
-            {channelName && <span className="pill pill-slate">{channelName}</span>}
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+          {botSlug && <BotAvatar slug={botSlug} name={botName} size="sm" />}
+          <div>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className={`pill ${approval.guardrailTriggered ? 'pill-amber' : 'pill-blue'}`}>
+                {approval.guardrailTriggered ? 'Extra Review Required' : 'Approval Needed'}
+              </span>
+              {botName && <span className="pill pill-slate">{botName}</span>}
+              {channelName && <span className="pill pill-slate">{channelName}</span>}
+            </div>
+            <div className="approval-title">{title}</div>
           </div>
-          <div className="approval-title">{title}</div>
         </div>
       </div>
 
@@ -331,7 +458,11 @@ export function App() {
   const [state, setState] = useState<WorkspaceState | null>(null);
   const [userId, setUserId] = useState<string>('');
   const [activeChannelId, setActiveChannelId] = useState<string>('');
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messagesByChannel, setMessagesByChannel] = useState<Record<string, Message[]>>({});
+  const [liveRunsByChannel, setLiveRunsByChannel] = useState<Record<string, LiveAgUiRun>>({});
+  const [sendingChannels, setSendingChannels] = useState<Record<string, boolean>>({});
+  const activeChannelIdRef = useRef<string>('');
+  const userIdRef = useRef<string>('');
   const [draft, setDraft] = useState('');
   const [tab, setTab] = useState<NavTab>(() => readInitialTab());
   const [settingsTab, setSettingsTab] = useState<SettingsSubTab>('preferences');
@@ -345,6 +476,14 @@ export function App() {
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    activeChannelIdRef.current = activeChannelId;
+  }, [activeChannelId]);
+
+  useEffect(() => {
+    userIdRef.current = userId;
+  }, [userId]);
 
   // Creation Modals
   const [createBotOpen, setCreateBotOpen] = useState(false);
@@ -433,40 +572,6 @@ export function App() {
     notify(next ? 'Coworker Computer panel will stay open by default.' : 'Coworker Computer panel will stay hidden by default.');
   }
 
-  function renderBotIcon(slug: string) {
-    if (slug.includes('secops')) {
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-        </svg>
-      );
-    }
-    if (slug.includes('release')) {
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z" />
-          <path d="M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z" />
-        </svg>
-      );
-    }
-    if (slug.includes('helpdesk') || slug.includes('it')) {
-      return (
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
-          <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
-        </svg>
-      );
-    }
-    return (
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-        <rect x="3" y="8" width="18" height="12" rx="3" />
-        <path d="M12 2v6" />
-        <circle cx="9" cy="14" r="1.2" fill="currentColor" />
-        <circle cx="15" cy="14" r="1.2" fill="currentColor" />
-      </svg>
-    );
-  }
-
   async function handleInstallClick() {
     if (pwa.canPromptInstall) {
       const outcome = await pwa.triggerInstall();
@@ -485,6 +590,26 @@ export function App() {
       if (!res.ok) return;
       const data = (await res.json()) as WorkspaceState;
       setState(data);
+      if (Array.isArray(data.activeRuns) && data.activeRuns.length > 0) {
+        setLiveRunsByChannel((prev) => {
+          const next = { ...prev };
+          for (const run of data.activeRuns ?? []) {
+            if (!next[run.channelId]) {
+              next[run.channelId] = {
+                runId: run.runId,
+                channelId: run.channelId,
+                botId: run.botId,
+                botName: run.botName,
+                botSlug: run.botSlug,
+                currentStep: run.currentStep,
+                completedSteps: [],
+                streamingText: '',
+              };
+            }
+          }
+          return next;
+        });
+      }
       if (data.activeUser) {
         if (data.activeUser.id !== uid) setUserId(data.activeUser.id);
         setPrefName(data.activeUser.displayName);
@@ -805,13 +930,135 @@ export function App() {
     }
   }
 
+  function applyAgUiEvent(ev: AgUiWireEvent) {
+    const cid = ev.threadId;
+    if (!cid) return;
+    if (ev.type === 'RUN_STARTED') {
+      setLiveRunsByChannel((prev) => ({
+        ...prev,
+        [cid]: {
+          runId: ev.runId,
+          channelId: cid,
+          botId: ev.botId ?? prev[cid]?.botId ?? '',
+          botName: ev.botName ?? prev[cid]?.botName ?? 'Coworker',
+          botSlug: ev.botSlug ?? prev[cid]?.botSlug ?? 'coworker',
+          currentStep: 'Thinking',
+          completedSteps: [],
+          streamingText: '',
+        },
+      }));
+      return;
+    }
+    if (ev.type === 'STEP_STARTED' && ev.stepName) {
+      setLiveRunsByChannel((prev) => {
+        const cur = prev[cid];
+        return {
+          ...prev,
+          [cid]: {
+            runId: ev.runId,
+            channelId: cid,
+            botId: ev.botId ?? cur?.botId ?? '',
+            botName: ev.botName ?? cur?.botName ?? 'Coworker',
+            botSlug: ev.botSlug ?? cur?.botSlug ?? 'coworker',
+            currentStep: ev.stepName!,
+            completedSteps: cur?.completedSteps ?? [],
+            streamingText: cur?.streamingText ?? '',
+          },
+        };
+      });
+      return;
+    }
+    if (ev.type === 'STEP_FINISHED' && ev.stepName) {
+      setLiveRunsByChannel((prev) => {
+        const cur = prev[cid];
+        if (!cur) return prev;
+        const doneLabel = ev.stepName!;
+        const completedSteps = cur.completedSteps.includes(doneLabel)
+          ? cur.completedSteps
+          : [...cur.completedSteps, doneLabel];
+        return { ...prev, [cid]: { ...cur, completedSteps } };
+      });
+      return;
+    }
+    if (ev.type === 'TOOL_CALL_START' && ev.toolCallName) {
+      const friendly = getCapabilityMeta(ev.toolCallName).shortLabel;
+      setLiveRunsByChannel((prev) => {
+        const cur = prev[cid];
+        if (!cur) return prev;
+        return { ...prev, [cid]: { ...cur, currentStep: `Preparing: ${friendly}` } };
+      });
+      return;
+    }
+    if (ev.type === 'CUSTOM' && ev.name === 'grantbound.policy_check' && ev.value) {
+      const requiresApproval = Boolean(ev.value.requiresApproval);
+      const effect = String(ev.value.effect ?? 'allow');
+      const label =
+        effect === 'deny'
+          ? 'Blocked by safety rules'
+          : requiresApproval
+            ? 'Prepared approval card'
+            : 'Safety check passed';
+      setLiveRunsByChannel((prev) => {
+        const cur = prev[cid];
+        if (!cur) return prev;
+        const completedSteps = cur.completedSteps.includes(label)
+          ? cur.completedSteps
+          : [...cur.completedSteps, label];
+        return { ...prev, [cid]: { ...cur, completedSteps } };
+      });
+      return;
+    }
+    if (ev.type === 'TEXT_MESSAGE_CONTENT' && ev.delta) {
+      setLiveRunsByChannel((prev) => {
+        const cur = prev[cid];
+        if (!cur) {
+          return {
+            ...prev,
+            [cid]: {
+              runId: ev.runId,
+              channelId: cid,
+              botId: ev.botId ?? '',
+              botName: ev.botName ?? 'Coworker',
+              botSlug: ev.botSlug ?? 'coworker',
+              currentStep: 'Writing response',
+              completedSteps: [],
+              streamingText: ev.delta!,
+            },
+          };
+        }
+        return {
+          ...prev,
+          [cid]: {
+            ...cur,
+            currentStep: 'Writing response',
+            streamingText: cur.streamingText + ev.delta!,
+          },
+        };
+      });
+      return;
+    }
+    if (ev.type === 'RUN_FINISHED' || ev.type === 'RUN_ERROR') {
+      setLiveRunsByChannel((prev) => {
+        if (!prev[cid]) return prev;
+        const next = { ...prev };
+        delete next[cid];
+        return next;
+      });
+      if (ev.type === 'RUN_ERROR' && ev.message) {
+        notify(`Coworker error: ${ev.message}`);
+      }
+      void refreshMessages(cid);
+      void refreshState(userIdRef.current);
+    }
+  }
+
   async function refreshMessages(cid: string) {
     if (!cid) return;
     try {
       const res = await fetch(`/api/v1/orgs/default/channels/${cid}/messages`);
       if (!res.ok) return;
       const data = (await res.json()) as { messages: Message[] };
-      setMessages(data.messages);
+      setMessagesByChannel((prev) => ({ ...prev, [cid]: data.messages }));
     } catch {
       // Offline
     }
@@ -831,65 +1078,148 @@ export function App() {
     pwa.syncAppBadge(count);
   }, [state, pwa]);
 
+  // Single stable SSE connection — never torn down on channel switch, routes strictly by event.channelId
   useEffect(() => {
     if (!pwa.isOnline) return;
     const es = new EventSource('/api/v1/orgs/default/events?channelId=*');
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
-    const onEvent = () => {
-      void refreshState(userId);
-      if (activeChannelId) void refreshMessages(activeChannelId);
+
+    es.addEventListener('agui_event', (raw) => {
+      try {
+        const envelope = JSON.parse((raw as MessageEvent).data) as { payload?: { event?: AgUiWireEvent } };
+        if (envelope.payload?.event) {
+          applyAgUiEvent(envelope.payload.event);
+        }
+      } catch {
+        // ignore malformed event
+      }
+    });
+
+    const onWorkspaceEvent = (raw: Event) => {
+      try {
+        const envelope = JSON.parse((raw as MessageEvent).data) as { channelId?: string; type?: string };
+        const evCid = envelope.channelId;
+        void refreshState(userIdRef.current);
+        if (evCid && evCid !== '*') {
+          void refreshMessages(evCid);
+        } else if (activeChannelIdRef.current) {
+          void refreshMessages(activeChannelIdRef.current);
+        }
+      } catch {
+        void refreshState(userIdRef.current);
+      }
     };
+
     const types = [
       'message_created',
       'approval_required',
       'approval_resolved',
       'guardrail_armed',
+      'run_completed',
       'run_killed',
       'computer_updated',
       'checkpoint_reverted',
       'memory_proposed',
     ];
-    for (const t of types) es.addEventListener(t, onEvent);
+    for (const t of types) es.addEventListener(t, onWorkspaceEvent);
     return () => {
       es.close();
       setSseConnected(false);
     };
-  }, [userId, activeChannelId, pwa.isOnline]);
+  }, [pwa.isOnline]);
 
   async function send(overrideText?: string) {
     const text = (overrideText ?? draft).trim();
-    if (!text || !activeChannelId || busy) return;
+    const targetChannelId = activeChannelId;
+    if (!text || !targetChannelId || sendingChannels[targetChannelId]) return;
     if (!overrideText) setDraft('');
-    setBusy(true);
+
+    const senderId = userId;
+    const targetChan = state?.channels.find((c) => c.id === targetChannelId);
+    const targetBot = targetChan?.botIds[0] ? state?.bots.find((b) => b.id === targetChan.botIds[0]) : undefined;
+
+    setSendingChannels((prev) => ({ ...prev, [targetChannelId]: true }));
     const optimisticId = `opt_${Date.now()}`;
-    setMessages((prev) => [
+    setMessagesByChannel((prev) => ({
       ...prev,
-      {
-        id: optimisticId,
-        authorId: userId,
-        authorName: state?.activeUser?.displayName ?? 'You',
-        authorType: 'human',
-        content: text,
-        createdAt: new Date().toISOString(),
+      [targetChannelId]: [
+        ...(prev[targetChannelId] ?? []),
+        {
+          id: optimisticId,
+          authorId: senderId,
+          authorName: state?.activeUser?.displayName ?? 'You',
+          authorType: 'human',
+          content: text,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }));
+
+    // Immediately show live working progress indicator for THIS channel
+    setLiveRunsByChannel((prev) => ({
+      ...prev,
+      [targetChannelId]: {
+        runId: `pending_${Date.now()}`,
+        channelId: targetChannelId,
+        botId: targetBot?.id ?? '',
+        botName: targetBot?.name ?? 'Coworker',
+        botSlug: targetBot?.slug ?? 'coworker',
+        currentStep: 'Thinking',
+        completedSteps: [],
+        streamingText: '',
       },
-    ]);
+    }));
+
     try {
-      const res = await fetch(`/api/v1/orgs/default/channels/${activeChannelId}/messages`, {
+      const res = await fetch(`/api/v1/orgs/default/channels/${targetChannelId}/agui`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actorUserId: userId, content: text }),
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({ actorUserId: senderId, content: text }),
       });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
         notify(`Could not send message: ${err.detail ?? err.error ?? `HTTP ${res.status}`}`);
+      } else if (res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() ?? '';
+          for (const frame of frames) {
+            const dataLine = frame
+              .split('\n')
+              .find((l) => l.startsWith('data: '));
+            if (!dataLine) continue;
+            try {
+              const ev = JSON.parse(dataLine.slice(6)) as AgUiWireEvent;
+              applyAgUiEvent(ev);
+            } catch {
+              // ignore non-JSON frame
+            }
+          }
+        }
       }
-      await Promise.all([refreshMessages(activeChannelId), refreshState(userId)]);
+      await Promise.all([refreshMessages(targetChannelId), refreshState(userIdRef.current)]);
     } catch (err) {
       notify(`Send failed: ${err instanceof Error ? err.message : 'Network error'}`);
-      await refreshMessages(activeChannelId);
+      await refreshMessages(targetChannelId);
     } finally {
-      setBusy(false);
+      setSendingChannels((prev) => {
+        const next = { ...prev };
+        delete next[targetChannelId];
+        return next;
+      });
+      setLiveRunsByChannel((prev) => {
+        if (!prev[targetChannelId]) return prev;
+        const next = { ...prev };
+        delete next[targetChannelId];
+        return next;
+      });
     }
   }
 
@@ -1106,6 +1436,9 @@ export function App() {
   }
 
   const isAdmin = Boolean(state.activeUser?.roles.includes('admin'));
+  const messages = activeChannelId ? messagesByChannel[activeChannelId] ?? [] : [];
+  const activeChannelRun = activeChannelId ? liveRunsByChannel[activeChannelId] : undefined;
+  const isChannelSending = Boolean(activeChannelId && (sendingChannels[activeChannelId] || activeChannelRun));
   const groupChannels = state.channels.filter((ch) => ch.kind === 'group_multi_bot');
   const botById = new Map(state.bots.map((b) => [b.id, b]));
   const channelById = new Map(state.channels.map((c) => [c.id, c]));
@@ -1235,18 +1568,29 @@ export function App() {
           {state.bots
             .filter((b) => b.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase()))
             .map((b) => {
+              const directCh = state.channels.find((c) => c.kind !== 'group_multi_bot' && c.botIds.includes(b.id));
               const isSelected =
                 tab === 'workspace' &&
                 activeChannel?.kind !== 'group_multi_bot' &&
                 activeChannel?.botIds[0] === b.id;
+              const isWorking = Boolean(
+                (directCh && (liveRunsByChannel[directCh.id] || sendingChannels[directCh.id])) ||
+                  Object.values(liveRunsByChannel).some((r) => r.botId === b.id),
+              );
               return (
                 <div key={b.id} className={`coworker-item ${isSelected ? 'active' : ''}`}>
                   <button type="button" className="coworker-select-btn" onClick={() => selectCoworker(b)}>
-                    <span className="coworker-ico">{renderBotIcon(b.slug)}</span>
+                    <span className="coworker-ico" style={{ color: getBotAccent(b.slug) }}>
+                      {renderBotIconSvg(b.slug, 15)}
+                    </span>
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
                       {b.name}
                     </span>
-                    <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} title={b.frozen ? 'Paused' : 'Active'} />
+                    {isWorking ? (
+                      <span className="bot-status-dot working" title="Working in background…" />
+                    ) : (
+                      <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} title={b.frozen ? 'Paused' : 'Active'} />
+                    )}
                   </button>
                   <button
                     type="button"
@@ -1277,6 +1621,7 @@ export function App() {
             .map((ch) => {
               const isSelected = tab === 'workspace' && activeChannel?.kind === 'group_multi_bot' && ch.id === activeChannelId;
               const guarded = state.channelGuardrails.some((g) => g.channelId === ch.id && g.armed);
+              const chWorking = Boolean(liveRunsByChannel[ch.id] || sendingChannels[ch.id]);
               return (
                 <button
                   key={ch.id}
@@ -1289,11 +1634,14 @@ export function App() {
                   }}
                 >
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name}</span>
-                  {guarded && (
-                    <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }} title="Extra review active">
-                      Review
-                    </span>
-                  )}
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    {chWorking && <span className="bot-status-dot working" title="Coworker responding…" />}
+                    {guarded && (
+                      <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }} title="Extra review active">
+                        Review
+                      </span>
+                    )}
+                  </span>
                 </button>
               );
             })}
@@ -1399,22 +1747,30 @@ export function App() {
 
             <section className={`chat-pane ${mobilePane === 'computer' ? 'mobile-hidden' : ''}`}>
               <header className="pane-header">
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <h1 className="pane-title">{activeChatTitle}</h1>
-                    {activeChannel && (
-                      <span className={`pill ${activeChannel.kind === 'group_multi_bot' ? 'pill-blue' : 'pill-slate'}`}>
-                        {activeChannel.kind === 'group_multi_bot' ? 'Team Channel' : 'Direct Message'}
-                      </span>
-                    )}
-                    {activeDirectBot?.frozen && <span className="pill pill-red">Paused</span>}
-                  </div>
-                  <div className="pane-subtitle">
-                    {!activeChannel
-                      ? 'Choose a coworker or team channel from the sidebar'
-                      : activeChannel.kind === 'group_multi_bot'
-                        ? `${activeChannel.memberUserIds.length} ${activeChannel.memberUserIds.length === 1 ? 'person' : 'people'} · ${activeChannel.botIds.length} ${activeChannel.botIds.length === 1 ? 'coworker' : 'coworkers'}`
-                        : `Private 1-on-1 chat with ${cleanDirectChannelName(activeChannel.name)}`}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  {activeDirectBot && (
+                    <BotAvatar slug={activeDirectBot.slug} name={activeDirectBot.name} pulse={Boolean(activeChannelRun)} />
+                  )}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <h1 className="pane-title">{activeChatTitle}</h1>
+                      {activeChannel && (
+                        <span className={`pill ${activeChannel.kind === 'group_multi_bot' ? 'pill-blue' : 'pill-slate'}`}>
+                          {activeChannel.kind === 'group_multi_bot' ? 'Team Channel' : 'Direct Message'}
+                        </span>
+                      )}
+                      {activeChannelRun && (
+                        <span className="pill pill-blue">{activeChannelRun.currentStep}…</span>
+                      )}
+                      {activeDirectBot?.frozen && <span className="pill pill-red">Paused</span>}
+                    </div>
+                    <div className="pane-subtitle">
+                      {!activeChannel
+                        ? 'Choose a coworker or team channel from the sidebar'
+                        : activeChannel.kind === 'group_multi_bot'
+                          ? `${activeChannel.memberUserIds.length} ${activeChannel.memberUserIds.length === 1 ? 'person' : 'people'} · ${activeChannel.botIds.length} ${activeChannel.botIds.length === 1 ? 'coworker' : 'coworkers'}`
+                          : `Private 1-on-1 chat with ${cleanDirectChannelName(activeChannel.name)}`}
+                    </div>
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1464,27 +1820,88 @@ export function App() {
                   </div>
                 )}
 
-                {messages.map((m) => (
-                  <div key={m.id} className={`msg-card ${m.authorType}`}>
-                    <div className="msg-meta">
-                      <span className="msg-author">{m.authorName}</span>
-                      <span>
-                        {m.authorType === 'bot' ? 'Coworker' : m.authorType === 'human' ? 'You' : 'System'} ·{' '}
-                        {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </span>
+                {messages.map((m) => {
+                  const msgBot = m.authorType === 'bot' ? botById.get(m.authorId) : undefined;
+                  const slug = msgBot?.slug ?? m.authorName.toLowerCase().replace(/\s+/g, '-');
+                  return (
+                    <div key={m.id} className={`msg-card ${m.authorType}`}>
+                      {m.authorType === 'bot' ? (
+                        <BotAvatar slug={slug} name={m.authorName} />
+                      ) : m.authorType === 'human' ? (
+                        <span className="msg-avatar human" aria-hidden="true">
+                          {getInitials(m.authorName)}
+                        </span>
+                      ) : (
+                        <span className="msg-avatar system" aria-hidden="true">
+                          !
+                        </span>
+                      )}
+                      <div className="msg-content-col">
+                        <div className="msg-meta">
+                          <span className="msg-author">{m.authorName}</span>
+                          <span>
+                            {m.authorType === 'bot' ? 'Coworker' : m.authorType === 'human' ? 'You' : 'System'} ·{' '}
+                            {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
+                        <div className="msg-body">
+                          <MarkdownText content={m.content} />
+                        </div>
+                      </div>
                     </div>
-                    <div className="msg-body">{m.content}</div>
-                  </div>
-                ))}
+                  );
+                })}
 
-                {channelPendingApprovals.map((ap) => (
-                  <ApprovalCard
-                    key={ap.requestId}
-                    approval={ap}
-                    busy={resolvingId === ap.requestId}
-                    onResolve={(decision) => void resolveApproval(ap, decision)}
-                  />
-                ))}
+                {/* Live AG-UI Working / Streaming Card (strictly scoped to this channel) */}
+                {activeChannelRun && (
+                  <div className="msg-card bot working" role="status" aria-live="polite">
+                    <BotAvatar slug={activeChannelRun.botSlug} name={activeChannelRun.botName} pulse />
+                    <div className="msg-content-col">
+                      <div className="msg-meta">
+                        <span className="msg-author">
+                          {activeChannelRun.botName}
+                          <span className="agui-status-row">
+                            <span>{activeChannelRun.currentStep}</span>
+                            <span className="agui-dots" aria-hidden="true">
+                              <span />
+                              <span />
+                              <span />
+                            </span>
+                          </span>
+                        </span>
+                        <span>Working…</span>
+                      </div>
+                      {activeChannelRun.completedSteps.length > 0 && (
+                        <div className="agui-step-pills">
+                          {activeChannelRun.completedSteps.map((st) => (
+                            <span key={st} className="agui-step-pill done">
+                              ✓ {st}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {activeChannelRun.streamingText && (
+                        <div className="msg-body">
+                          <MarkdownText content={activeChannelRun.streamingText} />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {channelPendingApprovals.map((ap) => {
+                  const apBot = botById.get(ap.botId);
+                  return (
+                    <ApprovalCard
+                      key={ap.requestId}
+                      approval={ap}
+                      botName={apBot?.name}
+                      botSlug={apBot?.slug}
+                      busy={resolvingId === ap.requestId}
+                      onResolve={(decision) => void resolveApproval(ap, decision)}
+                    />
+                  );
+                })}
               </div>
 
               <div className="composer-wrap">
@@ -1529,8 +1946,12 @@ export function App() {
                         : `Message ${activeChatTitle}…`
                     }
                   />
-                  <button className="btn btn-primary" disabled={busy || !activeChannel} onClick={() => void send()}>
-                    {busy ? 'Sending…' : 'Send'}
+                  <button
+                    className="btn btn-primary"
+                    disabled={isChannelSending || !activeChannel}
+                    onClick={() => void send()}
+                  >
+                    {isChannelSending ? 'Working…' : 'Send'}
                   </button>
                 </div>
               </div>
@@ -1755,6 +2176,7 @@ export function App() {
                       key={ap.requestId}
                       approval={ap}
                       botName={bot?.name}
+                      botSlug={bot?.slug}
                       channelName={ch ? cleanDirectChannelName(ch.name) : undefined}
                       busy={resolvingId === ap.requestId}
                       onResolve={(decision) => void resolveApproval(ap, decision)}

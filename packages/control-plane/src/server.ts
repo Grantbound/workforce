@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
 import { executeTypedBotHandoff } from './handoff.js';
+import { handleMcpJsonRpc, type JsonRpcRequest } from './mcp.js';
 import type { WorkforceEngine } from './runtime.js';
 import { exportAuditCsv, toCefLine, toOcsfEvent } from './siem.js';
 import type { InitiatorKind } from './types.js';
@@ -107,6 +108,18 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
 
+      // Native MCP Server over HTTP (JSON-RPC 2.0 exposing full Workforce functionality behind Grantbound)
+      if (pathname === '/mcp' && method === 'POST') {
+        const body = (await readJson(req)) as unknown as JsonRpcRequest;
+        const rpcResponse = await handleMcpJsonRpc(engine, body);
+        if (!rpcResponse) {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        return sendJson(res, 200, rpcResponse);
+      }
+
       // Aggregated workspace & governance state for UI bootstrap
       if (pathname === `${orgPrefix}/state` && method === 'GET') {
         const actorUserId = String(req.headers['x-actor-user-id'] ?? url.searchParams.get('userId') ?? '');
@@ -154,6 +167,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           dlpStats: engine.modelRouter.getDlpStats(),
           usage: engine.modelRouter.circuitBreaker.snapshot(),
           pushSubscribersCount: pushSubscriptions.size,
+          activeRuns: engine.listActiveRuns(),
         });
       }
 
@@ -542,6 +556,59 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           initiatorKind: (body.initiatorKind as 'person' | 'routine') ?? 'person',
         });
         return sendJson(res, 201, result);
+      }
+
+      // AG-UI Protocol SSE Streaming Endpoint (100% governed behind @grantbound/core)
+      const aguiMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/agui$`));
+      if (aguiMatch && method === 'POST') {
+        const channelId = aguiMatch[1]!;
+        const body = await readJson(req);
+        const messagesArr = Array.isArray(body.messages)
+          ? (body.messages as Array<{ role?: string; content?: string }>)
+          : [];
+        const lastUserMsg = [...messagesArr].reverse().find((m) => m.role === 'user')?.content;
+        const content = String(body.content ?? lastUserMsg ?? '').trim();
+        const actorUserId = String(
+          body.actorUserId ??
+            req.headers['x-actor-user-id'] ??
+            engine.store.listUsers(engine.orgId)[0]?.id ??
+            '',
+        );
+        if (!content || !actorUserId) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'actorUserId and content are required.' });
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        const unsubscribe = engine.realtime.subscribe(channelId, (ev) => {
+          if (ev.type === 'agui_event' && ev.payload.event) {
+            res.write(`data: ${JSON.stringify(ev.payload.event)}\n\n`);
+          }
+        });
+        try {
+          await engine.sendMessage({
+            channelId,
+            actorUserId,
+            content,
+            initiatorKind: (body.initiatorKind as 'person' | 'routine') ?? 'person',
+          });
+        } catch (err) {
+          const errEv = {
+            type: 'RUN_ERROR',
+            threadId: channelId,
+            runId: `run_err_${Date.now()}`,
+            message: err instanceof Error ? err.message : String(err),
+            timestamp: Date.now(),
+          };
+          res.write(`data: ${JSON.stringify(errEv)}\n\n`);
+        } finally {
+          unsubscribe();
+          res.end();
+        }
+        return;
       }
 
       // Resolve Approval

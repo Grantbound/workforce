@@ -11,3 +11,5 @@ export * from './postgres-adapter.js';
 export * from './routines.js';
 export * from './handoff.js';
 export * from './siem.js';
+export * from './agui.js';
+export * from './mcp.js';

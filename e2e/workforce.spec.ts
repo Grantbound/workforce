@@ -1,0 +1,280 @@
+import { test, expect } from '@playwright/test';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const CLI_ENTRY = resolve(process.cwd(), 'packages/control-plane/dist/src/cli.js');
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolvePort(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function startWorkforceProcess(dataDir: string, port: number): Promise<ChildProcess> {
+  const child = spawn(process.execPath, [CLI_ENTRY, 'serve', '--port', String(port)], {
+    cwd: process.cwd(),
+    env: { ...process.env, GRANTBOUND_DATA_DIR: dataDir, HOST: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+      if (res.ok) return child;
+    } catch {
+      // wait for listen
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  child.kill('SIGTERM');
+  throw new Error(`Workforce server failed to start on port ${port}`);
+}
+
+async function stopWorkforceProcess(child: ChildProcess | null): Promise<void> {
+  if (!child || child.killed) return;
+  await new Promise<void>((resolveStop) => {
+    child.once('exit', () => resolveStop());
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (!child.killed) child.kill('SIGKILL');
+      resolveStop();
+    }, 3000);
+  });
+}
+
+test.describe('Grantbound Workforce Full Browser E2E', () => {
+  let dataDir = '';
+  let port = 0;
+  let serverProc: ChildProcess | null = null;
+  let baseUrl = '';
+
+  test.beforeEach(async () => {
+    dataDir = mkdtempSync(join(tmpdir(), 'gb-wf-pw-'));
+    port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    serverProc = await startWorkforceProcess(dataDir, port);
+  });
+
+  test.afterEach(async () => {
+    await stopWorkforceProcess(serverProc);
+    serverProc = null;
+    if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  test('Clean onboarding, rich Markdown + avatars, channel isolation, sequential multi-approvals, and real server restart', async ({ page }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    let restarting = false;
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        if (restarting && msg.text().includes('ERR_INCOMPLETE_CHUNKED_ENCODING')) return;
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // 1. Clean first-run Setup Wizard (no pre-seeded data)
+    await page.goto(baseUrl);
+    await expect(page.getByRole('heading', { name: 'Set up Grantbound Workforce' })).toBeVisible();
+
+    await page.getByPlaceholder('e.g. Alex Rivera').fill('Alex Admin');
+    await page.getByPlaceholder('alex@company.com').fill('alex@acme.test');
+    await page.getByRole('button', { name: /Next: Choose AI Model/i }).click();
+
+    await page.getByRole('button', { name: 'Skip for now' }).click();
+    await page.getByRole('button', { name: /Launch Setup Architect/i }).click();
+
+    // 2. Land in Setup Architect direct chat with coworker avatar & rich Markdown
+    await expect(page.getByRole('heading', { name: 'Setup Architect' })).toBeVisible();
+    await expect(page.locator('.chat-pane .msg-avatar').first()).toBeVisible();
+    await expect(page.locator('.sidebar .coworker-item.active')).toHaveCount(1);
+    await expect(page.locator('.sidebar .channel-btn.active')).toHaveCount(0);
+
+    // Verify Computer panel is hidden by default
+    await expect(page.getByRole('button', { name: 'Show Computer' })).toBeVisible();
+    await expect(page.locator('.computer-pane')).toHaveCount(0);
+
+    // 3. Queue 2 coworker approvals back-to-back & verify input clears immediately
+    const input = page.locator('.composer-input');
+    await input.fill('Create coworker named Deal Desk Bot');
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(input).toHaveValue('');
+    await expect(page.locator('.approval-title', { hasText: 'Create coworker "Deal Desk Bot"' })).toBeVisible();
+
+    // Verify rich Markdown bold/list rendering in bot response
+    await expect(page.locator('.md-root strong').first()).toBeVisible();
+    await expect(page.locator('.md-root .md-list li').first()).toBeVisible();
+
+    await input.fill('Create coworker named Finance Bot');
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(input).toHaveValue('');
+    await expect(page.locator('.approval-title', { hasText: 'Create coworker "Finance Bot"' })).toBeVisible();
+    await expect(page.locator('.approval-card')).toHaveCount(2);
+
+    // 4. Approve BOTH cards sequentially (verifies policyVersion multi-approval fix)
+    await page.locator('.approval-card').first().getByRole('button', { name: 'Approve' }).click();
+    await expect(page.locator('.approval-card')).toHaveCount(1);
+    await page.locator('.approval-card').first().getByRole('button', { name: 'Approve' }).click();
+    await expect(page.locator('.approval-card')).toHaveCount(0);
+
+    // Both new coworkers appear under Coworkers (Direct Chat) and NOT under Team Channels
+    await expect(page.locator('.sidebar .coworker-item', { hasText: 'Deal Desk Bot' })).toBeVisible();
+    await expect(page.locator('.sidebar .coworker-item', { hasText: 'Finance Bot' })).toBeVisible();
+    await expect(page.locator('.sidebar .channel-btn')).toHaveCount(0);
+
+    // 5. Verify strict per-channel message isolation when switching chats
+    await page.locator('.sidebar .coworker-select-btn', { hasText: 'Deal Desk Bot' }).click();
+    await expect(page.getByRole('heading', { name: 'Deal Desk Bot' })).toBeVisible();
+    await expect(page.getByText('Direct Message')).toBeVisible();
+    // Setup Architect's welcome/approval messages must NOT bleed into Deal Desk Bot's chat
+    await expect(page.locator('.message-feed')).not.toContainText('Create coworker named Finance Bot');
+
+    // Send a message in Deal Desk Bot's direct chat, then switch back to Setup Architect
+    await input.fill('write note Q4 deal review checklist');
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(page.locator('.message-feed')).toContainText('Q4 deal review checklist');
+
+    await page.locator('.sidebar .coworker-select-btn', { hasText: 'Setup Architect' }).click();
+    await expect(page.getByRole('heading', { name: 'Setup Architect' })).toBeVisible();
+    await expect(page.locator('.message-feed')).not.toContainText('Q4 deal review checklist');
+
+    // 6. Queue a 3rd approval (#ops-war-room), RESTART the real server, and approve from Approvals tab
+    await input.fill('Create channel #ops-war-room');
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(page.locator('.approval-title', { hasText: 'Create channel "#ops-war-room"' })).toBeVisible();
+
+    // Real process restart on same dataDir
+    restarting = true;
+    await stopWorkforceProcess(serverProc);
+    serverProc = await startWorkforceProcess(dataDir, port);
+    await page.reload();
+    restarting = false;
+    await page.locator('.nav-item', { hasText: 'Approvals' }).click();
+    await expect(page.getByRole('heading', { name: 'Approvals' })).toBeVisible();
+    await expect(page.locator('.approval-title', { hasText: 'Create channel "#ops-war-room"' })).toBeVisible();
+
+    await page.locator('.approval-card').first().getByRole('button', { name: 'Approve' }).click();
+    await expect(page.getByText("You're all caught up")).toBeVisible();
+    await expect(page.locator('.sidebar .channel-btn', { hasText: '#ops-war-room' })).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('Collapsible Computer, Apps & MCP Servers, Automations, Activity & Safety, and Settings', async ({ page }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Quick onboarding with one manual coworker
+    await page.goto(baseUrl);
+    await page.getByPlaceholder('e.g. Alex Rivera').fill('Alex Admin');
+    await page.getByPlaceholder('alex@company.com').fill('alex@acme.test');
+    await page.getByRole('button', { name: /Next: Choose AI Model/i }).click();
+    await page.getByRole('button', { name: 'Skip for now' }).click();
+    await page.getByRole('button', { name: /Set Up Manually/i }).click();
+    await page.getByPlaceholder('e.g. Operations Assistant').fill('Ops Helper');
+    await page.getByRole('button', { name: /Enter Workspace/i }).click();
+
+    await expect(page.getByRole('heading', { name: 'Ops Helper' })).toBeVisible();
+
+    // Trigger a message so Ops Helper's computer initializes
+    await page.locator('.composer-input').fill('write note Hello workspace');
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(page.locator('.message-feed')).toContainText('Hello workspace');
+
+    // 1. Collapsible Coworker Computer + Screen / Terminal / Network Activity + Take Over Screen
+    await page.getByRole('button', { name: 'Show Computer' }).click();
+    await expect(page.locator('.computer-pane')).toBeVisible();
+    await page.getByRole('button', { name: 'Terminal', exact: true }).click();
+    await page.getByRole('button', { name: 'Network Activity', exact: true }).click();
+    await page.getByRole('button', { name: 'Screen', exact: true }).click();
+    await page.getByRole('button', { name: 'Take Over Screen' }).click();
+    await expect(page.getByRole('button', { name: 'Hand Back Control' })).toBeVisible();
+    await page.getByRole('button', { name: 'Hand Back Control' }).click();
+    await expect(page.getByRole('button', { name: 'Take Over Screen' })).toBeVisible();
+    await page.getByRole('button', { name: 'Hide Computer', exact: true }).click();
+    await expect(page.locator('.computer-pane')).toHaveCount(0);
+
+    // 2. Apps & AI Models: Connect Slack, toggle coworker access, connect custom MCP server
+    await page.locator('.nav-item', { hasText: 'Apps & AI Models' }).click();
+    await expect(page.getByRole('heading', { name: 'Apps & AI Models' })).toBeVisible();
+    const slackRow = page.locator('tr', { hasText: 'Slack' });
+    await slackRow.getByRole('button', { name: 'Connect' }).click();
+    await expect(slackRow.getByText('Connected', { exact: true })).toBeVisible();
+    await slackRow.locator('.bot-grant-chip', { hasText: 'Ops Helper' }).click();
+
+    await page.getByRole('button', { name: '+ Connect MCP Server' }).click();
+    await page.getByPlaceholder('e.g. Linear, Notion, or Internal Docs').fill('Linear');
+    await page.getByPlaceholder('https://mcp.example.com/sse').fill('https://mcp.linear.app/sse');
+    await page.getByPlaceholder('Saved encrypted locally; coworkers cannot read it').fill('lin_test_key_123');
+    await page.getByRole('button', { name: 'Connect Server' }).click();
+    await expect(page.locator('tr', { hasText: 'Linear' })).toBeVisible();
+
+    // 3. Automations: create + run now + pause
+    await page.locator('.nav-item', { hasText: 'Automations' }).click();
+    await page.getByRole('button', { name: '+ New Automation' }).click();
+    await page.getByPlaceholder('e.g. Morning Pipeline Summary').fill('Hourly Check');
+    await page.getByPlaceholder('e.g. Summarize open deals and flag any blockers').fill('write note hourly status');
+    await page.getByRole('button', { name: 'Create Automation' }).click();
+    const routineRow = page.locator('tr', { hasText: 'Hourly Check' });
+    await expect(routineRow).toBeVisible();
+    await routineRow.getByRole('button', { name: 'Run Now' }).click();
+    await routineRow.getByRole('button', { name: 'Pause' }).click();
+    await expect(routineRow.getByText('Paused')).toBeVisible();
+
+    // 4. Activity & Safety: dry-run simulator
+    await page.locator('.nav-item', { hasText: 'Activity & Safety' }).click();
+    await expect(page.getByRole('heading', { name: 'Activity & Safety' })).toBeVisible();
+    await page.getByRole('button', { name: 'Test Rule' }).click();
+    await expect(page.getByText(/Result:/i)).toBeVisible();
+
+    // 5. Settings: My Preferences, Team & Access, Workspace & Security
+    await page.locator('.nav-item', { hasText: 'Settings' }).click();
+    await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+
+    // My Preferences: update profile name
+    const nameInput = page.locator('label', { hasText: 'Display Name' }).locator('input');
+    await nameInput.fill('Alex Rivera');
+    await page.getByRole('button', { name: 'Save Profile' }).click();
+
+    // Team & Access: add member, promote to admin, deactivate
+    await page.getByRole('button', { name: /Team & Access/i }).click();
+    await page.getByRole('button', { name: '+ Add Team Member' }).click();
+    await page.getByPlaceholder('e.g. Jordan Lee').fill('Jordan Lee');
+    await page.getByPlaceholder('jordan@company.com').fill('jordan@acme.test');
+    await page.locator('.modal-sheet').getByRole('button', { name: 'Add Team Member' }).click();
+    const jordanRow = page.locator('tr', { hasText: 'Jordan Lee' });
+    await expect(jordanRow).toBeVisible();
+    await jordanRow.locator('select').selectOption('admin');
+    await jordanRow.getByRole('button', { name: 'Deactivate' }).click();
+    await expect(jordanRow.getByText('Deactivated')).toBeVisible();
+
+    // Workspace & Security: verify encrypted key & Emergency Controls (Pause All / Resume All)
+    await page.getByRole('button', { name: 'Workspace & Security' }).click();
+    await expect(page.getByText(/Activity Log Verified/i)).toBeVisible();
+    await expect(page.getByText(/MCP Key \(linear\)/i)).toBeVisible();
+
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.getByRole('button', { name: 'Pause All Coworkers' }).click();
+    await expect(page.locator('.sidebar .coworker-item .kill-btn.resume')).toBeVisible();
+    await page.getByRole('button', { name: 'Resume All Coworkers' }).click();
+    await expect(page.locator('.sidebar .coworker-item .kill-btn.resume')).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+});
