@@ -62,9 +62,22 @@ tailscale serve --bg http://127.0.0.1:4110
 
 `EnterpriseIdentityManager.assertSafeAuthBoot()` explicitly permits `127.0.0.1`, `.local`, and `.ts.net` private hosts in single-user mode while failing closed on any public internet URL without OIDC/SAML SSO configured.
 
-## 5. Encrypted Backups & Portable `.gb-bot.yaml`
+## 5. First-Run Setup, Slack Behind Your Firewall & MCP
 
-Create an AES-256-GCM encrypted backup snapshot (suitable for external SSD, NAS, S3, or Backblaze B2):
+Open **`http://127.0.0.1:4110`** (or your Tailscale URL) to complete the clean **First-Run Setup Wizard**:
+- Create your Admin account (persisted locally in `~/.grantbound-workforce`).
+- Pick your local **Ollama** or **Apple Silicon MLX** model (auto-detected automatically), or connect OpenAI / Anthropic / Google Gemini / Bedrock / Vertex.
+- Launch **Setup Architect** to build coworkers & team channels through chat approval cards, or configure manually.
+
+**Message coworkers from Slack without opening firewall ports:**
+Go to **Apps & AI Models → Messaging Channels → + Add to Slack / Teams** and choose **Slack · Socket Mode**. Grantbound Workforce opens an outbound Node 22 native `WebSocket` directly to Slack — no public HTTPS URL or router port forwarding required.
+
+**Connect Claude Desktop / Cursor via MCP:**
+Point your MCP client at `npm run mcp` (stdio) or `POST http://127.0.0.1:4110/mcp` (JSON-RPC 2.0) to manage coworkers, channels, approvals, and apps directly from your IDE.
+
+## 6. Encrypted Backups & Portable `.gb-bot.yaml`
+
+Download an AES-256-GCM encrypted backup straight from **Settings → Workspace & Security → Download Encrypted Backup**, or create one from the CLI (suitable for external SSD, NAS, S3, or Backblaze B2):
 
 ```bash
 GRANTBOUND_BACKUP_KEY="your-strong-passphrase" \
