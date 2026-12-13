@@ -1,0 +1,35 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/grantbound/workforce-control-plane
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 4110
+
+sandbox:
+  # Use "kata-fc" for Firecracker microVMs on AWS/Bare-Metal or "gvisor" on GKE Sandbox
+  runtimeClassName: gvisor
+  egressProxyCidr: "10.0.10.0/24"
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault
+
+database:
+  existingSecret: grantbound-db-credentials
+  urlKey: DATABASE_URL
+
+kms:
+  provider: aws-kms
+  keyArn: ""
+
+byom:
+  provider: bedrock
+  vpcEndpointUrl: ""

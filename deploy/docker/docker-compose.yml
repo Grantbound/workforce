@@ -1,0 +1,69 @@
+# Grantbound Workforce — Segmented Multi-Network Docker Compose
+# Network isolation:
+# - `data` network: PostgreSQL 16 + pgvector + MinIO + Control Plane ONLY (no bot sandboxes)
+# - `control` network: Control Plane <-> Computer Supervisor ONLY
+# - `sandbox` network: Isolated bot computers (zero route to Postgres, MinIO, or Supervisor)
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: grantbound_workforce
+      POSTGRES_USER: grantbound
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - data
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-grantbound}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    networks:
+      - data
+
+  control-plane:
+    image: node:22-alpine
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "packages/control-plane/dist/src/cli.js", "serve", "--port", "4110"]
+    ports:
+      - "127.0.0.1:4110:4110"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4110"
+      GRANTBOUND_DATA_DIR: /data
+      DATABASE_URL: postgres://grantbound:${POSTGRES_PASSWORD}@postgres:5432/grantbound_workforce
+      S3_ENDPOINT: http://minio:9000
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ../../:/app:ro
+      - cp_data:/data
+    depends_on:
+      - postgres
+      - minio
+    networks:
+      - data
+      - control
+
+networks:
+  data:
+    internal: true
+  control:
+    internal: true
+  sandbox:
+    driver: bridge
+
+volumes:
+  pg_data:
+  minio_data:
+  cp_data:

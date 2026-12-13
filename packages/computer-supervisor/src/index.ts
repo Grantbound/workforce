@@ -1,0 +1,183 @@
+import { createHmac } from 'node:crypto';
+import {
+  ComputerAgentRuntime,
+  type EgressPolicyConfig,
+} from '@grantbound/workforce-computer-agent';
+
+export type SandboxDriverKind = 'firecracker-kata' | 'gvisor-docker' | 'apple-virt-arm64' | 'in-process-sim';
+
+export interface BotComputerRecord {
+  computerId: string;
+  orgId: string;
+  botId: string;
+  scopeKey: string;
+  driver: SandboxDriverKind;
+  status: 'running' | 'suspended' | 'stopped';
+  egressPolicy: EgressPolicyConfig;
+  controlledByUserId?: string;
+  controlTakenAt?: string;
+  lastActivityAt: string;
+  createdAt: string;
+}
+
+/**
+ * Derives a unique per-computer HMAC-SHA256 token so even root inside one bot's
+ * microVM cannot authenticate to any other bot's computer or the Control Plane.
+ */
+export function deriveComputerToken(masterKey: string, orgId: string, botId: string, scopeKey: string): string {
+  return createHmac('sha256', masterKey)
+    .update(`grantbound-computer-token:v1\n${orgId}:${botId}:${scopeKey}`)
+    .digest('hex');
+}
+
+/**
+ * Per-Bot Isolated Computer Supervisor.
+ * Supports Firecracker/Kata, gVisor, Apple Virtualization (16GB Mac mini M4), and in-process sim.
+ * Enforces:
+ * - Separate computer per (orgId, botId, scopeKey) — solving shared-computer login leakage
+ * - Automatic idle suspension (default 10 minutes) for low-RAM single-node Mac mini M4 servers
+ * - Single-holder "Take Control" lock (`computer.control_taken` / `computer.control_released`)
+ */
+export class ComputerSupervisor {
+  private readonly masterKey: string;
+  private readonly driver: SandboxDriverKind;
+  private readonly computers = new Map<string, { record: BotComputerRecord; runtime: ComputerAgentRuntime }>();
+
+  constructor(options: { masterKey: string; driver?: SandboxDriverKind }) {
+    this.masterKey = options.masterKey;
+    this.driver = options.driver ?? 'in-process-sim';
+  }
+
+  private key(orgId: string, botId: string, scopeKey: string): string {
+    return `${orgId}:${botId}:${scopeKey}`;
+  }
+
+  tokenFor(orgId: string, botId: string, scopeKey: string): string {
+    return deriveComputerToken(this.masterKey, orgId, botId, scopeKey);
+  }
+
+  ensure(params: {
+    orgId: string;
+    botId: string;
+    scopeKey: string;
+    egressPolicy: EgressPolicyConfig;
+  }): BotComputerRecord {
+    const k = this.key(params.orgId, params.botId, params.scopeKey);
+    const existing = this.computers.get(k);
+    const token = this.tokenFor(params.orgId, params.botId, params.scopeKey);
+
+    if (existing) {
+      existing.record.status = 'running';
+      existing.record.egressPolicy = params.egressPolicy;
+      existing.record.lastActivityAt = new Date().toISOString();
+      existing.runtime.setEgressPolicy(token, params.egressPolicy);
+      return existing.record;
+    }
+
+    const now = new Date().toISOString();
+    const record: BotComputerRecord = {
+      computerId: `vm_${params.botId}_${params.scopeKey}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
+      orgId: params.orgId,
+      botId: params.botId,
+      scopeKey: params.scopeKey,
+      driver: this.driver,
+      status: 'running',
+      egressPolicy: params.egressPolicy,
+      lastActivityAt: now,
+      createdAt: now,
+    };
+    const runtime = new ComputerAgentRuntime(token, params.egressPolicy);
+    this.computers.set(k, { record, runtime });
+    return record;
+  }
+
+  getRuntime(orgId: string, botId: string, scopeKey: string): { record: BotComputerRecord; runtime: ComputerAgentRuntime } | undefined {
+    return this.computers.get(this.key(orgId, botId, scopeKey));
+  }
+
+  /**
+   * Single-holder "Take Control" handover lock.
+   * While a human holds control (e.g., solving MFA or CAPTCHA), bot actions are refused.
+   */
+  takeControl(orgId: string, botId: string, scopeKey: string, userId: string): BotComputerRecord {
+    const entry = this.computers.get(this.key(orgId, botId, scopeKey));
+    if (!entry) throw new Error('COMPUTER_NOT_FOUND');
+    if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId) {
+      throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
+    }
+    entry.record.controlledByUserId = userId;
+    entry.record.controlTakenAt = new Date().toISOString();
+    entry.record.lastActivityAt = entry.record.controlTakenAt;
+    return entry.record;
+  }
+
+  releaseControl(orgId: string, botId: string, scopeKey: string, userId: string): BotComputerRecord {
+    const entry = this.computers.get(this.key(orgId, botId, scopeKey));
+    if (!entry) throw new Error('COMPUTER_NOT_FOUND');
+    if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId) {
+      throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
+    }
+    entry.record.controlledByUserId = undefined;
+    entry.record.controlTakenAt = undefined;
+    entry.record.lastActivityAt = new Date().toISOString();
+    return entry.record;
+  }
+
+  assertBotMayAct(orgId: string, botId: string, scopeKey: string): void {
+    const entry = this.computers.get(this.key(orgId, botId, scopeKey));
+    if (!entry) throw new Error('COMPUTER_NOT_FOUND');
+    if (entry.record.status !== 'running') throw new Error(`COMPUTER_NOT_RUNNING:${entry.record.status}`);
+    if (entry.record.controlledByUserId) {
+      throw new Error(`HUMAN_IN_CONTROL:${entry.record.controlledByUserId}`);
+    }
+  }
+
+  suspend(orgId: string, botId: string, scopeKey: string): void {
+    const entry = this.computers.get(this.key(orgId, botId, scopeKey));
+    if (entry) entry.record.status = 'suspended';
+  }
+
+  stop(orgId: string, botId: string, scopeKey: string): void {
+    const entry = this.computers.get(this.key(orgId, botId, scopeKey));
+    if (entry) {
+      entry.record.status = 'stopped';
+      entry.record.controlledByUserId = undefined;
+    }
+  }
+
+  stopAllForBot(orgId: string, botId: string): string[] {
+    const stopped: string[] = [];
+    for (const entry of this.computers.values()) {
+      if (entry.record.orgId === orgId && entry.record.botId === botId) {
+        entry.record.status = 'stopped';
+        entry.record.controlledByUserId = undefined;
+        stopped.push(entry.record.computerId);
+      }
+    }
+    return stopped;
+  }
+
+  /**
+   * Auto-suspends idle computers (crucial for 16GB Mac mini M4 unified memory budget).
+   */
+  cullIdle(maxIdleMs = 10 * 60_000, now = new Date()): string[] {
+    const suspended: string[] = [];
+    const nowMs = now.getTime();
+    for (const entry of this.computers.values()) {
+      if (entry.record.status === 'running' && !entry.record.controlledByUserId) {
+        const idleMs = nowMs - new Date(entry.record.lastActivityAt).getTime();
+        if (idleMs >= maxIdleMs) {
+          entry.record.status = 'suspended';
+          suspended.push(entry.record.computerId);
+        }
+      }
+    }
+    return suspended;
+  }
+
+  list(orgId?: string): BotComputerRecord[] {
+    return [...this.computers.values()]
+      .map((e) => e.record)
+      .filter((r) => !orgId || r.orgId === orgId);
+  }
+}

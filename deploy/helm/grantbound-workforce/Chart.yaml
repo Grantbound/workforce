@@ -1,0 +1,6 @@
+apiVersion: v2
+name: grantbound-workforce
+description: Open-source, firewall-ready enterprise AI coworker platform built natively on Grantbound.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

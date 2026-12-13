@@ -1,0 +1,33 @@
+{
+  "name": "@grantbound/workforce-control-plane",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "bin": {
+    "grantbound-workforce": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@grantbound/core": "file:../../vendor/grantbound-core-0.3.0.tgz",
+    "@grantbound/workforce-computer-agent": "*",
+    "@grantbound/workforce-computer-supervisor": "*",
+    "@grantbound/workforce-connectors": "*",
+    "@grantbound/workforce-identity": "*",
+    "@grantbound/workforce-model-router": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

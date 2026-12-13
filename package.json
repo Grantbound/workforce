@@ -1,0 +1,25 @@
+{
+  "name": "@grantbound/workforce",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "description": "Open-source, firewall-ready enterprise AI coworker platform built natively on Grantbound.",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.5"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Grantbound/workforce.git"
+  },
+  "scripts": {
+    "build": "npm run build -w @grantbound/workforce-model-router && npm run build -w @grantbound/workforce-computer-agent && npm run build -w @grantbound/workforce-computer-supervisor && npm run build -w @grantbound/workforce-identity && npm run build -w @grantbound/workforce-connectors && npm run build -w @grantbound/workforce-control-plane && npm run build -w @grantbound/workforce-web",
+    "check": "npm run check -w @grantbound/workforce-model-router && npm run check -w @grantbound/workforce-computer-agent && npm run check -w @grantbound/workforce-computer-supervisor && npm run check -w @grantbound/workforce-identity && npm run check -w @grantbound/workforce-connectors && npm run check -w @grantbound/workforce-control-plane && npm run check -w @grantbound/workforce-web",
+    "test": "npm run test -w @grantbound/workforce-control-plane",
+    "start": "node packages/control-plane/dist/src/cli.js serve"
+  }
+}

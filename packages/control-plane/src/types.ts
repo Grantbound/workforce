@@ -1,0 +1,162 @@
+/**
+ * Core domain types for Grantbound Workforce Control Plane.
+ * Supports Single-Node (16GB Mac mini M4 / node:sqlite) and Enterprise VPC (PostgreSQL) profiles.
+ */
+
+export type InitiatorKind = 'person' | 'routine' | 'handoff' | 'webhook' | 'directory_scim' | 'deployment';
+export type CredentialKind = 'sso_session' | 'local_session' | 'api_key' | 'scim' | 'system';
+export type BotKind = 'personal' | 'specialist';
+export type ShareScope = 'private' | 'users' | 'group' | 'org';
+export type ChannelKind = 'direct' | 'shared_bot' | 'group_multi_bot';
+export type MemoryScope = 'personal' | 'channel' | 'org';
+export type MemoryStatus = 'pending_review' | 'approved' | 'paused' | 'expired';
+
+export interface WorkforceUser {
+  id: string;
+  orgId: string;
+  email: string;
+  displayName: string;
+  roles: string[];
+  groups: string[];
+  active: boolean;
+  createdAt: string;
+}
+
+export interface BotProfile {
+  id: string;
+  orgId: string;
+  name: string;
+  slug: string;
+  kind: BotKind;
+  ownerUserId: string;
+  rolePrompt: string;
+  modelEndpointId?: string;
+  egressPolicy: 'deny_all' | 'allowlist_only' | 'internal_only';
+  allowedCapabilities: string[];
+  dailyBudgetUsd: number;
+  dailyBudgetTokens: number;
+  frozen: boolean;
+  createdAt: string;
+}
+
+export interface BotShare {
+  id: string;
+  orgId: string;
+  botId: string;
+  grantedByUserId: string;
+  targetType: 'user' | 'group' | 'org';
+  targetId: string;
+  grantId: string;
+  createdAt: string;
+}
+
+export interface Channel {
+  id: string;
+  orgId: string;
+  name: string;
+  kind: ChannelKind;
+  createdByUserId: string;
+  memberUserIds: string[];
+  botIds: string[];
+  createdAt: string;
+}
+
+export interface ChannelMessage {
+  id: string;
+  orgId: string;
+  channelId: string;
+  authorId: string;
+  authorType: 'human' | 'bot' | 'system';
+  authorName: string;
+  content: string;
+  runId?: string;
+  createdAt: string;
+}
+
+export interface SignedRunAssertion {
+  runId: string;
+  orgId: string;
+  channelId: string;
+  botId: string;
+  actorUserId: string;
+  initiatorKind: InitiatorKind;
+  credentialKind: CredentialKind;
+  handoffDepth: number;
+  originBotId?: string;
+  externalInputGuardrail: boolean;
+  guardrailTriggerUri?: string;
+  issuedAt: string;
+  signature: string;
+}
+
+export interface PendingApproval {
+  requestId: string;
+  orgId: string;
+  channelId: string;
+  runId: string;
+  botId: string;
+  actorUserId: string;
+  approverGroup?: string;
+  capability: string;
+  input: Record<string, unknown>;
+  inputHash: string;
+  actionToken: string;
+  reason: string;
+  guardrailTriggered: boolean;
+  status: 'pending' | 'approved' | 'denied' | 'expired';
+  resolvedByUserId?: string;
+  resolvedAt?: string;
+  createdAt: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  orgId: string;
+  scope: MemoryScope;
+  ownerUserId?: string;
+  channelId?: string;
+  botId: string;
+  content: string;
+  provenanceRunId?: string;
+  provenanceSource?: string;
+  status: MemoryStatus;
+  expiresAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditEvent {
+  seq: number;
+  id: string;
+  orgId: string;
+  channelId?: string;
+  botId?: string;
+  actorId: string;
+  initiatorKind: InitiatorKind;
+  credentialKind: CredentialKind;
+  guardrailTriggered: boolean;
+  capability: string;
+  decision: 'allowed' | 'denied' | 'pending_approval' | 'approved' | 'killed' | 'reversed';
+  receiptId?: string;
+  summary: string;
+  prevHash: string;
+  eventHash: string;
+  createdAt: string;
+}
+
+export interface WorkforceEvent {
+  seq: number;
+  channelId: string;
+  type:
+    | 'message_created'
+    | 'run_started'
+    | 'run_completed'
+    | 'run_killed'
+    | 'approval_required'
+    | 'approval_resolved'
+    | 'guardrail_armed'
+    | 'memory_proposed'
+    | 'audit_logged';
+  payload: Record<string, unknown>;
+  at: string;
+}

@@ -1,0 +1,732 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  AuditEvent,
+  BotProfile,
+  BotShare,
+  Channel,
+  ChannelMessage,
+  MemoryItem,
+  MemoryScope,
+  MemoryStatus,
+  PendingApproval,
+  WorkforceUser,
+} from './types.js';
+
+export interface WorkforceBackupSnapshot {
+  orgId: string;
+  exportedAt: string;
+  users: WorkforceUser[];
+  bots: BotProfile[];
+  shares: BotShare[];
+  channels: Channel[];
+  messages: ChannelMessage[];
+  memories: MemoryItem[];
+  auditEvents: AuditEvent[];
+}
+
+/**
+ * Embedded `node:sqlite` store for single-node deployments (e.g., 16GB Mac mini M4)
+ * with zero native database dependencies. Designed behind a clean repository surface
+ * so enterprise clusters can swap in PostgreSQL 16.
+ */
+export class WorkforceStore {
+  readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS ws_users (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        roles_json TEXT NOT NULL,
+        groups_json TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_bots (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        role_prompt TEXT NOT NULL,
+        model_endpoint_id TEXT,
+        egress_policy TEXT NOT NULL,
+        allowed_capabilities_json TEXT NOT NULL,
+        daily_budget_usd REAL NOT NULL,
+        daily_budget_tokens INTEGER NOT NULL,
+        frozen INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_bot_shares (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        granted_by_user_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        grant_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_channels (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        created_by_user_id TEXT NOT NULL,
+        member_user_ids_json TEXT NOT NULL,
+        bot_ids_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_messages (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        author_id TEXT NOT NULL,
+        author_type TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        run_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_pending_approvals (
+        request_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        actor_user_id TEXT NOT NULL,
+        approver_group TEXT,
+        capability TEXT NOT NULL,
+        input_json TEXT NOT NULL,
+        input_hash TEXT NOT NULL,
+        action_token TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        guardrail_triggered INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        resolved_by_user_id TEXT,
+        resolved_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_memories (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        owner_user_id TEXT,
+        channel_id TEXT,
+        bot_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        provenance_run_id TEXT,
+        provenance_source TEXT,
+        status TEXT NOT NULL,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_audit_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        org_id TEXT NOT NULL,
+        channel_id TEXT,
+        bot_id TEXT,
+        actor_id TEXT NOT NULL,
+        initiator_kind TEXT NOT NULL,
+        credential_kind TEXT NOT NULL,
+        guardrail_triggered INTEGER NOT NULL DEFAULT 0,
+        capability TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        receipt_id TEXT,
+        summary TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        event_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // --- Users ---
+  upsertUser(user: WorkforceUser): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_users (id, org_id, email, display_name, roles_json, groups_json, active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        user.id,
+        user.orgId,
+        user.email,
+        user.displayName,
+        JSON.stringify(user.roles),
+        JSON.stringify(user.groups),
+        user.active ? 1 : 0,
+        user.createdAt,
+      );
+  }
+
+  getUser(userId: string): WorkforceUser | undefined {
+    const row = this.db.prepare('SELECT * FROM ws_users WHERE id = ?').get(userId) as Record<string, unknown> | undefined;
+    return row ? this.mapUser(row) : undefined;
+  }
+
+  listUsers(orgId: string): WorkforceUser[] {
+    const rows = this.db.prepare('SELECT * FROM ws_users WHERE org_id = ? ORDER BY created_at ASC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapUser(r));
+  }
+
+  private mapUser(r: Record<string, unknown>): WorkforceUser {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      email: String(r.email),
+      displayName: String(r.display_name),
+      roles: JSON.parse(String(r.roles_json)) as string[],
+      groups: JSON.parse(String(r.groups_json)) as string[],
+      active: Number(r.active) === 1,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  // --- Bots ---
+  saveBot(bot: BotProfile): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_bots
+         (id, org_id, name, slug, kind, owner_user_id, role_prompt, model_endpoint_id, egress_policy,
+          allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        bot.id,
+        bot.orgId,
+        bot.name,
+        bot.slug,
+        bot.kind,
+        bot.ownerUserId,
+        bot.rolePrompt,
+        bot.modelEndpointId ?? null,
+        bot.egressPolicy,
+        JSON.stringify(bot.allowedCapabilities),
+        bot.dailyBudgetUsd,
+        bot.dailyBudgetTokens,
+        bot.frozen ? 1 : 0,
+        bot.createdAt,
+      );
+  }
+
+  getBot(botId: string): BotProfile | undefined {
+    const row = this.db.prepare('SELECT * FROM ws_bots WHERE id = ?').get(botId) as Record<string, unknown> | undefined;
+    return row ? this.mapBot(row) : undefined;
+  }
+
+  listBots(orgId: string): BotProfile[] {
+    const rows = this.db.prepare('SELECT * FROM ws_bots WHERE org_id = ? ORDER BY created_at ASC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapBot(r));
+  }
+
+  setBotFrozen(botId: string, frozen: boolean): void {
+    this.db.prepare('UPDATE ws_bots SET frozen = ? WHERE id = ?').run(frozen ? 1 : 0, botId);
+  }
+
+  private mapBot(r: Record<string, unknown>): BotProfile {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      name: String(r.name),
+      slug: String(r.slug),
+      kind: String(r.kind) as BotProfile['kind'],
+      ownerUserId: String(r.owner_user_id),
+      rolePrompt: String(r.role_prompt),
+      modelEndpointId: r.model_endpoint_id ? String(r.model_endpoint_id) : undefined,
+      egressPolicy: String(r.egress_policy) as BotProfile['egressPolicy'],
+      allowedCapabilities: JSON.parse(String(r.allowed_capabilities_json)) as string[],
+      dailyBudgetUsd: Number(r.daily_budget_usd),
+      dailyBudgetTokens: Number(r.daily_budget_tokens),
+      frozen: Number(r.frozen) === 1,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  // --- Bot Shares (Multiplayer) ---
+  saveBotShare(share: BotShare): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_bot_shares (id, org_id, bot_id, granted_by_user_id, target_type, target_id, grant_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        share.id,
+        share.orgId,
+        share.botId,
+        share.grantedByUserId,
+        share.targetType,
+        share.targetId,
+        share.grantId,
+        share.createdAt,
+      );
+  }
+
+  listBotShares(orgId: string, botId?: string): BotShare[] {
+    const rows = botId
+      ? (this.db.prepare('SELECT * FROM ws_bot_shares WHERE org_id = ? AND bot_id = ?').all(orgId, botId) as Record<
+          string,
+          unknown
+        >[])
+      : (this.db.prepare('SELECT * FROM ws_bot_shares WHERE org_id = ?').all(orgId) as Record<string, unknown>[]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      botId: String(r.bot_id),
+      grantedByUserId: String(r.granted_by_user_id),
+      targetType: String(r.target_type) as BotShare['targetType'],
+      targetId: String(r.target_id),
+      grantId: String(r.grant_id),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  canUserAccessBot(user: WorkforceUser, bot: BotProfile): boolean {
+    if (bot.ownerUserId === user.id) return true;
+    if (user.roles.includes('admin')) return true;
+    const shares = this.listBotShares(bot.orgId, bot.id);
+    return shares.some(
+      (s) =>
+        (s.targetType === 'org' && s.targetId === user.orgId) ||
+        (s.targetType === 'user' && s.targetId === user.id) ||
+        (s.targetType === 'group' && user.groups.includes(s.targetId)),
+    );
+  }
+
+  // --- Channels & Messages ---
+  saveChannel(channel: Channel): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_channels (id, org_id, name, kind, created_by_user_id, member_user_ids_json, bot_ids_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        channel.id,
+        channel.orgId,
+        channel.name,
+        channel.kind,
+        channel.createdByUserId,
+        JSON.stringify(channel.memberUserIds),
+        JSON.stringify(channel.botIds),
+        channel.createdAt,
+      );
+  }
+
+  getChannel(channelId: string): Channel | undefined {
+    const row = this.db.prepare('SELECT * FROM ws_channels WHERE id = ?').get(channelId) as Record<string, unknown> | undefined;
+    return row ? this.mapChannel(row) : undefined;
+  }
+
+  listChannelsForUser(orgId: string, userId: string): Channel[] {
+    const rows = this.db.prepare('SELECT * FROM ws_channels WHERE org_id = ? ORDER BY created_at ASC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapChannel(r)).filter((c) => c.memberUserIds.includes(userId));
+  }
+
+  private mapChannel(r: Record<string, unknown>): Channel {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      name: String(r.name),
+      kind: String(r.kind) as Channel['kind'],
+      createdByUserId: String(r.created_by_user_id),
+      memberUserIds: JSON.parse(String(r.member_user_ids_json)) as string[],
+      botIds: JSON.parse(String(r.bot_ids_json)) as string[],
+      createdAt: String(r.created_at),
+    };
+  }
+
+  appendMessage(msg: ChannelMessage): void {
+    this.db
+      .prepare(
+        `INSERT INTO ws_messages (id, org_id, channel_id, author_id, author_type, author_name, content, run_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        msg.id,
+        msg.orgId,
+        msg.channelId,
+        msg.authorId,
+        msg.authorType,
+        msg.authorName,
+        msg.content,
+        msg.runId ?? null,
+        msg.createdAt,
+      );
+  }
+
+  listMessages(channelId: string, limit = 100): ChannelMessage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_messages WHERE channel_id = ? ORDER BY created_at ASC LIMIT ?')
+      .all(channelId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      authorId: String(r.author_id),
+      authorType: String(r.author_type) as ChannelMessage['authorType'],
+      authorName: String(r.author_name),
+      content: String(r.content),
+      runId: r.run_id ? String(r.run_id) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // --- Pending Approvals ---
+  savePendingApproval(ap: PendingApproval): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_pending_approvals
+         (request_id, org_id, channel_id, run_id, bot_id, actor_user_id, approver_group, capability,
+          input_json, input_hash, action_token, reason, guardrail_triggered, status, resolved_by_user_id, resolved_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ap.requestId,
+        ap.orgId,
+        ap.channelId,
+        ap.runId,
+        ap.botId,
+        ap.actorUserId,
+        ap.approverGroup ?? null,
+        ap.capability,
+        JSON.stringify(ap.input),
+        ap.inputHash,
+        ap.actionToken,
+        ap.reason,
+        ap.guardrailTriggered ? 1 : 0,
+        ap.status,
+        ap.resolvedByUserId ?? null,
+        ap.resolvedAt ?? null,
+        ap.createdAt,
+      );
+  }
+
+  getPendingApproval(requestId: string): PendingApproval | undefined {
+    const r = this.db.prepare('SELECT * FROM ws_pending_approvals WHERE request_id = ?').get(requestId) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapApproval(r) : undefined;
+  }
+
+  listPendingApprovals(orgId: string, status?: PendingApproval['status']): PendingApproval[] {
+    const rows = status
+      ? (this.db
+          .prepare('SELECT * FROM ws_pending_approvals WHERE org_id = ? AND status = ? ORDER BY created_at DESC')
+          .all(orgId, status) as Record<string, unknown>[])
+      : (this.db
+          .prepare('SELECT * FROM ws_pending_approvals WHERE org_id = ? ORDER BY created_at DESC')
+          .all(orgId) as Record<string, unknown>[]);
+    return rows.map((r) => this.mapApproval(r));
+  }
+
+  private mapApproval(r: Record<string, unknown>): PendingApproval {
+    return {
+      requestId: String(r.request_id),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      runId: String(r.run_id),
+      botId: String(r.bot_id),
+      actorUserId: String(r.actor_user_id),
+      approverGroup: r.approver_group ? String(r.approver_group) : undefined,
+      capability: String(r.capability),
+      input: JSON.parse(String(r.input_json)) as Record<string, unknown>,
+      inputHash: String(r.input_hash),
+      actionToken: String(r.action_token),
+      reason: String(r.reason),
+      guardrailTriggered: Number(r.guardrail_triggered) === 1,
+      status: String(r.status) as PendingApproval['status'],
+      resolvedByUserId: r.resolved_by_user_id ? String(r.resolved_by_user_id) : undefined,
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : undefined,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  // --- Memory Hygiene (Review Queue + Scope Isolation + TTL) ---
+  saveMemory(mem: MemoryItem): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_memories
+         (id, org_id, scope, owner_user_id, channel_id, bot_id, content, provenance_run_id, provenance_source, status, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        mem.id,
+        mem.orgId,
+        mem.scope,
+        mem.ownerUserId ?? null,
+        mem.channelId ?? null,
+        mem.botId,
+        mem.content,
+        mem.provenanceRunId ?? null,
+        mem.provenanceSource ?? null,
+        mem.status,
+        mem.expiresAt ?? null,
+        mem.createdAt,
+        mem.updatedAt,
+      );
+  }
+
+  getMemory(id: string): MemoryItem | undefined {
+    const r = this.db.prepare('SELECT * FROM ws_memories WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapMemory(r) : undefined;
+  }
+
+  listMemories(orgId: string, filter?: { scope?: MemoryScope; status?: MemoryStatus; botId?: string }): MemoryItem[] {
+    const rows = this.db.prepare('SELECT * FROM ws_memories WHERE org_id = ? ORDER BY created_at DESC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows
+      .map((r) => this.mapMemory(r))
+      .filter((m) => (!filter?.scope || m.scope === filter.scope) && (!filter?.status || m.status === filter.status) && (!filter?.botId || m.botId === filter.botId));
+  }
+
+  /**
+   * Enforces multiplayer memory partitioning + review status + TTL expiration:
+   * - Only `approved` memories that have not expired are recalled.
+   * - In multiplayer group channels (`kind !== 'direct'`), `personal` memories are NEVER recalled.
+   * - In direct 1:1 channels, only the active user's own `personal` memories (plus `org`) are recalled.
+   */
+  recallMemoriesForChannel(channel: Channel, actorUserId: string, botId: string, now = new Date()): MemoryItem[] {
+    const nowMs = now.getTime();
+    return this.listMemories(channel.orgId, { status: 'approved', botId }).filter((m) => {
+      if (m.expiresAt && new Date(m.expiresAt).getTime() <= nowMs) return false;
+      if (m.scope === 'org') return true;
+      if (m.scope === 'channel') return m.channelId === channel.id;
+      if (m.scope === 'personal') {
+        return channel.kind === 'direct' && m.ownerUserId === actorUserId;
+      }
+      return false;
+    });
+  }
+
+  private mapMemory(r: Record<string, unknown>): MemoryItem {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      scope: String(r.scope) as MemoryScope,
+      ownerUserId: r.owner_user_id ? String(r.owner_user_id) : undefined,
+      channelId: r.channel_id ? String(r.channel_id) : undefined,
+      botId: String(r.bot_id),
+      content: String(r.content),
+      provenanceRunId: r.provenance_run_id ? String(r.provenance_run_id) : undefined,
+      provenanceSource: r.provenance_source ? String(r.provenance_source) : undefined,
+      status: String(r.status) as MemoryStatus,
+      expiresAt: r.expires_at ? String(r.expires_at) : undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  // --- Hash-Chained Immutable Audit Ledger ---
+  appendAuditEvent(
+    ev: Omit<AuditEvent, 'seq' | 'id' | 'prevHash' | 'eventHash' | 'createdAt'> & { id?: string; createdAt?: string },
+  ): AuditEvent {
+    const last = this.db
+      .prepare('SELECT event_hash FROM ws_audit_events WHERE org_id = ? ORDER BY seq DESC LIMIT 1')
+      .get(ev.orgId) as { event_hash?: string } | undefined;
+    const prevHash = last?.event_hash ?? 'GENESIS';
+    const id = ev.id ?? `aud_${randomUUID()}`;
+    const createdAt = ev.createdAt ?? new Date().toISOString();
+    const canonical = JSON.stringify({
+      id,
+      orgId: ev.orgId,
+      channelId: ev.channelId ?? null,
+      botId: ev.botId ?? null,
+      actorId: ev.actorId,
+      initiatorKind: ev.initiatorKind,
+      credentialKind: ev.credentialKind,
+      guardrailTriggered: ev.guardrailTriggered,
+      capability: ev.capability,
+      decision: ev.decision,
+      receiptId: ev.receiptId ?? null,
+      summary: ev.summary,
+      createdAt,
+    });
+    const eventHash = createHash('sha256').update(`${prevHash}|${canonical}`).digest('hex');
+
+    const info = this.db
+      .prepare(
+        `INSERT INTO ws_audit_events
+         (id, org_id, channel_id, bot_id, actor_id, initiator_kind, credential_kind, guardrail_triggered,
+          capability, decision, receipt_id, summary, prev_hash, event_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        ev.orgId,
+        ev.channelId ?? null,
+        ev.botId ?? null,
+        ev.actorId,
+        ev.initiatorKind,
+        ev.credentialKind,
+        ev.guardrailTriggered ? 1 : 0,
+        ev.capability,
+        ev.decision,
+        ev.receiptId ?? null,
+        ev.summary,
+        prevHash,
+        eventHash,
+        createdAt,
+      );
+
+    return {
+      seq: Number(info.lastInsertRowid),
+      id,
+      orgId: ev.orgId,
+      channelId: ev.channelId,
+      botId: ev.botId,
+      actorId: ev.actorId,
+      initiatorKind: ev.initiatorKind,
+      credentialKind: ev.credentialKind,
+      guardrailTriggered: ev.guardrailTriggered,
+      capability: ev.capability,
+      decision: ev.decision,
+      receiptId: ev.receiptId,
+      summary: ev.summary,
+      prevHash,
+      eventHash,
+      createdAt,
+    };
+  }
+
+  listAuditEvents(orgId: string, limit = 100): AuditEvent[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_audit_events WHERE org_id = ? ORDER BY seq DESC LIMIT ?')
+      .all(orgId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      seq: Number(r.seq),
+      id: String(r.id),
+      orgId: String(r.org_id),
+      channelId: r.channel_id ? String(r.channel_id) : undefined,
+      botId: r.bot_id ? String(r.bot_id) : undefined,
+      actorId: String(r.actor_id),
+      initiatorKind: String(r.initiator_kind) as AuditEvent['initiatorKind'],
+      credentialKind: String(r.credential_kind) as AuditEvent['credentialKind'],
+      guardrailTriggered: Number(r.guardrail_triggered) === 1,
+      capability: String(r.capability),
+      decision: String(r.decision) as AuditEvent['decision'],
+      receiptId: r.receipt_id ? String(r.receipt_id) : undefined,
+      summary: String(r.summary),
+      prevHash: String(r.prev_hash),
+      eventHash: String(r.event_hash),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  verifyAuditChain(orgId: string): { valid: boolean; checked: number } {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_audit_events WHERE org_id = ? ORDER BY seq ASC')
+      .all(orgId) as Record<string, unknown>[];
+    let expectedPrev = 'GENESIS';
+    for (const r of rows) {
+      if (String(r.prev_hash) !== expectedPrev) return { valid: false, checked: rows.length };
+      const canonical = JSON.stringify({
+        id: String(r.id),
+        orgId: String(r.org_id),
+        channelId: r.channel_id ? String(r.channel_id) : null,
+        botId: r.bot_id ? String(r.bot_id) : null,
+        actorId: String(r.actor_id),
+        initiatorKind: String(r.initiator_kind),
+        credentialKind: String(r.credential_kind),
+        guardrailTriggered: Number(r.guardrail_triggered) === 1,
+        capability: String(r.capability),
+        decision: String(r.decision),
+        receiptId: r.receipt_id ? String(r.receipt_id) : null,
+        summary: String(r.summary),
+        createdAt: String(r.created_at),
+      });
+      const computed = createHash('sha256').update(`${expectedPrev}|${canonical}`).digest('hex');
+      if (computed !== String(r.event_hash)) return { valid: false, checked: rows.length };
+      expectedPrev = computed;
+    }
+    return { valid: true, checked: rows.length };
+  }
+
+  exportSnapshot(orgId: string): WorkforceBackupSnapshot {
+    return {
+      orgId,
+      exportedAt: new Date().toISOString(),
+      users: this.listUsers(orgId),
+      bots: this.listBots(orgId),
+      shares: this.listBotShares(orgId),
+      channels: (
+        this.db.prepare('SELECT * FROM ws_channels WHERE org_id = ? ORDER BY created_at ASC').all(orgId) as Record<
+          string,
+          unknown
+        >[]
+      ).map((r) => this.mapChannel(r)),
+      messages: (
+        this.db.prepare('SELECT * FROM ws_messages WHERE org_id = ? ORDER BY created_at ASC').all(orgId) as Record<
+          string,
+          unknown
+        >[]
+      ).map((r) => ({
+        id: String(r.id),
+        orgId: String(r.org_id),
+        channelId: String(r.channel_id),
+        authorId: String(r.author_id),
+        authorType: String(r.author_type) as ChannelMessage['authorType'],
+        authorName: String(r.author_name),
+        content: String(r.content),
+        runId: r.run_id ? String(r.run_id) : undefined,
+        createdAt: String(r.created_at),
+      })),
+      memories: this.listMemories(orgId),
+      auditEvents: this.listAuditEvents(orgId, 10_000).reverse(),
+    };
+  }
+
+  importSnapshot(snap: WorkforceBackupSnapshot): void {
+    for (const u of snap.users) this.upsertUser(u);
+    for (const b of snap.bots) this.saveBot(b);
+    for (const s of snap.shares) this.saveBotShare(s);
+    for (const c of snap.channels) this.saveChannel(c);
+    for (const m of snap.messages) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO ws_messages (id, org_id, channel_id, author_id, author_type, author_name, content, run_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(m.id, m.orgId, m.channelId, m.authorId, m.authorType, m.authorName, m.content, m.runId ?? null, m.createdAt);
+    }
+    for (const mem of snap.memories) this.saveMemory(mem);
+  }
+}
