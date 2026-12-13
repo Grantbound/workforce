@@ -247,3 +247,53 @@ test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all',
   }
 });
 
+test('Pending approval actionTokens remain valid across Control Plane restarts', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'gb-wf-restart-ap-'));
+  try {
+    const engine1 = new WorkforceEngine({ dataDir });
+    const admin = engine1.createUser({
+      email: 'admin@acme.test',
+      displayName: 'Alex Rivera',
+      roles: ['admin', 'member'],
+      groups: ['all-employees', 'approvers'],
+    });
+    const { channel } = engine1.provisionSetupArchitect(admin.id);
+    const res = await engine1.sendMessage({
+      channelId: channel.id,
+      actorUserId: admin.id,
+      content: 'Create coworker named Post-Restart Bot',
+    });
+    assert.equal(res.pendingApprovals.length, 1);
+    const ap = res.pendingApprovals[0]!;
+    engine1.close();
+
+    // Restart engine on the same dataDir — actionToken must still verify without INVALID_ACTION_TOKEN
+    const engine2 = new WorkforceEngine({ dataDir });
+    await assert.rejects(
+      () =>
+        engine2.resolveApproval({
+          requestId: ap.requestId,
+          approverUserId: admin.id,
+          decision: 'approve',
+          actionToken: 'forged-token',
+          inputHash: ap.inputHash,
+        }),
+      /INVALID_ACTION_TOKEN/,
+    );
+
+    const resolved = await engine2.resolveApproval({
+      requestId: ap.requestId,
+      approverUserId: admin.id,
+      decision: 'approve',
+      actionToken: ap.actionToken,
+      inputHash: ap.inputHash,
+    });
+    assert.equal(resolved.status, 'approved');
+    assert.ok(engine2.store.listBots(engine2.orgId).some((b) => b.name === 'Post-Restart Bot'));
+    engine2.close();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+
