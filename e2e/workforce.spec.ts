@@ -239,6 +239,12 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await expect(page.getByRole('heading', { name: '#revenue-war-room' })).toBeVisible();
     await expect(page.locator('.sidebar .channel-btn', { hasText: '#revenue-war-room' })).toBeVisible();
 
+    // Also verify editing a channel directly from the sidebar Edit button
+    await page.locator('.sidebar').getByRole('button', { name: 'Edit #revenue-war-room' }).click();
+    await expect(chModal.getByRole('heading', { name: 'Channel Settings' })).toBeVisible();
+    await chModal.getByRole('button', { name: 'Cancel' }).click();
+    await expect(page.locator('.modal-sheet')).toHaveCount(0);
+
     // Switch back to Ops Helper direct chat for Computer verification
     await page.locator('.sidebar .coworker-select-btn', { hasText: 'Ops Helper' }).click();
     await expect(page.getByRole('heading', { name: 'Ops Helper' })).toBeVisible();

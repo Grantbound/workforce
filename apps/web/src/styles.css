@@ -225,8 +225,27 @@ code, pre {
   color: #0f172a;
 }
 
+.channel-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--radius-sm);
+  padding-right: 4px;
+  transition: background 0.12s ease;
+}
+
+.channel-item:hover {
+  background: var(--bg-sidebar-hover);
+}
+
+.channel-item.active {
+  background: #1f2937;
+  box-shadow: inset 2.5px 0 0 #6366f1;
+}
+
 .channel-btn {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   text-align: left;
   padding: 7px 10px;
   border-radius: var(--radius-sm);
@@ -239,19 +258,42 @@ code, pre {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  transition: background 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
+.channel-item:hover .channel-btn,
 .channel-btn:hover {
-  background: var(--bg-sidebar-hover);
   color: #ffffff;
 }
 
 .channel-btn.active {
-  background: #1f2937;
   color: #ffffff;
   font-weight: 600;
-  box-shadow: inset 2.5px 0 0 #6366f1;
+}
+
+.channel-edit-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9ca3af;
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.channel-item:hover .channel-edit-btn,
+.channel-item.active .channel-edit-btn,
+.channel-edit-btn:focus-visible {
+  opacity: 1;
+}
+
+.channel-edit-btn:hover {
+  background: #374151;
+  color: #ffffff;
 }
 
 .coworker-item {

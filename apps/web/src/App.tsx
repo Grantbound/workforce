@@ -2332,26 +2332,37 @@ export function App() {
               const guarded = state.channelGuardrails.some((g) => g.channelId === ch.id && g.armed);
               const chWorking = Boolean(liveRunsByChannel[ch.id] || sendingChannels[ch.id]);
               return (
-                <button
-                  key={ch.id}
-                  className={`channel-btn ${isSelected ? 'active' : ''}`}
-                  onClick={() => {
-                    setActiveChannelId(ch.id);
-                    setTab('workspace');
-                    setMobilePane('chat');
-                    setDrawerOpen(false);
-                  }}
-                >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name}</span>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    {chWorking && <span className="bot-status-dot working" title="Coworker responding…" />}
-                    {guarded && (
-                      <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }} title="Extra review active">
-                        Review
-                      </span>
-                    )}
-                  </span>
-                </button>
+                <div key={ch.id} className={`channel-item ${isSelected ? 'active' : ''}`}>
+                  <button
+                    type="button"
+                    className={`channel-btn ${isSelected ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveChannelId(ch.id);
+                      setTab('workspace');
+                      setMobilePane('chat');
+                      setDrawerOpen(false);
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      {chWorking && <span className="bot-status-dot working" title="Coworker responding…" />}
+                      {guarded && (
+                        <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }} title="Extra review active">
+                          Review
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="channel-edit-btn"
+                    onClick={() => openEditChannelModal(ch)}
+                    title={`Edit ${ch.name} (name, members, coworkers, permissions)`}
+                    aria-label={`Edit ${ch.name}`}
+                  >
+                    Edit
+                  </button>
+                </div>
               );
             })}
           {groupChannels.length === 0 && (
