@@ -2,6 +2,17 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
+import {
+  buildClearSessionCookie,
+  buildSessionCookie,
+  generateSessionToken,
+  hashPassword,
+  hashSessionToken,
+  parseCookies,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
+  verifyPassword,
+} from './auth.js';
 import { executeTypedBotHandoff } from './handoff.js';
 import { handleMcpJsonRpc, type JsonRpcRequest } from './mcp.js';
 import type { WorkforceEngine } from './runtime.js';
@@ -41,8 +52,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
       // Localhost / private CORS for dev Vite UI
       res.setHeader('Access-Control-Allow-Origin', req.headers.origin ?? '*');
+      if (req.headers.origin) {
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+      }
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Actor-User-Id, Idempotency-Key');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Actor-User-Id, X-Require-Session, Idempotency-Key');
       if (method === 'OPTIONS') {
         res.writeHead(204);
         res.end();
@@ -120,11 +134,161 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, rpcResponse);
       }
 
+      // --- Session Auth Helpers (HttpOnly Cookie + Scrypt Password Hashing) ---
+      const isHttpsReq = req.headers['x-forwarded-proto'] === 'https';
+      const resolveSessionUser = () => {
+        const cookies = parseCookies(req.headers.cookie);
+        const rawTok = cookies[SESSION_COOKIE_NAME];
+        if (!rawTok) return undefined;
+        const sess = engine.store.getSessionByTokenHash(hashSessionToken(rawTok));
+        if (!sess) return undefined;
+        if (Date.parse(sess.expiresAt) <= Date.now()) {
+          engine.store.deleteSessionByTokenHash(sess.tokenHash);
+          return undefined;
+        }
+        const u = engine.store.getUser(sess.userId);
+        if (!u || !u.active) {
+          engine.store.deleteSessionByTokenHash(sess.tokenHash);
+          return undefined;
+        }
+        return u;
+      };
+
+      const issueSessionCookie = (userId: string): string => {
+        const { token, tokenHash } = generateSessionToken();
+        const now = new Date();
+        const expiresAt = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000).toISOString();
+        engine.store.saveSession({
+          tokenHash,
+          orgId: engine.orgId,
+          userId,
+          expiresAt,
+          createdAt: now.toISOString(),
+        });
+        return buildSessionCookie(token, SESSION_TTL_SECONDS, isHttpsReq);
+      };
+
+      // Session Auth Endpoints
+      if (pathname === `${orgPrefix}/auth/me` && method === 'GET') {
+        const users = engine.store.listUsers(engine.orgId);
+        const sessionUser = resolveSessionUser();
+        return sendJson(res, 200, {
+          authenticated: Boolean(sessionUser),
+          hasUsers: users.length > 0,
+          user: sessionUser,
+          idpProviders: engine.identity.listProviders(engine.orgId),
+        });
+      }
+
+      if (pathname === `${orgPrefix}/auth/login` && method === 'POST') {
+        const body = await readJson(req);
+        const email = String(body.email ?? '').trim();
+        const password = String(body.password ?? '');
+        if (!email || !password) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'Email and password are required.' });
+        }
+        const user = engine.store.getUserByEmail(engine.orgId, email);
+        if (!user) {
+          return sendJson(res, 401, { error: 'invalid_credentials', detail: 'Invalid email or password.' });
+        }
+        if (!user.active) {
+          return sendJson(res, 403, {
+            error: 'account_deactivated',
+            detail: 'This account has been deactivated. Contact a workspace admin.',
+          });
+        }
+        const storedHash = engine.store.getUserPasswordHash(user.id);
+        if (storedHash) {
+          if (!verifyPassword(password, storedHash)) {
+            return sendJson(res, 401, { error: 'invalid_credentials', detail: 'Invalid email or password.' });
+          }
+        } else {
+          // Legacy upgraded user without a password yet: allow first-time password enrollment (6+ chars)
+          if (password.length < 6) {
+            return sendJson(res, 400, {
+              error: 'password_too_short',
+              detail: 'Please choose a password of at least 6 characters to secure your account.',
+            });
+          }
+          engine.store.setUserPasswordHash(user.id, hashPassword(password));
+        }
+
+        const setCookie = issueSessionCookie(user.id);
+        engine.store.appendAuditEvent({
+          orgId: engine.orgId,
+          actorId: user.id,
+          initiatorKind: 'person',
+          credentialKind: 'local_session',
+          guardrailTriggered: false,
+          capability: 'auth.login',
+          decision: 'allowed',
+          summary: `${user.displayName} signed in`,
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': setCookie,
+        });
+        res.end(JSON.stringify({ user }));
+        return;
+      }
+
+      if (pathname === `${orgPrefix}/auth/logout` && method === 'POST') {
+        const cookies = parseCookies(req.headers.cookie);
+        const rawTok = cookies[SESSION_COOKIE_NAME];
+        if (rawTok) {
+          engine.store.deleteSessionByTokenHash(hashSessionToken(rawTok));
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': buildClearSessionCookie(),
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (pathname === `${orgPrefix}/auth/password` && method === 'POST') {
+        const sessionUser = resolveSessionUser();
+        const body = await readJson(req);
+        const targetUserId = String(body.targetUserId ?? sessionUser?.id ?? '').trim();
+        const newPassword = String(body.newPassword ?? '');
+        if (!sessionUser) {
+          return sendJson(res, 401, { error: 'unauthenticated', detail: 'Sign in to change password.' });
+        }
+        if (newPassword.length < 6) {
+          return sendJson(res, 400, { error: 'password_too_short', detail: 'New password must be at least 6 characters.' });
+        }
+        const isSelf = targetUserId === sessionUser.id;
+        const isAdmin = sessionUser.roles.includes('admin');
+        if (!isSelf && !isAdmin) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'Only workspace admins can reset another user password.' });
+        }
+        if (isSelf) {
+          const existingHash = engine.store.getUserPasswordHash(sessionUser.id);
+          if (existingHash) {
+            const currentPassword = String(body.currentPassword ?? '');
+            if (!verifyPassword(currentPassword, existingHash)) {
+              return sendJson(res, 401, { error: 'invalid_password', detail: 'Current password is incorrect.' });
+            }
+          }
+        }
+        const target = engine.store.getUser(targetUserId);
+        if (!target) return sendJson(res, 404, { error: 'user_not_found' });
+        engine.store.setUserPasswordHash(target.id, hashPassword(newPassword));
+        return sendJson(res, 200, { ok: true });
+      }
+
       // Aggregated workspace & governance state for UI bootstrap
       if (pathname === `${orgPrefix}/state` && method === 'GET') {
-        const actorUserId = String(req.headers['x-actor-user-id'] ?? url.searchParams.get('userId') ?? '');
         const users = engine.store.listUsers(engine.orgId);
-        const activeUser = users.find((u) => u.id === actorUserId) ?? users[0];
+        const sessionUser = resolveSessionUser();
+        const requireSession = req.headers['x-require-session'] === '1';
+        if (requireSession && users.length > 0 && !sessionUser) {
+          return sendJson(res, 401, { error: 'unauthenticated', detail: 'Please sign in to access this workspace.' });
+        }
+        const actorUserId = sessionUser
+          ? sessionUser.id
+          : String(req.headers['x-actor-user-id'] ?? url.searchParams.get('userId') ?? '');
+        const activeUser = sessionUser ?? users.find((u) => u.id === actorUserId) ?? users[0];
         const bots = engine.store.listBots(engine.orgId);
         const channels = activeUser ? engine.store.listChannelsForUser(engine.orgId, activeUser.id) : [];
         const approvals = engine.store.listPendingApprovals(engine.orgId);
@@ -177,8 +341,13 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const body = await readJson(req);
         const displayName = String(body.displayName ?? '').trim();
         const email = String(body.email ?? '').trim();
+        const password = typeof body.password === 'string' ? body.password : '';
         if (!displayName || !email) {
           return sendJson(res, 400, { error: 'validation_error', detail: 'displayName and email are required.' });
+        }
+        const existingEmail = engine.store.getUserByEmail(engine.orgId, email);
+        if (existingEmail) {
+          return sendJson(res, 409, { error: 'email_exists', detail: `A user with email "${email}" already exists.` });
         }
         const isFirstUser = engine.store.listUsers(engine.orgId).length === 0;
         const roles = Array.isArray(body.roles)
@@ -192,6 +361,18 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           roles,
           groups: Array.isArray(body.groups) ? (body.groups as string[]) : ['all-employees'],
         });
+        if (password.length >= 6) {
+          engine.store.setUserPasswordHash(user.id, hashPassword(password));
+        }
+        if (isFirstUser) {
+          const setCookie = issueSessionCookie(user.id);
+          res.writeHead(201, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Set-Cookie': setCookie,
+          });
+          res.end(JSON.stringify({ user }));
+          return;
+        }
         return sendJson(res, 201, { user });
       }
 
@@ -211,8 +392,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           active: body.active !== undefined ? Boolean(body.active) : existing.active,
         };
         engine.store.upsertUser(updated);
+        if (typeof body.password === 'string' && body.password.length >= 6) {
+          engine.store.setUserPasswordHash(updated.id, hashPassword(body.password));
+        }
         if (!updated.active) {
           engine.connectors.revokeAllUserConnections(updated.id);
+          engine.store.deleteSessionsForUser(updated.id);
         }
         return sendJson(res, 200, { user: updated });
       }
@@ -880,7 +1065,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
             headers['Service-Worker-Allowed'] = '/';
           } else if (rel === 'manifest.webmanifest' || rel === 'index.html') {
-            headers['Cache-Control'] = 'no-cache';
+            headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
           } else if (rel.startsWith('assets/')) {
             headers['Cache-Control'] = 'public, max-age=31536000, immutable';
           }
@@ -890,7 +1075,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
         const indexHtml = join(staticRoot, 'index.html');
         if (existsSync(indexHtml)) {
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache, no-store, must-revalidate' });
           res.end(readFileSync(indexHtml));
           return;
         }

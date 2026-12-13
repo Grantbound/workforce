@@ -2,7 +2,7 @@
 // Security invariant: NEVER cache /api/*, /scim/*, or SSE streams so authorization,
 // HMAC approvals, and audit logs are always served live from the Control Plane.
 
-const CACHE_VERSION = 'gb-workforce-shell-v1';
+const CACHE_VERSION = 'gb-workforce-shell-v2';
 const PRECACHE_URLS = [
   '/',
   '/manifest.webmanifest',

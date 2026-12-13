@@ -14,3 +14,4 @@ export * from './siem.js';
 export * from './agui.js';
 export * from './mcp.js';
 export * from './bridges.js';
+export * from './auth.js';
