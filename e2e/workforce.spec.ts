@@ -22,7 +22,12 @@ async function getFreePort(): Promise<number> {
 async function startWorkforceProcess(dataDir: string, port: number): Promise<ChildProcess> {
   const child = spawn(process.execPath, [CLI_ENTRY, 'serve', '--port', String(port)], {
     cwd: process.cwd(),
-    env: { ...process.env, GRANTBOUND_DATA_DIR: dataDir, HOST: '127.0.0.1' },
+    env: {
+      ...process.env,
+      GRANTBOUND_DATA_DIR: dataDir,
+      HOST: '127.0.0.1',
+      GRANTBOUND_DISABLE_BRIDGE_OUTBOUND: '1',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -224,6 +229,34 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await page.getByRole('button', { name: 'Connect Server' }).click();
     await expect(page.locator('tr', { hasText: 'Linear' })).toBeVisible();
 
+    // 2b. Messaging Channels: Add coworker to Slack (Events API) and Microsoft Teams
+    await page.getByRole('button', { name: '+ Add to Slack / Teams' }).click();
+    const bridgeModal = page.locator('.modal-sheet');
+    await bridgeModal.getByPlaceholder('e.g. Ops Helper in #it-helpdesk').fill('Ops Helper in Slack');
+    await bridgeModal.locator('label', { hasText: 'Connection Mode' }).locator('select').selectOption('events_api');
+    await bridgeModal.getByPlaceholder('xoxb-...').fill('xoxb-e2e-secret-token');
+    await bridgeModal.getByPlaceholder('Used to verify incoming Slack webhook requests').fill('slack-e2e-signing-secret');
+    await bridgeModal.getByRole('button', { name: 'Connect to Slack' }).click();
+
+    const slackBridgeRow = page.locator('tr', { hasText: 'Ops Helper in Slack' });
+    await expect(slackBridgeRow).toBeVisible();
+    await expect(slackBridgeRow.getByText('Slack · Events Webhook')).toBeVisible();
+    await slackBridgeRow.getByRole('button', { name: 'Pause' }).click();
+    await expect(slackBridgeRow.getByText('Paused')).toBeVisible();
+    await slackBridgeRow.getByRole('button', { name: 'Enable' }).click();
+    await expect(slackBridgeRow.getByText('Active')).toBeVisible();
+
+    await page.getByRole('button', { name: '+ Add to Slack / Teams' }).click();
+    await bridgeModal.getByRole('button', { name: 'Microsoft Teams', exact: true }).click();
+    await bridgeModal.getByPlaceholder('e.g. Ops Helper in Teams').fill('Ops Helper in Teams');
+    await bridgeModal.getByPlaceholder('00000000-0000-0000-0000-000000000000').fill('11111111-2222-3333-4444-555555555555');
+    await bridgeModal.getByPlaceholder('Saved encrypted locally').fill('teams-e2e-client-secret');
+    await bridgeModal.getByRole('button', { name: 'Connect to Teams' }).click();
+
+    const teamsBridgeRow = page.locator('tr', { hasText: 'Ops Helper in Teams' });
+    await expect(teamsBridgeRow).toBeVisible();
+    await expect(teamsBridgeRow.getByText('Microsoft Teams')).toBeVisible();
+
     // 3. Automations: create + run now + pause
     await page.locator('.nav-item', { hasText: 'Automations' }).click();
     await page.getByRole('button', { name: '+ New Automation' }).click();
@@ -263,10 +296,12 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await jordanRow.getByRole('button', { name: 'Deactivate' }).click();
     await expect(jordanRow.getByText('Deactivated')).toBeVisible();
 
-    // Workspace & Security: verify encrypted key & Emergency Controls (Pause All / Resume All)
+    // Workspace & Security: verify encrypted keys & Emergency Controls (Pause All / Resume All)
     await page.getByRole('button', { name: 'Workspace & Security' }).click();
     await expect(page.getByText(/Activity Log Verified/i)).toBeVisible();
     await expect(page.getByText(/MCP Key \(linear\)/i)).toBeVisible();
+    await expect(page.getByText(/Slack Bot Token/i)).toBeVisible();
+    await expect(page.getByText(/Microsoft Teams Bot Secret/i)).toBeVisible();
 
     page.once('dialog', (dialog) => dialog.accept());
     await page.getByRole('button', { name: 'Pause All Coworkers' }).click();

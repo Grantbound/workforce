@@ -455,12 +455,16 @@ AI Models:
   models add --provider <kind> --model <id> [--label "..."] [--url "..."] [--api-key "..."]
   models set-default <endpointId> | remove <endpointId>
 
-Apps & MCP Servers:
+Apps, MCP Servers & Messaging Bridges:
   connectors list [--user <userId>]
   connectors connect <connectorId> [--user <userId>]
   connectors disconnect <connectorId> [--user <userId>]
   connectors grant <botId> <connectorId> | revoke <botId> <connectorId>
   connectors add-mcp --id <slug> --name "..." --url "https://..." [--api-key "..."]
+  bridges list
+  bridges add slack --bot <botId> [--name "..."] [--mode socket_mode|events_api] [--bot-token xoxb-...] [--app-token xapp-...] [--signing-secret ...]
+  bridges add teams --bot <botId> [--name "..."] --app-id <azureAppId> [--bot-token <clientSecret>] [--signing-secret ...] [--tenant-id ...]
+  bridges enable <bridgeId> | disable <bridgeId> | remove <bridgeId>
 
 Automations, Knowledge, Safety & Ops:
   routines list | create --name "..." --bot <id> --channel <id> --prompt "..." [--interval 60]
@@ -964,6 +968,47 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'bridges') {
+    if (sub === 'list') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_bridges'));
+    } else if (sub === 'add' && (positional[1] === 'slack' || positional[1] === 'teams')) {
+      const provider = positional[1];
+      const allowlist =
+        typeof flags.channels === 'string'
+          ? flags.channels.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_configure_bridge', {
+          provider,
+          botId: String(flags.bot ?? ''),
+          name: typeof flags.name === 'string' ? flags.name : undefined,
+          mode: typeof flags.mode === 'string' ? flags.mode : undefined,
+          externalSenderPolicy: flags['external-senders'] === 'guardrail_p50' ? 'guardrail_p50' : 'deny',
+          externalChannelAllowlist: allowlist,
+          appId: typeof flags['app-id'] === 'string' ? flags['app-id'] : undefined,
+          tenantId: typeof flags['tenant-id'] === 'string' ? flags['tenant-id'] : undefined,
+          botToken: typeof flags['bot-token'] === 'string' ? flags['bot-token'] : undefined,
+          signingSecret: typeof flags['signing-secret'] === 'string' ? flags['signing-secret'] : undefined,
+          appToken: typeof flags['app-token'] === 'string' ? flags['app-token'] : undefined,
+        }),
+      );
+    } else if ((sub === 'enable' || sub === 'disable') && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_update_bridge', {
+          bridgeId: positional[1],
+          enabled: sub === 'enable',
+        }),
+      );
+    } else if (sub === 'remove' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_remove_bridge', { bridgeId: positional[1] }));
+    } else {
+      console.error('Usage: bridges list | bridges add slack|teams --bot <id> ... | enable <id> | disable <id> | remove <id>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
   if (cmd === 'serve') {
     const portIdx = args.indexOf('--port');
     const port = portIdx >= 0 ? Number(args[portIdx + 1]) : Number(process.env.PORT ?? 4110);
@@ -975,6 +1020,9 @@ async function main(): Promise<void> {
     });
 
     engine.routines.start(15_000);
+    if (!process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+      engine.bridges.startAllSocketBridges();
+    }
     const staticDir = resolve(process.cwd(), 'apps/web/dist');
     const server = createWorkforceServer({
       engine,

@@ -20,6 +20,7 @@ import {
   type EncryptedBackupEnvelope,
 } from './backup.js';
 import { chunkTextForAgUi, type ActiveRunState, type AgUiEvent } from './agui.js';
+import { MessagingBridgeManager } from './bridges.js';
 import { GrantboundKernel, SETUP_CAPABILITY_IDS } from './kernel.js';
 import { KillSwitchController, type KillResult } from './kill-switch.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
@@ -98,6 +99,7 @@ export class WorkforceEngine {
   readonly killSwitch: KillSwitchController;
   readonly realtime: RealtimeBus;
   readonly routines: RoutineScheduler;
+  readonly bridges: MessagingBridgeManager;
   private readonly activeRuns = new Map<string, ActiveRunState>();
 
   listActiveRuns(): ActiveRunState[] {
@@ -256,6 +258,7 @@ export class WorkforceEngine {
     this.killSwitch = new KillSwitchController();
     this.realtime = options.realtime ?? new InProcessRealtimeBus();
     this.routines = new RoutineScheduler(this);
+    this.bridges = new MessagingBridgeManager(this);
 
     // Reload encrypted vault secrets from SQLite (never stored in plaintext)
     for (const secretRec of this.store.listVaultSecrets(this.orgId)) {
@@ -461,6 +464,7 @@ export class WorkforceEngine {
 
   close(): void {
     this.routines.stop();
+    this.bridges.stopAll();
     this.kernel.close();
     this.store.close();
   }

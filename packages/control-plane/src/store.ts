@@ -11,9 +11,13 @@ import type {
   Channel,
   ChannelGuardrailState,
   ChannelMessage,
+  ExternalSenderPolicy,
   MemoryItem,
   MemoryScope,
   MemoryStatus,
+  MessagingBridgeConfig,
+  MessagingBridgeMode,
+  MessagingBridgeProvider,
   PendingApproval,
   PersistedCheckpoint,
   WorkforceUser,
@@ -227,6 +231,26 @@ export class WorkforceStore {
         cost_out REAL,
         is_default INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_messaging_bridges (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        name TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        target_channel_id TEXT,
+        mode TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        external_sender_policy TEXT NOT NULL DEFAULT 'deny',
+        external_channel_allowlist_json TEXT NOT NULL DEFAULT '[]',
+        app_id TEXT,
+        tenant_id TEXT,
+        bot_token_secret_name TEXT,
+        signing_secret_name TEXT,
+        app_token_secret_name TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
     this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -989,6 +1013,77 @@ export class WorkforceStore {
 
   deleteModelEndpoint(orgId: string, endpointId: string): void {
     this.db.prepare('DELETE FROM ws_model_endpoints WHERE org_id = ? AND id = ?').run(orgId, endpointId);
+  }
+
+  // --- Persisted Enterprise Messaging Bridges (Slack / Microsoft Teams) ---
+  saveMessagingBridge(bridge: MessagingBridgeConfig): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_messaging_bridges (
+          id, org_id, provider, name, bot_id, target_channel_id, mode, enabled,
+          external_sender_policy, external_channel_allowlist_json, app_id, tenant_id,
+          bot_token_secret_name, signing_secret_name, app_token_secret_name, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        bridge.id,
+        bridge.orgId,
+        bridge.provider,
+        bridge.name,
+        bridge.botId,
+        bridge.targetChannelId ?? null,
+        bridge.mode,
+        bridge.enabled ? 1 : 0,
+        bridge.externalSenderPolicy,
+        JSON.stringify(bridge.externalChannelAllowlist ?? []),
+        bridge.appId ?? null,
+        bridge.tenantId ?? null,
+        bridge.botTokenSecretName ?? null,
+        bridge.signingSecretName ?? null,
+        bridge.appTokenSecretName ?? null,
+        bridge.createdAt,
+        bridge.updatedAt,
+      );
+  }
+
+  getMessagingBridge(id: string): MessagingBridgeConfig | undefined {
+    const row = this.db.prepare('SELECT * FROM ws_messaging_bridges WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapBridge(row) : undefined;
+  }
+
+  listMessagingBridges(orgId: string): MessagingBridgeConfig[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_messaging_bridges WHERE org_id = ? ORDER BY created_at ASC')
+      .all(orgId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBridge(r));
+  }
+
+  deleteMessagingBridge(orgId: string, id: string): void {
+    this.db.prepare('DELETE FROM ws_messaging_bridges WHERE org_id = ? AND id = ?').run(orgId, id);
+  }
+
+  private mapBridge(r: Record<string, unknown>): MessagingBridgeConfig {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      provider: String(r.provider) as MessagingBridgeProvider,
+      name: String(r.name),
+      botId: String(r.bot_id),
+      targetChannelId: r.target_channel_id ? String(r.target_channel_id) : undefined,
+      mode: String(r.mode) as MessagingBridgeMode,
+      enabled: Number(r.enabled) === 1,
+      externalSenderPolicy: String(r.external_sender_policy) as ExternalSenderPolicy,
+      externalChannelAllowlist: JSON.parse(String(r.external_channel_allowlist_json ?? '[]')) as string[],
+      appId: r.app_id ? String(r.app_id) : undefined,
+      tenantId: r.tenant_id ? String(r.tenant_id) : undefined,
+      botTokenSecretName: r.bot_token_secret_name ? String(r.bot_token_secret_name) : undefined,
+      signingSecretName: r.signing_secret_name ? String(r.signing_secret_name) : undefined,
+      appTokenSecretName: r.app_token_secret_name ? String(r.app_token_secret_name) : undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
   }
 }
 
