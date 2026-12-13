@@ -93,3 +93,157 @@ test('Setup Architect proposes coworker creation via Grantbound HMAC approval ca
     engine.close();
   }
 });
+
+test('Multiple queued approvals succeed sequentially even after policyVersion advances', async () => {
+  const engine = new WorkforceEngine({ dataDir: ':memory:' });
+  try {
+    const admin = engine.createUser({
+      email: 'admin@acme.test',
+      displayName: 'Alex Rivera',
+      roles: ['admin', 'member'],
+      groups: ['all-employees', 'approvers'],
+    });
+    const { channel } = engine.provisionSetupArchitect(admin.id);
+
+    // Queue two coworker creation approvals back-to-back before approving either
+    const r1 = await engine.sendMessage({
+      channelId: channel.id,
+      actorUserId: admin.id,
+      content: 'Create coworker named Sales Assistant',
+    });
+    const r2 = await engine.sendMessage({
+      channelId: channel.id,
+      actorUserId: admin.id,
+      content: 'Create coworker named Support Assistant',
+    });
+    assert.equal(r1.pendingApprovals.length, 1);
+    assert.equal(r2.pendingApprovals.length, 1);
+
+    const ap1 = r1.pendingApprovals[0]!;
+    const ap2 = r2.pendingApprovals[0]!;
+
+    // Approving #1 installs new policies and bumps kernel policyVersion
+    const res1 = await engine.resolveApproval({
+      requestId: ap1.requestId,
+      approverUserId: admin.id,
+      decision: 'approve',
+      actionToken: ap1.actionToken,
+      inputHash: ap1.inputHash,
+    });
+    assert.equal(res1.status, 'approved');
+
+    // Approving #2 must still succeed cleanly under the updated policyVersion
+    const res2 = await engine.resolveApproval({
+      requestId: ap2.requestId,
+      approverUserId: admin.id,
+      decision: 'approve',
+      actionToken: ap2.actionToken,
+      inputHash: ap2.inputHash,
+    });
+    assert.equal(res2.status, 'approved');
+
+    const bots = engine.store.listBots(engine.orgId);
+    assert.equal(bots.length, 3);
+    assert.ok(bots.some((b) => b.name === 'Sales Assistant'));
+    assert.ok(bots.some((b) => b.name === 'Support Assistant'));
+  } finally {
+    engine.close();
+  }
+});
+
+test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all', async () => {
+  const { createWorkforceServer } = await import('../src/server.js');
+  const engine = new WorkforceEngine({ dataDir: ':memory:' });
+  const server = createWorkforceServer({ engine });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const base = `http://127.0.0.1:${port}/api/v1/orgs/default`;
+
+  try {
+    const admin = engine.createUser({
+      email: 'admin@acme.test',
+      displayName: 'Alex Admin',
+      roles: ['admin', 'member'],
+      groups: ['all-employees', 'approvers'],
+    });
+    const member = engine.createUser({
+      email: 'jordan@acme.test',
+      displayName: 'Jordan Lee',
+      roles: ['member'],
+      groups: ['all-employees'],
+    });
+    const bot = engine.createBot({
+      name: 'Ops Bot',
+      kind: 'specialist',
+      ownerUserId: admin.id,
+      rolePrompt: 'Ops helper',
+    });
+
+    // PATCH user role & name
+    const patchRes = await fetch(`${base}/users/${encodeURIComponent(member.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Jordan Lead', roles: ['admin', 'member'] }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as { user: { displayName: string; roles: string[] } };
+    assert.equal(patched.user.displayName, 'Jordan Lead');
+    assert.ok(patched.user.roles.includes('admin'));
+
+    // Connect MCP server with encrypted API key
+    const mcpRes = await fetch(`${base}/connectors/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'linear',
+        name: 'Linear MCP',
+        url: 'https://mcp.linear.app/sse',
+        apiKey: 'lin_api_secret_12345',
+        grantAllBots: true,
+      }),
+    });
+    assert.equal(mcpRes.status, 201);
+
+    // Connect built-in app & verify state reflects userConnected + bot grant toggle
+    const connRes = await fetch(`${base}/connectors/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: admin.id, connectorId: 'slack', grantAllBots: true }),
+    });
+    assert.equal(connRes.status, 200);
+
+    const stateRes = await fetch(`${base}/state?userId=${encodeURIComponent(admin.id)}`);
+    const state = (await stateRes.json()) as {
+      connectors: Array<{ id: string; userConnected: boolean; accessByBot: Record<string, string> }>;
+      secrets: Array<{ name: string; allowTargets: string[] }>;
+    };
+    const slack = state.connectors.find((c) => c.id === 'slack');
+    assert.equal(slack?.userConnected, true);
+    assert.equal(slack?.accessByBot[bot.id], 'ready');
+    assert.ok(state.secrets.some((s) => s.name === 'MCP_KEY_LINEAR'));
+
+    // Revoke grant for bot
+    await fetch(`${base}/connectors/grant`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ botId: bot.id, connectorId: 'slack', granted: false }),
+    });
+    assert.equal(engine.connectors.resolveAccessState(admin.id, bot.id, 'slack'), 'not_granted');
+
+    // Kill all & resume-all
+    await engine.killOrg(admin.id);
+    assert.equal(engine.store.getBot(bot.id)?.frozen, true);
+    const resumeRes = await fetch(`${base}/resume-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actorUserId: admin.id }),
+    });
+    assert.equal(resumeRes.status, 200);
+    assert.equal(engine.store.getBot(bot.id)?.frozen, false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    engine.close();
+  }
+});
+

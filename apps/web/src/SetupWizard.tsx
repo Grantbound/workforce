@@ -53,7 +53,7 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
     baseUrl: 'http://127.0.0.1:11434',
     sovereign: true,
     needsKey: false,
-    hint: '100% local sovereign inference on Apple Silicon or Linux (no API key required).',
+    hint: 'Runs 100% locally on your computer (Mac or Linux) with no API key required.',
   },
   mlx: {
     label: 'Apple Silicon MLX',
@@ -61,23 +61,23 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
     baseUrl: 'http://127.0.0.1:8080/v1',
     sovereign: true,
     needsKey: false,
-    hint: 'Local MLX server on Mac mini M4 / MacBook Apple Silicon.',
+    hint: 'Runs locally on Apple Silicon Macs (M1/M2/M3/M4).',
   },
   bedrock: {
-    label: 'AWS Bedrock (VPC)',
+    label: 'AWS Bedrock (Private Cloud)',
     model: 'anthropic.claude-3-7-sonnet-20250219-v1:0',
     baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
     sovereign: true,
     needsKey: true,
-    hint: 'AWS Bedrock Converse API over PrivateLink or bearer/IAM proxy.',
+    hint: 'Connect to AWS Bedrock in your company cloud.',
   },
   vertex: {
-    label: 'Google Vertex AI (VPC)',
+    label: 'Google Vertex AI (Private Cloud)',
     model: 'gemini-2.5-pro',
     baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
     sovereign: true,
     needsKey: true,
-    hint: 'Vertex AI GenerateContent over Private Service Connect.',
+    hint: 'Connect to Google Cloud Vertex AI.',
   },
 };
 
@@ -193,10 +193,10 @@ export function ModelProviderForm(props: {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 12, fontWeight: 600 }}>
               {detecting
-                ? 'Scanning local endpoints…'
+                ? 'Looking for local models…'
                 : localModels.length > 0
-                  ? `Detected ${localModels.length} local model(s)`
-                  : `No running ${draft.provider.toUpperCase()} server detected yet`}
+                  ? `Found ${localModels.length} local model(s)`
+                  : `No running ${draft.provider.toUpperCase()} server found yet`}
             </span>
             <button type="button" className="btn btn-secondary btn-sm" disabled={detecting} onClick={() => void detectLocal()}>
               {detecting ? 'Scanning…' : 'Detect Local Models'}
@@ -221,7 +221,7 @@ export function ModelProviderForm(props: {
       )}
 
       <label className="field-label">
-        Model ID
+        Model Name
         <input
           className="field-input"
           required
@@ -232,7 +232,7 @@ export function ModelProviderForm(props: {
       </label>
 
       <label className="field-label">
-        Endpoint Base URL
+        API URL
         <input
           className="field-input"
           value={draft.baseUrl}
@@ -243,21 +243,21 @@ export function ModelProviderForm(props: {
 
       {meta.needsKey && (
         <label className="field-label">
-          {draft.provider === 'bedrock' || draft.provider === 'vertex' ? 'Bearer / Access Token' : 'API Key'}
+          {draft.provider === 'bedrock' || draft.provider === 'vertex' ? 'Access Token' : 'API Key'}
           <input
             className="field-input"
             type="password"
             autoComplete="off"
             value={draft.apiKey}
             onChange={(e) => onChange({ ...draft, apiKey: e.target.value })}
-            placeholder="Stored AES-256-GCM encrypted in Control Plane Vault"
+            placeholder="Paste your API key (saved encrypted on this machine)"
           />
         </label>
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
         <span style={{ fontSize: 11.5, color: '#4b5563' }}>
-          🔒 Encrypted at rest (AES-256-GCM in <code>~/.grantbound-workforce</code>). Sandboxes never see raw keys.
+          🔒 Your key is encrypted locally and never shared with coworkers.
         </span>
         <button
           type="button"
@@ -314,7 +314,7 @@ export function SetupWizard(props: {
   const [setupMode, setSetupMode] = useState<'architect' | 'manual'>('architect');
   const [manualBotName, setManualBotName] = useState('');
   const [manualBotPrompt, setManualBotPrompt] = useState(
-    'You are a helpful AI coworker operating under strict Grantbound deny-by-default policies.',
+    'You are a helpful AI coworker that asks for approval before sensitive actions.',
   );
   const [manualBotEgress, setManualBotEgress] = useState<'allowlist_only' | 'internal_only' | 'deny_all'>('allowlist_only');
 
@@ -339,7 +339,7 @@ export function SetupWizard(props: {
       }
       const { user } = (await uRes.json()) as { user: { id: string; displayName: string } };
 
-      // 2. Save encrypted BYOM model endpoint (if not skipped)
+      // 2. Save encrypted model endpoint (if not skipped)
       if (!skipModel && providerDraft.model.trim()) {
         const mRes = await fetch('/api/v1/orgs/default/models', {
           method: 'POST',
@@ -356,7 +356,7 @@ export function SetupWizard(props: {
         });
         if (!mRes.ok) {
           const err = (await mRes.json()) as { detail?: string };
-          throw new Error(err.detail ?? 'Failed to save model provider');
+          throw new Error(err.detail ?? 'Failed to save AI model');
         }
       }
 
@@ -372,7 +372,7 @@ export function SetupWizard(props: {
         if (aRes.ok) {
           const provisioned = (await aRes.json()) as { channel: { id: string } };
           channelId = provisioned.channel.id;
-          msg = 'Setup Architect is ready — describe your team and approve proposed changes via HMAC cards.';
+          msg = 'Setup Architect is ready — describe your team and approve any suggested changes below.';
         }
       } else if (manualBotName.trim()) {
         const bRes = await fetch('/api/v1/orgs/default/bots', {
@@ -413,15 +413,15 @@ export function SetupWizard(props: {
           </div>
           <div>
             <h1>Set up Grantbound Workforce</h1>
-            <p className="setup-sub">Clean local instance · Encrypted Control Plane Vault · Zero telemetry</p>
+            <p className="setup-sub">Private local workspace · Encrypted keys · No tracking or telemetry</p>
           </div>
         </div>
 
         {/* Step Indicator */}
         <div className="wizard-steps">
-          <div className={`wizard-step ${step === 1 ? 'active' : step > 1 ? 'done' : ''}`}>1. Admin Account</div>
-          <div className={`wizard-step ${step === 2 ? 'active' : step > 2 ? 'done' : ''}`}>2. Model Provider (BYOM)</div>
-          <div className={`wizard-step ${step === 3 ? 'active' : ''}`}>3. Setup Mode</div>
+          <div className={`wizard-step ${step === 1 ? 'active' : step > 1 ? 'done' : ''}`}>1. Your Account</div>
+          <div className={`wizard-step ${step === 2 ? 'active' : step > 2 ? 'done' : ''}`}>2. AI Model</div>
+          <div className={`wizard-step ${step === 3 ? 'active' : ''}`}>3. Get Started</div>
         </div>
 
         {error && (
@@ -440,7 +440,7 @@ export function SetupWizard(props: {
             }}
           >
             <label className="field-label">
-              Admin Full Name
+              Your Full Name
               <input
                 className="field-input"
                 required
@@ -450,7 +450,7 @@ export function SetupWizard(props: {
               />
             </label>
             <label className="field-label">
-              Admin Email
+              Your Email
               <input
                 className="field-input"
                 type="email"
@@ -462,13 +462,13 @@ export function SetupWizard(props: {
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
               <button type="submit" className="btn btn-primary">
-                Next: Model Provider →
+                Next: Choose AI Model →
               </button>
             </div>
           </form>
         )}
 
-        {/* STEP 2: MODEL PROVIDER */}
+        {/* STEP 2: AI MODEL */}
         {step === 2 && (
           <div>
             <ModelProviderForm draft={providerDraft} onChange={setProviderDraft} />
@@ -496,7 +496,7 @@ export function SetupWizard(props: {
                     setStep(3);
                   }}
                 >
-                  Next: Choose Setup Mode →
+                  Next: Choose Setup Style →
                 </button>
               </div>
             </div>
@@ -513,12 +513,12 @@ export function SetupWizard(props: {
                 onClick={() => setSetupMode('architect')}
               >
                 <div className="mode-card-head">
-                  <strong>✨ Launch Setup Architect Bot</strong>
+                  <strong>✨ Guided Setup with Setup Architect</strong>
                   <span className="pill pill-blue">Recommended</span>
                 </div>
                 <p>
-                  Chat with a Grantbound-governed Setup Architect to build your coworkers, channels, routines, and MCP connectors.
-                  Every proposed change renders an <strong>HMAC-SHA256 Approval Card</strong> before anything takes effect.
+                  Tell the Setup Architect about your team in plain English and it will propose coworkers, channels, automations, and connected tools.
+                  Nothing changes until you click <strong>Approve</strong>.
                 </p>
               </button>
 
@@ -532,7 +532,7 @@ export function SetupWizard(props: {
                   <span className="pill pill-slate">Blank Workspace</span>
                 </div>
                 <p>
-                  Start with an empty workspace (or create your first coworker below) and configure coworkers, channels, connectors, and policies yourself. You can summon the Setup Architect anytime later.
+                  Start with an empty workspace (or create your first coworker below) and configure everything yourself. You can open the Setup Architect anytime later.
                 </p>
               </button>
             </div>
@@ -551,7 +551,7 @@ export function SetupWizard(props: {
                 {manualBotName.trim() && (
                   <>
                     <label className="field-label">
-                      Role Prompt
+                      Instructions
                       <input
                         className="field-input"
                         value={manualBotPrompt}
@@ -559,15 +559,15 @@ export function SetupWizard(props: {
                       />
                     </label>
                     <label className="field-label">
-                      Sandbox Egress Policy
+                      Web Access
                       <select
                         className="field-select"
                         value={manualBotEgress}
                         onChange={(e) => setManualBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
                       >
-                        <option value="allowlist_only">allowlist_only</option>
-                        <option value="internal_only">internal_only</option>
-                        <option value="deny_all">deny_all (air-gapped)</option>
+                        <option value="allowlist_only">Allowed websites only</option>
+                        <option value="internal_only">Internal network only</option>
+                        <option value="deny_all">No internet access</option>
                       </select>
                     </label>
                   </>
@@ -581,7 +581,7 @@ export function SetupWizard(props: {
               </button>
               <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void finishSetup()}>
                 {busy
-                  ? 'Initializing Workspace…'
+                  ? 'Setting up your workspace…'
                   : setupMode === 'architect'
                     ? 'Launch Setup Architect →'
                     : 'Enter Workspace →'}

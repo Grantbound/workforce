@@ -125,6 +125,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const policyMatrix = engine.kernel.getPolicyMatrix(bots);
         const connectors = engine.connectors.listConnectors().map((c) => ({
           ...c,
+          userConnected: activeUser ? engine.connectors.isUserConnected(activeUser.id, c.id) : false,
           accessByBot: Object.fromEntries(
             bots.map((b) => [b.id, activeUser ? engine.connectors.resolveAccessState(activeUser.id, b.id, c.id) : 'not_granted']),
           ),
@@ -177,6 +178,28 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           groups: Array.isArray(body.groups) ? (body.groups as string[]) : ['all-employees'],
         });
         return sendJson(res, 201, { user });
+      }
+
+      // Update User (Profile Preferences, Role Access Control, Activate/Deactivate)
+      const userPatchMatch = pathname.match(new RegExp(`^${orgPrefix}/users/([^/]+)$`));
+      if (userPatchMatch && method === 'PATCH') {
+        const uid = decodeURIComponent(userPatchMatch[1]!);
+        const existing = engine.store.getUser(uid);
+        if (!existing) return sendJson(res, 404, { error: 'user_not_found' });
+        const body = await readJson(req);
+        const updated = {
+          ...existing,
+          displayName: body.displayName !== undefined ? String(body.displayName).trim() || existing.displayName : existing.displayName,
+          email: body.email !== undefined ? String(body.email).trim() || existing.email : existing.email,
+          roles: Array.isArray(body.roles) ? (body.roles as string[]) : existing.roles,
+          groups: Array.isArray(body.groups) ? (body.groups as string[]) : existing.groups,
+          active: body.active !== undefined ? Boolean(body.active) : existing.active,
+        };
+        engine.store.upsertUser(updated);
+        if (!updated.active) {
+          engine.connectors.revokeAllUserConnections(updated.id);
+        }
+        return sendJson(res, 200, { user: updated });
       }
 
       // Create Bot
@@ -348,18 +371,63 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
       if (pathname === `${orgPrefix}/connectors/connect` && method === 'POST') {
         const body = await readJson(req);
-        engine.connectors.connectUserOAuth(String(body.userId), String(body.connectorId));
+        const uid = String(body.userId);
+        const cid = String(body.connectorId);
+        engine.connectors.connectUserOAuth(uid, cid);
+        if (body.grantAllBots) {
+          for (const b of engine.store.listBots(engine.orgId)) {
+            engine.connectors.grantConnectorToBot(b.id, cid);
+          }
+        }
         return sendJson(res, 200, { connected: true });
+      }
+      if (pathname === `${orgPrefix}/connectors/disconnect` && method === 'POST') {
+        const body = await readJson(req);
+        engine.connectors.disconnectUserOAuth(String(body.userId), String(body.connectorId));
+        return sendJson(res, 200, { disconnected: true });
+      }
+      if (pathname === `${orgPrefix}/connectors/grant` && method === 'POST') {
+        const body = await readJson(req);
+        const botId = String(body.botId);
+        const connectorId = String(body.connectorId);
+        const granted = body.granted !== false;
+        if (granted) {
+          engine.connectors.grantConnectorToBot(botId, connectorId);
+        } else {
+          engine.connectors.revokeConnectorFromBot(botId, connectorId);
+        }
+        return sendJson(res, 200, { botId, connectorId, granted });
       }
       if (pathname === `${orgPrefix}/connectors/mcp` && method === 'POST') {
         const body = await readJson(req);
+        const id = String(body.id ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+        const name = String(body.name ?? '').trim();
+        const urlStr = String(body.url ?? '').trim();
         const connector = engine.connectors.registerCustomMcpServer({
-          id: String(body.id),
-          name: String(body.name),
-          url: String(body.url),
+          id,
+          name,
+          url: urlStr,
           tools: Array.isArray(body.tools) ? (body.tools as Array<{ name: string; description: string; effect: 'read' | 'write' }>) : [],
         });
+        if (body.apiKey && String(body.apiKey).trim()) {
+          const secName = `MCP_KEY_${id.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
+          engine.setVaultSecret(secName, String(body.apiKey).trim(), [connector.id]);
+        }
+        if (body.grantAllBots !== false) {
+          for (const b of engine.store.listBots(engine.orgId)) {
+            engine.connectors.grantConnectorToBot(b.id, connector.id);
+          }
+        }
         return sendJson(res, 201, { connector });
+      }
+      if (pathname === `${orgPrefix}/resume-all` && method === 'POST') {
+        const body = await readJson(req);
+        const actorUserId = String(body.actorUserId ?? 'admin');
+        const bots = engine.store.listBots(engine.orgId);
+        for (const b of bots) {
+          if (b.frozen) engine.unfreezeBot(b.id, actorUserId);
+        }
+        return sendJson(res, 200, { resumedCount: bots.length });
       }
 
       // Typed Multi-Bot Handoff

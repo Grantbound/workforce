@@ -161,6 +161,14 @@ export class ConnectorRegistry {
     this.userConnections.add(`${userId}:${connectorId}`);
   }
 
+  disconnectUserOAuth(userId: string, connectorId: string): void {
+    this.userConnections.delete(`${userId}:${connectorId}`);
+  }
+
+  isUserConnected(userId: string, connectorId: string): boolean {
+    return this.userConnections.has(`${userId}:${connectorId}`);
+  }
+
   revokeAllUserConnections(userId: string): number {
     let removed = 0;
     for (const key of [...this.userConnections]) {
@@ -173,7 +181,17 @@ export class ConnectorRegistry {
   }
 
   grantConnectorToBot(botId: string, connectorId: string): void {
+    const def = this.connectors.get(connectorId);
+    if (def && !def.enabled) def.enabled = true;
     this.botGrants.add(`${botId}:${connectorId}`);
+  }
+
+  revokeConnectorFromBot(botId: string, connectorId: string): void {
+    this.botGrants.delete(`${botId}:${connectorId}`);
+  }
+
+  isBotGranted(botId: string, connectorId: string): boolean {
+    return this.botGrants.has(`${botId}:${connectorId}`);
   }
 
   /**

@@ -427,7 +427,7 @@ export class WorkforceEngine {
       authorType: 'bot',
       authorName: bot.name,
       content:
-        'Welcome to Grantbound Workforce! Tell me about your team or workflows and I will propose coworkers, channels, routines, and MCP connectors for you.\n\nEvery change I propose will appear right here as an HMAC-SHA256 Grantbound Approval Card — nothing is created until you click Approve.\n\nExamples:\n• "Set up a Deal Desk Bot and a SecOps Analyst with a #war-room multiplayer channel"\n• "Create a coworker called Release Manager with egress limited to api.github.com"\n• "Create a daily morning digest routine"',
+        'Hi! I can help set up your AI coworkers, team channels, scheduled tasks, and connected apps.\n\nWhenever I suggest a change, you’ll see a quick Approval card below so you can review and approve it before anything happens.\n\nTry asking me:\n• "Create a Deal Desk coworker and a SecOps coworker with a #war-room channel"\n• "Create a Release Manager coworker that can only access api.github.com"\n• "Create a daily morning summary automation"',
       createdAt: new Date().toISOString(),
     };
     this.store.appendMessage(welcome);
@@ -850,6 +850,28 @@ export class WorkforceEngine {
             } else {
               const reqId = prepared.request.requestId ?? `req_${randomUUID().slice(0, 8)}`;
               const actionToken = this.kernel.mintActionToken(actor.id, reqId, prepared.inputHash);
+              const friendlyCap =
+                tc.name === 'workforce_create_bot'
+                  ? `Create coworker "${String(tc.arguments.name ?? 'New Coworker')}"`
+                  : tc.name === 'workforce_create_channel'
+                    ? `Create channel "${String(tc.arguments.name ?? 'New Channel')}"`
+                    : tc.name === 'workforce_create_routine'
+                      ? `Create automation "${String(tc.arguments.name ?? 'New Automation')}"`
+                      : tc.name === 'workforce_register_mcp'
+                        ? `Connect app "${String(tc.arguments.name ?? tc.arguments.id ?? 'MCP Server')}"`
+                        : tc.name === 'workforce_add_user'
+                          ? `Add team member "${String(tc.arguments.displayName ?? tc.arguments.email ?? 'User')}"`
+                          : tc.name === 'mail_send'
+                            ? 'Send an email'
+                            : tc.name === 'connector_invoke'
+                              ? `Update connected app (${String(tc.arguments.connectorId ?? 'app')})`
+                              : tc.name === 'computer_shell'
+                                ? 'Run a terminal command'
+                                : tc.name === 'workspace_delete'
+                                  ? 'Delete a file'
+                                  : tc.name === 'workspace_write'
+                                    ? 'Save a file'
+                                    : tc.name;
               const approval: PendingApproval = {
                 requestId: reqId,
                 orgId: this.orgId,
@@ -863,8 +885,8 @@ export class WorkforceEngine {
                 inputHash: prepared.inputHash,
                 actionToken,
                 reason: assertion.externalInputGuardrail
-                  ? `Priority-50 External-Input Guardrail triggered (source: ${assertion.guardrailTriggerUri ?? 'external'})`
-                  : `Capability "${tc.name}" requires explicit HMAC-bound confirmation`,
+                  ? 'External content entered this conversation, so your approval is required before taking this action.'
+                  : 'Please review the details below and approve before this change is applied.',
                 guardrailTriggered: assertion.externalInputGuardrail,
                 status: 'pending',
                 createdAt: new Date().toISOString(),
@@ -881,12 +903,10 @@ export class WorkforceEngine {
                 guardrailTriggered: assertion.externalInputGuardrail,
                 capability: tc.name,
                 decision: 'pending_approval',
-                summary: approval.reason,
+                summary: `${friendlyCap} — waiting for approval`,
               });
               this.realtime.publish(channel.id, 'approval_required', { approval });
-              approvalSummaries.push(
-                `Approval required for \`${tc.name}\` (HMAC: \`${prepared.inputHash.slice(0, 12)}…\`). ${approval.reason}`,
-              );
+              approvalSummaries.push(`• ${friendlyCap}`);
             }
           } else {
             // Safe to execute directly through Grantbound
@@ -949,9 +969,8 @@ export class WorkforceEngine {
           }
         }
         if (approvalSummaries.length > 0) {
-          finalReplyText = turn.text
-            ? `${turn.text}\n\n${approvalSummaries.join('\n')}`
-            : approvalSummaries.join('\n');
+          const summaryBlock = `Ready for your approval below:\n${approvalSummaries.join('\n')}`;
+          finalReplyText = turn.text ? `${turn.text}\n\n${summaryBlock}` : summaryBlock;
         }
       }
 
@@ -1045,22 +1064,32 @@ export class WorkforceEngine {
     });
 
     const approverSubject = this.kernel.userSubject(approver);
+    const execContext = {
+      orgId: this.orgId,
+      channel: channel.id,
+      botId: bot.id,
+      actorUserId: requester.id,
+      sandboxScope,
+      externalInputGuardrail: ap.guardrailTriggered,
+    };
+    // Re-prepare against the current policyVersion (fail-closed if policy now denies;
+    // allows sequential approvals even when an earlier approval registered a new bot/policy).
+    const freshPrepared = await this.kernel.gb.prepare({
+      subject: this.kernel.botSubject(bot, requester),
+      capability: ap.capability,
+      input: ap.input,
+      purpose: 'human_confirmed_action',
+      context: execContext,
+    });
     const receipt = await this.kernel.gb.execute({
       subject: this.kernel.botSubject(bot, requester),
       capability: ap.capability,
       input: ap.input,
       purpose: 'human_confirmed_action',
       idempotencyKey: ap.requestId,
-      context: {
-        orgId: this.orgId,
-        channel: channel.id,
-        botId: bot.id,
-        actorUserId: requester.id,
-        sandboxScope,
-        externalInputGuardrail: ap.guardrailTriggered,
-      },
+      context: execContext,
       confirmation: {
-        inputHash: ap.inputHash,
+        inputHash: freshPrepared.inputHash,
         confirmedBy: approverSubject.id,
         approverSubject,
       },

@@ -62,6 +62,9 @@ code, pre {
 /* Sidebar */
 .sidebar {
   width: 268px;
+  height: 100vh;
+  position: sticky;
+  top: 0;
   flex-shrink: 0;
   background: var(--bg-sidebar);
   color: var(--text-sidebar);
@@ -321,20 +324,29 @@ code, pre {
   font-weight: 600;
   padding: 3px 7px;
   border-radius: 5px;
-  border: none;
+  border: 1px solid #374151;
   cursor: pointer;
-  background: rgba(153, 27, 27, 0.85);
-  color: #fef2f2;
-  transition: background 0.14s ease;
+  background: transparent;
+  color: #9ca3af;
+  transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
   flex-shrink: 0;
+  opacity: 0;
+}
+
+.coworker-item:hover .kill-btn,
+.coworker-item:focus-within .kill-btn,
+.kill-btn.resume {
+  opacity: 1;
 }
 
 .kill-btn:hover {
-  background: #dc2626;
+  background: #374151;
+  color: #ffffff;
 }
 
 .kill-btn.resume {
   background: #065f46;
+  border-color: #059669;
   color: #ecfdf5;
 }
 
@@ -349,24 +361,6 @@ code, pre {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.org-kill-btn {
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid #7f1d1d;
-  background: #450a0a;
-  color: #fecaca;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-  letter-spacing: 0.01em;
-}
-
-.org-kill-btn:hover {
-  background: #991b1b;
-  color: #ffffff;
 }
 
 .sse-status {
@@ -386,12 +380,16 @@ code, pre {
   overflow: hidden;
 }
 
-/* 2-Pane Split for Workspace View */
+/* 2-Pane Split for Workspace View (collapsible computer pane) */
 .workspace-split {
   flex: 1;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 410px;
   min-height: 100vh;
+}
+
+.workspace-split.computer-hidden {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .chat-pane {
@@ -401,6 +399,10 @@ code, pre {
   border-right: 1px solid var(--border-subtle);
   min-width: 0;
   height: 100vh;
+}
+
+.workspace-split.computer-hidden .chat-pane {
+  border-right: none;
 }
 
 .pane-header {
@@ -568,15 +570,37 @@ code, pre {
 }
 
 .approval-kv-key {
-  font-family: var(--font-mono);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-weight: 600;
 }
 
 .approval-kv-val {
-  font-family: var(--font-mono);
   color: var(--text-primary);
   word-break: break-word;
+}
+
+.approval-details {
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.approval-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.approval-details-body {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px solid #fde68a;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .btn {
@@ -590,6 +614,8 @@ code, pre {
   font-weight: 600;
   cursor: pointer;
   border: 1px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.14s ease;
 }
 
@@ -1250,35 +1276,132 @@ code, pre {
   color: var(--text-secondary);
 }
 
-/* Mobile PWA Approvals View */
-.mobile-frame-wrap {
+/* Approvals Queue */
+.approvals-list {
   display: flex;
-  justify-content: center;
-  padding: 10px 0 24px;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 780px;
 }
 
-.mobile-pwa-card {
-  width: 100%;
-  max-width: 440px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-strong);
-  border-radius: 20px;
-  overflow: hidden;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.12);
+/* Settings Sub-Tabs & Controls */
+.subtab-bar {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 2px;
+  flex-wrap: wrap;
 }
 
-.mobile-pwa-bar {
-  background: var(--bg-sidebar);
-  color: #f8fafc;
-  padding: 14px 16px;
+.subtab-btn {
+  padding: 8px 14px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+
+.subtab-btn:hover {
+  color: var(--text-primary);
+}
+
+.subtab-btn.active {
+  color: var(--accent-blue);
+  border-bottom-color: var(--accent-blue);
+}
+
+.settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 880px;
+}
+
+.toggle-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.toggle-row:last-child {
+  border-bottom: none;
+}
+
+.danger-panel {
+  background: #fff5f5;
+  border: 1px solid #fecaca;
+  border-radius: var(--radius-md);
+  padding: 16px;
+}
+
+.danger-panel h2 {
+  margin: 0 0 4px;
+  font-size: 14.5px;
+  color: #991b1b;
+}
+
+.btn-danger {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.btn-danger:hover {
+  background: #b91c1c;
+}
+
+/* Connector Coworker Access Chips */
+.bot-grant-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.bot-grant-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.bot-grant-chip:hover {
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+}
+
+.bot-grant-chip.granted {
+  background: var(--accent-emerald-bg);
+  border-color: #6ee7b7;
+  color: #047857;
+}
+
+.helper-banner {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #475569;
 }
 
 @media (max-width: 1120px) {
   .workspace-split {
     grid-template-columns: minmax(0, 1fr) 360px;
+  }
+  .workspace-split.computer-hidden {
+    grid-template-columns: minmax(0, 1fr);
   }
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
