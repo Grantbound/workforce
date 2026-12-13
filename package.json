@@ -22,6 +22,12 @@
     "test": "npm run test -w @grantbound/workforce-control-plane",
     "start": "node packages/control-plane/dist/src/cli.js serve",
     "start:demo": "node packages/control-plane/dist/src/cli.js serve --demo",
-    "setup": "node packages/control-plane/dist/src/cli.js setup"
+    "setup": "node packages/control-plane/dist/src/cli.js setup",
+    "cli": "node packages/control-plane/dist/src/cli.js",
+    "mcp": "node packages/control-plane/dist/src/cli.js mcp serve",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0"
   }
 }

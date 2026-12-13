@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ModelRouter, type ModelProviderKind } from '@grantbound/workforce-model-router';
 import type { EncryptedBackupEnvelope } from './backup.js';
+import { executeWorkforceMcpTool, serveMcpStdio, WORKFORCE_MCP_TOOLS } from './mcp.js';
 import { WorkforceEngine } from './runtime.js';
 import { createWorkforceServer } from './server.js';
 
@@ -382,10 +383,104 @@ PrivateTmp=true
 WantedBy=multi-user.target`;
 }
 
+function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=');
+      if (eqIdx > 2) {
+        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+      } else {
+        const key = token.slice(2);
+        const next = args[i + 1];
+        if (next && !next.startsWith('--')) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positional.push(token);
+    }
+  }
+  return { positional, flags };
+}
+
+function printJson(data: unknown): void {
+  console.log(JSON.stringify(data, null, 2));
+}
+
+function printHelp(): void {
+  console.log(`Grantbound Workforce CLI & MCP Server
+
+Core Server & Setup:
+  serve [--port 4110] [--demo]              Start Control Plane, Web UI, AG-UI & HTTP MCP (/mcp)
+  setup                                     Interactive first-run setup
+  status                                    Show workspace status, active runs & audit integrity
+
+MCP Server (100% Workforce Parity):
+  mcp serve                                 Start stdio MCP JSON-RPC 2.0 server
+  mcp tools                                 List all exposed MCP tools
+  mcp call <toolName> [jsonArgs]            Invoke any MCP tool directly from the CLI
+
+Users & Access:
+  users list                                List workspace users
+  users add --name "..." --email "..." [--role admin|member]
+  users update <userId> [--name "..."] [--email "..."] [--role admin|member] [--active true|false]
+
+Coworkers (Bots):
+  bots list                                 List coworkers
+  bots create --name "..." [--prompt "..."] [--web-access allowlist_only|internal_only|deny_all] [--allowlist a,b]
+  bots architect [--owner <userId>]         Provision Setup Architect coworker
+  bots pause <botId> | resume <botId>       Pause or resume a coworker
+  bots pause-all | resume-all               Emergency pause or resume all coworkers
+  bot export <botId> | import <file> [uid]  Export/import portable .gb-bot.yaml
+
+Channels & Chat:
+  channels list [--user <userId>]           List channels
+  channels create --name "#ops" [--kind group_multi_bot|direct]
+  chat send <channelId> "<message>" [--user <userId>]
+  chat history <channelId> [--limit 50]
+
+Approvals:
+  approvals list [--status pending|approved|denied|all]
+  approvals approve <requestId> [--user <userId>]
+  approvals deny <requestId> [--user <userId>]
+
+AI Models:
+  models list | detect-local
+  models add --provider <kind> --model <id> [--label "..."] [--url "..."] [--api-key "..."]
+  models set-default <endpointId> | remove <endpointId>
+
+Apps & MCP Servers:
+  connectors list [--user <userId>]
+  connectors connect <connectorId> [--user <userId>]
+  connectors disconnect <connectorId> [--user <userId>]
+  connectors grant <botId> <connectorId> | revoke <botId> <connectorId>
+  connectors add-mcp --id <slug> --name "..." --url "https://..." [--api-key "..."]
+
+Automations, Knowledge, Safety & Ops:
+  routines list | create --name "..." --bot <id> --channel <id> --prompt "..." [--interval 60]
+  routines run <routineId> | enable <routineId> | pause <routineId>
+  memories list | review <memoryId> <approved|paused|expired>
+  policies matrix | simulate --bot <id> --capability <cap> [--initiator person|routine|handoff] [--guardrail true|false]
+  audit list [--limit 50] | verify | export-csv | revert <checkpointId>
+  computers list | take-control <botId> <scopeKey> | release-control <botId> <scopeKey>
+  backup [file] | restore <file> | daemon print-plist | daemon print-systemd
+`);
+}
+
 async function main(): Promise<void> {
   const [, , cmd = 'serve', ...args] = process.argv;
   const dataDir = defaultDataDir();
 
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    printHelp();
+    return;
+  }
   if (cmd === 'daemon' && args[0] === 'print-plist') {
     console.log(printMacOsLaunchdPlist(dataDir, 4110));
     return;
@@ -406,6 +501,361 @@ async function main(): Promise<void> {
     process.env.GRANTBOUND_DEMO === 'true';
   if (shouldSeedDemo) {
     await seedDemoWorkspace(engine);
+  }
+
+  const { positional, flags } = parseFlags(args);
+  const sub = positional[0];
+
+  // MCP Server & Direct Tool Invocation
+  if (cmd === 'mcp') {
+    if (sub === 'serve') {
+      serveMcpStdio(engine);
+      return;
+    }
+    if (sub === 'tools') {
+      printJson({ tools: WORKFORCE_MCP_TOOLS });
+      engine.close();
+      return;
+    }
+    if (sub === 'call' && positional[1]) {
+      const toolArgs = positional[2] ? (JSON.parse(positional[2]) as Record<string, unknown>) : {};
+      printJson(await executeWorkforceMcpTool(engine, positional[1], toolArgs));
+      engine.close();
+      return;
+    }
+    console.error('Usage: mcp serve | mcp tools | mcp call <toolName> [jsonArgs]');
+    engine.close();
+    process.exit(1);
+  }
+
+  if (cmd === 'status') {
+    printJson(await executeWorkforceMcpTool(engine, 'workforce_status'));
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'users') {
+    if (sub === 'list') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_users'));
+    } else if (sub === 'add') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_add_user', {
+          displayName: String(flags.name ?? positional[1] ?? ''),
+          email: String(flags.email ?? positional[2] ?? ''),
+          role: flags.role === 'admin' ? 'admin' : 'member',
+        }),
+      );
+    } else if (sub === 'update' && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_update_user', {
+          userId: positional[1],
+          displayName: typeof flags.name === 'string' ? flags.name : undefined,
+          email: typeof flags.email === 'string' ? flags.email : undefined,
+          role: typeof flags.role === 'string' ? flags.role : undefined,
+          active: typeof flags.active === 'string' ? flags.active !== 'false' : undefined,
+        }),
+      );
+    } else {
+      console.error('Usage: users list | users add --name ... --email ... | users update <id> ...');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'bots') {
+    if (sub === 'list') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_bots'));
+    } else if (sub === 'create') {
+      const allowlist = typeof flags.allowlist === 'string' ? flags.allowlist.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_create_bot', {
+          name: String(flags.name ?? positional[1] ?? ''),
+          rolePrompt: typeof flags.prompt === 'string' ? flags.prompt : undefined,
+          ownerUserId: typeof flags.owner === 'string' ? flags.owner : undefined,
+          egressPolicy: typeof flags['web-access'] === 'string' ? flags['web-access'] : undefined,
+          egressAllowlist: allowlist,
+        }),
+      );
+    } else if (sub === 'architect') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_provision_setup_architect', {
+          ownerUserId: typeof flags.owner === 'string' ? flags.owner : undefined,
+        }),
+      );
+    } else if (sub === 'pause' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_pause_bot', { botId: positional[1] }));
+    } else if (sub === 'resume' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_resume_bot', { botId: positional[1] }));
+    } else if (sub === 'pause-all') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_pause_all_bots'));
+    } else if (sub === 'resume-all') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_resume_all_bots'));
+    } else {
+      console.error('Usage: bots list | create | architect | pause <id> | resume <id> | pause-all | resume-all');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'channels') {
+    if (sub === 'list') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_list_channels', {
+          userId: typeof flags.user === 'string' ? flags.user : undefined,
+        }),
+      );
+    } else if (sub === 'create') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_create_channel', {
+          name: String(flags.name ?? positional[1] ?? ''),
+          kind: typeof flags.kind === 'string' ? flags.kind : 'group_multi_bot',
+        }),
+      );
+    } else {
+      console.error('Usage: channels list | channels create --name "#room"');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'chat') {
+    if (sub === 'send' && positional[1] && positional[2]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_send_message', {
+          channelId: positional[1],
+          content: positional.slice(2).join(' '),
+          actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
+        }),
+      );
+    } else if (sub === 'history' && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_list_messages', {
+          channelId: positional[1],
+          limit: flags.limit ? Number(flags.limit) : 50,
+        }),
+      );
+    } else {
+      console.error('Usage: chat send <channelId> "<message>" | chat history <channelId>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'approvals') {
+    if (sub === 'list') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_list_approvals', {
+          status: typeof flags.status === 'string' ? flags.status : 'pending',
+        }),
+      );
+    } else if ((sub === 'approve' || sub === 'deny') && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_resolve_approval', {
+          requestId: positional[1],
+          decision: sub,
+          approverUserId: typeof flags.user === 'string' ? flags.user : undefined,
+        }),
+      );
+    } else {
+      console.error('Usage: approvals list | approvals approve <requestId> | approvals deny <requestId>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'models') {
+    if (sub === 'list') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_models'));
+    } else if (sub === 'detect-local') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_detect_local_models'));
+    } else if (sub === 'add') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_add_model', {
+          provider: String(flags.provider ?? ''),
+          model: String(flags.model ?? ''),
+          label: typeof flags.label === 'string' ? flags.label : undefined,
+          baseUrl: typeof flags.url === 'string' ? flags.url : undefined,
+          apiKey: typeof flags['api-key'] === 'string' ? flags['api-key'] : undefined,
+          makeDefault: flags['no-default'] ? false : true,
+        }),
+      );
+    } else if (sub === 'set-default' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_set_default_model', { endpointId: positional[1] }));
+    } else if (sub === 'remove' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_remove_model', { endpointId: positional[1] }));
+    } else {
+      console.error('Usage: models list | detect-local | add --provider ... --model ... | set-default <id> | remove <id>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'connectors') {
+    if (sub === 'list') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_list_connectors', {
+          userId: typeof flags.user === 'string' ? flags.user : undefined,
+        }),
+      );
+    } else if (sub === 'connect' && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_connect_app', {
+          connectorId: positional[1],
+          userId: typeof flags.user === 'string' ? flags.user : undefined,
+        }),
+      );
+    } else if (sub === 'disconnect' && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_disconnect_app', {
+          connectorId: positional[1],
+          userId: typeof flags.user === 'string' ? flags.user : undefined,
+        }),
+      );
+    } else if ((sub === 'grant' || sub === 'revoke') && positional[1] && positional[2]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_grant_connector', {
+          botId: positional[1],
+          connectorId: positional[2],
+          granted: sub === 'grant',
+        }),
+      );
+    } else if (sub === 'add-mcp') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_register_mcp_server', {
+          id: String(flags.id ?? ''),
+          name: String(flags.name ?? ''),
+          url: String(flags.url ?? ''),
+          apiKey: typeof flags['api-key'] === 'string' ? flags['api-key'] : undefined,
+        }),
+      );
+    } else {
+      console.error('Usage: connectors list | connect <id> | disconnect <id> | grant <bot> <id> | revoke <bot> <id> | add-mcp ...');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'routines') {
+    if (sub === 'list') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_routines'));
+    } else if (sub === 'create') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_create_routine', {
+          name: String(flags.name ?? ''),
+          botId: String(flags.bot ?? ''),
+          channelId: String(flags.channel ?? ''),
+          prompt: String(flags.prompt ?? ''),
+          intervalMinutes: flags.interval ? Number(flags.interval) : 60,
+          maxDailyUsd: flags.budget ? Number(flags.budget) : 2.0,
+        }),
+      );
+    } else if (sub === 'run' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_run_routine', { routineId: positional[1] }));
+    } else if ((sub === 'enable' || sub === 'pause') && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_toggle_routine', {
+          routineId: positional[1],
+          enabled: sub === 'enable',
+        }),
+      );
+    } else {
+      console.error('Usage: routines list | create ... | run <id> | enable <id> | pause <id>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'memories') {
+    if (sub === 'list') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_memories'));
+    } else if (sub === 'review' && positional[1] && positional[2]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_review_memory', {
+          memoryId: positional[1],
+          status: positional[2],
+        }),
+      );
+    } else {
+      console.error('Usage: memories list | memories review <id> <approved|paused|expired>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'policies') {
+    if (sub === 'matrix') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_policy_matrix'));
+    } else if (sub === 'simulate') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_simulate_policy', {
+          botId: String(flags.bot ?? ''),
+          capability: String(flags.capability ?? 'workspace_write'),
+          initiatorKind: typeof flags.initiator === 'string' ? flags.initiator : 'person',
+          externalInputGuardrail: flags.guardrail === 'true' || flags.guardrail === true,
+        }),
+      );
+    } else {
+      console.error('Usage: policies matrix | policies simulate --bot <id> --capability <cap>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'audit') {
+    if (sub === 'list') {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_list_audit_events', {
+          limit: flags.limit ? Number(flags.limit) : 50,
+        }),
+      );
+    } else if (sub === 'verify') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_verify_audit_chain'));
+    } else if (sub === 'export-csv') {
+      const res = (await executeWorkforceMcpTool(engine, 'workforce_export_audit_csv')) as { csv: string };
+      console.log(res.csv);
+    } else if (sub === 'revert' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_revert_checkpoint', { checkpointId: positional[1] }));
+    } else {
+      console.error('Usage: audit list | verify | export-csv | revert <checkpointId>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
+  }
+
+  if (cmd === 'computers') {
+    if (sub === 'list') {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_computers'));
+    } else if (sub === 'take-control' && positional[1] && positional[2]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_take_computer_control', {
+          botId: positional[1],
+          scopeKey: positional[2],
+        }),
+      );
+    } else if (sub === 'release-control' && positional[1] && positional[2]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_release_computer_control', {
+          botId: positional[1],
+          scopeKey: positional[2],
+        }),
+      );
+    } else {
+      console.error('Usage: computers list | take-control <botId> <scopeKey> | release-control <botId> <scopeKey>');
+      process.exitCode = 1;
+    }
+    engine.close();
+    return;
   }
 
   if (cmd === 'bot' && args[0] === 'export' && args[1]) {
@@ -487,7 +937,7 @@ async function main(): Promise<void> {
         const apiKey =
           provider === 'ollama' || provider === 'mlx'
             ? ''
-            : (await rl.question('API Key / Bearer Token (stored AES-256-GCM encrypted in Control Plane Vault): ')).trim();
+            : (await rl.question('API Key / Bearer Token (stored encrypted locally): ')).trim();
         const ep = engine.configureModelEndpoint({
           label: `${provider} (${model})`,
           provider,
@@ -499,12 +949,12 @@ async function main(): Promise<void> {
         console.log(`✓ Saved encrypted model provider: ${ep.label}`);
       }
 
-      const launchArchitect = (await rl.question('Provision Setup Architect bot to help configure coworkers & channels? [Y/n]: '))
+      const launchArchitect = (await rl.question('Provision Setup Architect coworker? [Y/n]: '))
         .trim()
         .toLowerCase();
       if (launchArchitect !== 'n' && launchArchitect !== 'no') {
         const { bot } = engine.provisionSetupArchitect(admin.id);
-        console.log(`✓ Provisioned ${bot.name} (HMAC-gated Grantbound approvals enabled)`);
+        console.log(`✓ Provisioned ${bot.name}`);
       }
       console.log('\nSetup complete! Run `npm start` and open http://127.0.0.1:4110\n');
     } finally {
@@ -534,17 +984,16 @@ async function main(): Promise<void> {
     });
     server.listen(port, host, () => {
       console.log(`Grantbound Workforce Control Plane listening on http://${host}:${port}`);
+      console.log(`HTTP MCP endpoint: http://${host}:${port}/mcp · AG-UI: /api/v1/orgs/default/channels/:id/agui`);
       console.log(`Data directory: ${dataDir} (embedded node:sqlite · zero telemetry)`);
       if (engine.store.listUsers(engine.orgId).length === 0) {
-        console.log(`First-run setup ready — open http://${host}:${port} to configure your admin account, model provider, and Setup Architect bot.`);
+        console.log(`First-run setup ready — open http://${host}:${port} to configure your admin account, AI model, and Setup Architect.`);
       }
     });
     return;
   }
 
-  console.log(
-    'Commands: serve [--port 4110] [--demo] | setup | backup [file] | restore <file> | bot export <id> | bot import <file> [ownerId] | daemon print-plist | daemon print-systemd',
-  );
+  printHelp();
   engine.close();
 }
 
