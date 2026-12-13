@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { SecretRecord } from '@grantbound/workforce-connectors';
+import type { ModelProviderKind } from '@grantbound/workforce-model-router';
 import type {
   AuditEvent,
   BotProfile,
@@ -16,6 +18,21 @@ import type {
   PersistedCheckpoint,
   WorkforceUser,
 } from './types.js';
+
+export interface PersistedModelEndpoint {
+  id: string;
+  orgId: string;
+  label: string;
+  provider: ModelProviderKind;
+  model: string;
+  baseUrl?: string;
+  secretName?: string;
+  sovereignVpcOnly: boolean;
+  costPer1kInputUsd?: number;
+  costPer1kOutputUsd?: number;
+  isDefault: boolean;
+  createdAt: string;
+}
 
 export interface WorkforceBackupSnapshot {
   orgId: string;
@@ -185,6 +202,30 @@ export class WorkforceStore {
         summary TEXT NOT NULL,
         prev_hash TEXT NOT NULL,
         event_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_vault_secrets (
+        org_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        allow_targets_json TEXT NOT NULL,
+        envelope_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (org_id, name)
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_model_endpoints (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        base_url TEXT,
+        secret_name TEXT,
+        sovereign_vpc_only INTEGER NOT NULL DEFAULT 0,
+        cost_in REAL,
+        cost_out REAL,
+        is_default INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
     `);
@@ -859,4 +900,95 @@ export class WorkforceStore {
     }
     for (const mem of snap.memories) this.saveMemory(mem);
   }
+
+  // --- Encrypted Vault Secrets (envelope-only, never plaintext) ---
+  saveVaultSecret(record: SecretRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_vault_secrets (org_id, name, allow_targets_json, envelope_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.orgId,
+        record.name,
+        JSON.stringify(record.allowTargets),
+        JSON.stringify(record.envelope),
+        record.createdAt,
+      );
+  }
+
+  listVaultSecrets(orgId: string): SecretRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_vault_secrets WHERE org_id = ? ORDER BY created_at ASC')
+      .all(orgId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      orgId: String(r.org_id),
+      name: String(r.name),
+      allowTargets: JSON.parse(String(r.allow_targets_json)) as string[],
+      envelope: JSON.parse(String(r.envelope_json)) as SecretRecord['envelope'],
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  deleteVaultSecret(orgId: string, name: string): void {
+    this.db.prepare('DELETE FROM ws_vault_secrets WHERE org_id = ? AND name = ?').run(orgId, name);
+  }
+
+  // --- Persisted BYOM Model Endpoints (references encrypted vault secret_name) ---
+  saveModelEndpoint(ep: PersistedModelEndpoint): void {
+    if (ep.isDefault) {
+      this.db.prepare('UPDATE ws_model_endpoints SET is_default = 0 WHERE org_id = ?').run(ep.orgId);
+    }
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_model_endpoints (
+          id, org_id, label, provider, model, base_url, secret_name,
+          sovereign_vpc_only, cost_in, cost_out, is_default, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ep.id,
+        ep.orgId,
+        ep.label,
+        ep.provider,
+        ep.model,
+        ep.baseUrl ?? null,
+        ep.secretName ?? null,
+        ep.sovereignVpcOnly ? 1 : 0,
+        ep.costPer1kInputUsd ?? null,
+        ep.costPer1kOutputUsd ?? null,
+        ep.isDefault ? 1 : 0,
+        ep.createdAt,
+      );
+  }
+
+  listModelEndpoints(orgId: string): PersistedModelEndpoint[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_model_endpoints WHERE org_id = ? ORDER BY is_default DESC, created_at ASC')
+      .all(orgId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      label: String(r.label),
+      provider: String(r.provider) as ModelProviderKind,
+      model: String(r.model),
+      baseUrl: r.base_url ? String(r.base_url) : undefined,
+      secretName: r.secret_name ? String(r.secret_name) : undefined,
+      sovereignVpcOnly: Number(r.sovereign_vpc_only) === 1,
+      costPer1kInputUsd: r.cost_in !== null && r.cost_in !== undefined ? Number(r.cost_in) : undefined,
+      costPer1kOutputUsd: r.cost_out !== null && r.cost_out !== undefined ? Number(r.cost_out) : undefined,
+      isDefault: Number(r.is_default) === 1,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  setDefaultModelEndpoint(orgId: string, endpointId: string): void {
+    this.db.prepare('UPDATE ws_model_endpoints SET is_default = 0 WHERE org_id = ?').run(orgId);
+    this.db.prepare('UPDATE ws_model_endpoints SET is_default = 1 WHERE org_id = ? AND id = ?').run(orgId, endpointId);
+  }
+
+  deleteModelEndpoint(orgId: string, endpointId: string): void {
+    this.db.prepare('DELETE FROM ws_model_endpoints WHERE org_id = ? AND id = ?').run(orgId, endpointId);
+  }
 }
+

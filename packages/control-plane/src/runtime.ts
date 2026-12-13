@@ -1,9 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforce-computer-supervisor';
 import { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
 import { EnterpriseIdentityManager } from '@grantbound/workforce-identity';
-import { ModelRouter, type RouterMessage, type RouterToolSpec } from '@grantbound/workforce-model-router';
+import {
+  ModelRouter,
+  type EndpointTestResult,
+  type ModelEndpoint,
+  type ModelProviderKind,
+  type RouterMessage,
+  type RouterToolSpec,
+} from '@grantbound/workforce-model-router';
 import {
   decryptBackupPayload,
   encryptBackupPayload,
@@ -11,12 +19,12 @@ import {
   parseBotYaml,
   type EncryptedBackupEnvelope,
 } from './backup.js';
-import { GrantboundKernel } from './kernel.js';
+import { GrantboundKernel, SETUP_CAPABILITY_IDS } from './kernel.js';
 import { KillSwitchController, type KillResult } from './kill-switch.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
 import { RoutineScheduler } from './routines.js';
 import { BotWorkspaceSandbox } from './sandbox.js';
-import { WorkforceStore, type WorkforceBackupSnapshot } from './store.js';
+import { WorkforceStore, type PersistedModelEndpoint, type WorkforceBackupSnapshot } from './store.js';
 import type {
   BotProfile,
   BotShare,
@@ -51,6 +59,21 @@ export interface SendMessageResult {
   guardrailArmed: boolean;
 }
 
+function loadOrCreateMasterKey(dataDir: string, explicitKey?: string): string {
+  if (explicitKey) return explicitKey;
+  if (process.env.GRANTBOUND_MASTER_KEY) return process.env.GRANTBOUND_MASTER_KEY;
+  if (dataDir === ':memory:') return 'grantbound-workforce-memory-master-key';
+  mkdirSync(dataDir, { recursive: true });
+  const keyPath = join(dataDir, 'vault.key');
+  if (existsSync(keyPath)) {
+    const existing = readFileSync(keyPath, 'utf8').trim();
+    if (existing.length >= 16) return existing;
+  }
+  const generated = randomBytes(32).toString('hex');
+  writeFileSync(keyPath, `${generated}\n`, { mode: 0o600 });
+  return generated;
+}
+
 /**
  * Main Grantbound Workforce Engine orchestrating:
  * - @grantbound/core security kernel & Priority-50 external-input guardrails
@@ -81,7 +104,7 @@ export class WorkforceEngine {
     const wsDbPath = isMemory ? ':memory:' : join(options.dataDir, 'workspace.db');
     const gbDbPath = isMemory ? ':memory:' : join(options.dataDir, 'grantbound.db');
     const sandboxDir = isMemory ? `/tmp/gb-ws-sandbox-${randomUUID()}` : join(options.dataDir, 'sandboxes');
-    const masterKey = options.masterKey ?? options.assertionSigningKey ?? 'grantbound-workforce-local-master-key';
+    const masterKey = loadOrCreateMasterKey(options.dataDir, options.masterKey ?? options.assertionSigningKey);
 
     this.store = new WorkforceStore(wsDbPath);
     this.sandbox = new BotWorkspaceSandbox(sandboxDir, {
@@ -136,11 +159,117 @@ export class WorkforceEngine {
       supervisor: this.supervisor,
       connectors: this.connectors,
       vault: this.vault,
+      setupHandlers: {
+        createBot: (input) => {
+          const bot = this.createBot({
+            name: input.name,
+            kind: 'specialist',
+            ownerUserId: input.ownerUserId,
+            rolePrompt: input.rolePrompt,
+            egressPolicy: input.egressPolicy ?? 'allowlist_only',
+            egressAllowlist: input.egressAllowlist,
+            dailyBudgetUsd: input.dailyBudgetUsd ?? 10,
+          });
+          const channel = this.createChannel({
+            name: `${bot.name} (Direct)`,
+            kind: 'direct',
+            createdByUserId: input.ownerUserId,
+            memberUserIds: [input.ownerUserId],
+            botIds: [bot.id],
+          });
+          return { botId: bot.id, name: bot.name, slug: bot.slug, channelId: channel.id };
+        },
+        createChannel: (input) => {
+          const users = this.store.listUsers(this.orgId).map((u) => u.id);
+          const allBots = this.store.listBots(this.orgId).filter((b) => b.slug !== 'setup-architect');
+          const botIds =
+            input.botIds && input.botIds.length > 0 ? input.botIds : allBots.map((b) => b.id);
+          const channel = this.createChannel({
+            name: input.name,
+            kind: input.kind ?? 'group_multi_bot',
+            createdByUserId: input.createdByUserId,
+            memberUserIds: users.length > 0 ? users : [input.createdByUserId],
+            botIds,
+          });
+          return { channelId: channel.id, name: channel.name, kind: channel.kind };
+        },
+        createRoutine: (input) => {
+          const targetBot =
+            (input.botId ? this.store.getBot(input.botId) : undefined) ??
+            this.store.listBots(this.orgId).find((b) => b.slug !== 'setup-architect') ??
+            this.store.listBots(this.orgId)[0];
+          if (!targetBot) throw new Error('NO_BOT_FOR_ROUTINE: Provision a coworker before creating a routine.');
+          const targetChannel =
+            (input.channelId ? this.store.getChannel(input.channelId) : undefined) ??
+            this.store.listChannelsForUser(this.orgId, targetBot.ownerUserId)[0];
+          if (!targetChannel) throw new Error('NO_CHANNEL_FOR_ROUTINE');
+          const r = this.routines.registerRoutine({
+            name: input.name,
+            botId: targetBot.id,
+            channelId: targetChannel.id,
+            ownerUserId: targetBot.ownerUserId,
+            triggerKind: 'interval',
+            intervalMs: Math.max(60_000, Math.round((input.intervalMinutes ?? 60) * 60_000)),
+            prompt: input.prompt,
+            maxDailyUsd: input.maxDailyUsd ?? 2,
+          });
+          return { routineId: r.id, name: r.name, botId: r.botId, channelId: r.channelId };
+        },
+        registerMcp: (input) => {
+          const c = this.connectors.registerCustomMcpServer({
+            id: input.id,
+            name: input.name,
+            url: input.baseUrl,
+            tools: [],
+          });
+          return { connectorId: c.id, name: c.name, authMode: c.authMode };
+        },
+        addUser: (input) => {
+          const user = this.createUser({
+            displayName: input.displayName,
+            email: input.email,
+            roles: input.role === 'admin' ? ['admin', 'member'] : ['member'],
+            groups: ['all-employees'],
+          });
+          return { userId: user.id, displayName: user.displayName, email: user.email, roles: user.roles };
+        },
+      },
     });
     this.modelRouter = options.modelRouter ?? new ModelRouter();
     this.killSwitch = new KillSwitchController();
     this.realtime = options.realtime ?? new InProcessRealtimeBus();
     this.routines = new RoutineScheduler(this);
+
+    // Reload encrypted vault secrets from SQLite (never stored in plaintext)
+    for (const secretRec of this.store.listVaultSecrets(this.orgId)) {
+      this.vault.importSecretRecord(secretRec);
+    }
+
+    // Reload persisted BYOM model endpoints (decrypting API keys strictly in control plane)
+    for (const persisted of this.store.listModelEndpoints(this.orgId)) {
+      let apiKey: string | undefined;
+      if (persisted.secretName) {
+        try {
+          apiKey = this.vault.resolveSecretForTarget(this.orgId, persisted.secretName, `model:${persisted.id}`);
+        } catch {
+          // Key may have been rotated; leave endpoint registered without key
+        }
+      }
+      this.modelRouter.registerEndpoint(
+        {
+          id: persisted.id,
+          label: persisted.label,
+          provider: persisted.provider,
+          model: persisted.model,
+          baseUrl: persisted.baseUrl,
+          apiKey,
+          sovereignVpcOnly: persisted.sovereignVpcOnly,
+          costPer1kInputUsd: persisted.costPer1kInputUsd,
+          costPer1kOutputUsd: persisted.costPer1kOutputUsd,
+        },
+        { makeDefault: persisted.isDefault },
+      );
+    }
 
     // Re-install Grantbound policies for any persisted bots on boot
     for (const bot of this.store.listBots(this.orgId)) {
@@ -149,6 +278,160 @@ export class WorkforceEngine {
         void this.killSwitch.killBot(bot.id, (gid) => this.kernel.revokeGrant(gid));
       }
     }
+  }
+
+  // --- Control-Plane Vault & BYOM Model Provider Management ---
+  setVaultSecret(name: string, plaintextValue: string, allowTargets: string[]) {
+    const meta = this.vault.setSecret(this.orgId, name, plaintextValue, allowTargets);
+    const rec = this.vault.getSecretRecord(this.orgId, name);
+    if (rec) this.store.saveVaultSecret(rec);
+    return meta;
+  }
+
+  configureModelEndpoint(input: {
+    id?: string;
+    label: string;
+    provider: ModelProviderKind;
+    model: string;
+    baseUrl?: string;
+    apiKey?: string;
+    sovereignVpcOnly?: boolean;
+    costPer1kInputUsd?: number;
+    costPer1kOutputUsd?: number;
+    makeDefault?: boolean;
+  }): Omit<ModelEndpoint, 'apiKey'> & { hasApiKey: boolean; isDefault: boolean } {
+    const id = (input.id?.trim() || `${input.provider}-${randomUUID().slice(0, 6)}`).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+    let secretName: string | undefined;
+    if (input.apiKey && input.apiKey.trim().length > 0) {
+      secretName = `MODEL_KEY_${id.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
+      this.setVaultSecret(secretName, input.apiKey.trim(), [`model:${id}`]);
+    }
+    const sovereign =
+      input.sovereignVpcOnly ??
+      (['ollama', 'mlx', 'vllm', 'bedrock', 'vertex', 'local-sim'].includes(input.provider) ||
+        Boolean(input.baseUrl?.includes('127.0.0.1') || input.baseUrl?.includes('localhost')));
+
+    const isDefault = input.makeDefault ?? true;
+    const persisted: PersistedModelEndpoint = {
+      id,
+      orgId: this.orgId,
+      label: input.label.trim() || `${input.provider} (${input.model})`,
+      provider: input.provider,
+      model: input.model.trim(),
+      baseUrl: input.baseUrl?.trim() || undefined,
+      secretName,
+      sovereignVpcOnly: sovereign,
+      costPer1kInputUsd: input.costPer1kInputUsd,
+      costPer1kOutputUsd: input.costPer1kOutputUsd,
+      isDefault,
+      createdAt: new Date().toISOString(),
+    };
+    this.store.saveModelEndpoint(persisted);
+    this.modelRouter.registerEndpoint(
+      {
+        id: persisted.id,
+        label: persisted.label,
+        provider: persisted.provider,
+        model: persisted.model,
+        baseUrl: persisted.baseUrl,
+        apiKey: input.apiKey?.trim() || undefined,
+        sovereignVpcOnly: persisted.sovereignVpcOnly,
+        costPer1kInputUsd: persisted.costPer1kInputUsd,
+        costPer1kOutputUsd: persisted.costPer1kOutputUsd,
+      },
+      { makeDefault: isDefault },
+    );
+
+    const listed = this.modelRouter.listEndpoints().find((e) => e.id === id)!;
+    return listed;
+  }
+
+  removeModelEndpoint(id: string): boolean {
+    const existing = this.store.listModelEndpoints(this.orgId).find((e) => e.id === id);
+    if (existing?.secretName) {
+      this.vault.deleteSecret(this.orgId, existing.secretName);
+      this.store.deleteVaultSecret(this.orgId, existing.secretName);
+    }
+    this.store.deleteModelEndpoint(this.orgId, id);
+    return this.modelRouter.removeEndpoint(id);
+  }
+
+  setDefaultModelEndpoint(id: string): void {
+    this.modelRouter.setDefaultEndpoint(id);
+    this.store.setDefaultModelEndpoint(this.orgId, id);
+  }
+
+  async testModelEndpoint(input: {
+    provider: ModelProviderKind;
+    model: string;
+    baseUrl?: string;
+    apiKey?: string;
+    sovereignVpcOnly?: boolean;
+  }): Promise<EndpointTestResult> {
+    return this.modelRouter.testEndpoint({
+      id: 'test-probe',
+      label: 'Connection Test',
+      provider: input.provider,
+      model: input.model.trim(),
+      baseUrl: input.baseUrl?.trim() || undefined,
+      apiKey: input.apiKey?.trim() || undefined,
+      sovereignVpcOnly: Boolean(input.sovereignVpcOnly),
+    });
+  }
+
+  /**
+   * Provisions (or returns existing) Grantbound-governed Setup Architect coworker.
+   * Every workspace mutation it proposes (creating coworkers, channels, routines, MCP connectors, or users)
+   * is enforced through `@grantbound/core` with explicit HMAC-SHA256 human approval cards.
+   */
+  provisionSetupArchitect(ownerUserId: string): { bot: BotProfile; channel: Channel } {
+    const existingBot = this.store.listBots(this.orgId).find((b) => b.slug === 'setup-architect');
+    if (existingBot) {
+      const existingCh =
+        this.store.listChannelsForUser(this.orgId, ownerUserId).find((c) => c.botIds.includes(existingBot.id)) ??
+        this.createChannel({
+          name: 'Setup Architect (Direct)',
+          kind: 'direct',
+          createdByUserId: ownerUserId,
+          memberUserIds: [ownerUserId],
+          botIds: [existingBot.id],
+        });
+      return { bot: existingBot, channel: existingCh };
+    }
+
+    const bot = this.createBot({
+      name: 'Setup Architect',
+      slug: 'setup-architect',
+      kind: 'specialist',
+      ownerUserId,
+      rolePrompt:
+        'You are the Grantbound Workforce Setup Architect. Your job is to help the admin design and set up their AI coworker team, multiplayer channels, MCP connectors, scheduled routines, and teammate accounts. Ask concise clarifying questions when needed, and use your authorized tools (workforce_create_bot, workforce_create_channel, workforce_create_routine, workforce_register_mcp, workforce_add_user) to propose concrete changes. Every tool call you make automatically renders a Grantbound HMAC-SHA256 Approval Card for the admin to approve before taking effect.',
+      egressPolicy: 'deny_all',
+      allowedCapabilities: ['workspace_read', ...SETUP_CAPABILITY_IDS],
+      dailyBudgetUsd: 15,
+    });
+
+    const channel = this.createChannel({
+      name: 'Setup Architect (Direct)',
+      kind: 'direct',
+      createdByUserId: ownerUserId,
+      memberUserIds: [ownerUserId],
+      botIds: [bot.id],
+    });
+
+    const welcome: ChannelMessage = {
+      id: `msg_${randomUUID().slice(0, 8)}`,
+      orgId: this.orgId,
+      channelId: channel.id,
+      authorId: bot.id,
+      authorType: 'bot',
+      authorName: bot.name,
+      content:
+        'Welcome to Grantbound Workforce! Tell me about your team or workflows and I will propose coworkers, channels, routines, and MCP connectors for you.\n\nEvery change I propose will appear right here as an HMAC-SHA256 Grantbound Approval Card — nothing is created until you click Approve.\n\nExamples:\n• "Set up a Deal Desk Bot and a SecOps Analyst with a #war-room multiplayer channel"\n• "Create a coworker called Release Manager with egress limited to api.github.com"\n• "Create a daily morning digest routine"',
+      createdAt: new Date().toISOString(),
+    };
+    this.store.appendMessage(welcome);
+    return { bot, channel };
   }
 
   close(): void {
@@ -504,33 +787,36 @@ export class WorkforceEngine {
       });
 
       if (turn.toolCalls.length > 0) {
-        const tc = turn.toolCalls[0]!;
-        const execContext = this.kernel.buildExecutionContext(assertion, sandboxScope);
-        const capResource = this.kernel.gb.getResource(tc.name);
-        const decision = await this.kernel.gb.authorize({
-          subject: botSub,
-          operation: 'execute',
-          resource: { id: tc.name },
-          proposedInput: tc.arguments,
-          purpose: `${initiatorKind}_action`,
-          context: execContext,
-        });
-
-        if (decision.effect === 'deny') {
-          this.store.appendAuditEvent({
-            orgId: this.orgId,
-            channelId: channel.id,
-            botId: bot.id,
-            actorId: actor.id,
-            initiatorKind,
-            credentialKind,
-            guardrailTriggered: assertion.externalInputGuardrail,
-            capability: tc.name,
-            decision: 'denied',
-            summary: `Denied by Grantbound policy (${decision.reasonCode})`,
+        const approvalSummaries: string[] = [];
+        for (const tc of turn.toolCalls.slice(0, 5)) {
+          const execContext = this.kernel.buildExecutionContext(assertion, sandboxScope);
+          const capResource = this.kernel.gb.getResource(tc.name);
+          const decision = await this.kernel.gb.authorize({
+            subject: botSub,
+            operation: 'execute',
+            resource: { id: tc.name },
+            proposedInput: tc.arguments,
+            purpose: `${initiatorKind}_action`,
+            context: execContext,
           });
-          finalReplyText = `Action "${tc.name}" was denied by Grantbound policy (${decision.reasonCode}).`;
-        } else {
+
+          if (decision.effect === 'deny') {
+            this.store.appendAuditEvent({
+              orgId: this.orgId,
+              channelId: channel.id,
+              botId: bot.id,
+              actorId: actor.id,
+              initiatorKind,
+              credentialKind,
+              guardrailTriggered: assertion.externalInputGuardrail,
+              capability: tc.name,
+              decision: 'denied',
+              summary: `Denied by Grantbound policy (${decision.reasonCode})`,
+            });
+            finalReplyText = `Action "${tc.name}" was denied by Grantbound policy (${decision.reasonCode}).`;
+            continue;
+          }
+
           const prepared = await this.kernel.gb.prepare({
             subject: botSub,
             capability: tc.name,
@@ -564,7 +850,7 @@ export class WorkforceEngine {
             } else {
               const reqId = prepared.request.requestId ?? `req_${randomUUID().slice(0, 8)}`;
               const actionToken = this.kernel.mintActionToken(actor.id, reqId, prepared.inputHash);
-              pendingApproval = {
+              const approval: PendingApproval = {
                 requestId: reqId,
                 orgId: this.orgId,
                 channelId: channel.id,
@@ -583,7 +869,8 @@ export class WorkforceEngine {
                 status: 'pending',
                 createdAt: new Date().toISOString(),
               };
-              this.store.savePendingApproval(pendingApproval);
+              if (!pendingApproval) pendingApproval = approval;
+              this.store.savePendingApproval(approval);
               this.store.appendAuditEvent({
                 orgId: this.orgId,
                 channelId: channel.id,
@@ -594,10 +881,12 @@ export class WorkforceEngine {
                 guardrailTriggered: assertion.externalInputGuardrail,
                 capability: tc.name,
                 decision: 'pending_approval',
-                summary: pendingApproval.reason,
+                summary: approval.reason,
               });
-              this.realtime.publish(channel.id, 'approval_required', { approval: pendingApproval });
-              finalReplyText = `Approval required for \`${tc.name}\` (HMAC: \`${prepared.inputHash.slice(0, 12)}…\`). ${pendingApproval.reason}`;
+              this.realtime.publish(channel.id, 'approval_required', { approval });
+              approvalSummaries.push(
+                `Approval required for \`${tc.name}\` (HMAC: \`${prepared.inputHash.slice(0, 12)}…\`). ${approval.reason}`,
+              );
             }
           } else {
             // Safe to execute directly through Grantbound
@@ -658,6 +947,11 @@ export class WorkforceEngine {
             });
             finalReplyText = followUp.text;
           }
+        }
+        if (approvalSummaries.length > 0) {
+          finalReplyText = turn.text
+            ? `${turn.text}\n\n${approvalSummaries.join('\n')}`
+            : approvalSummaries.join('\n');
         }
       }
 
@@ -750,11 +1044,13 @@ export class WorkforceEngine {
       egressPolicy: { mode: bot.egressPolicy, allowlistHosts: bot.egressAllowlist ?? [] },
     });
 
+    const approverSubject = this.kernel.userSubject(approver);
     const receipt = await this.kernel.gb.execute({
       subject: this.kernel.botSubject(bot, requester),
       capability: ap.capability,
       input: ap.input,
       purpose: 'human_confirmed_action',
+      idempotencyKey: ap.requestId,
       context: {
         orgId: this.orgId,
         channel: channel.id,
@@ -765,10 +1061,13 @@ export class WorkforceEngine {
       },
       confirmation: {
         inputHash: ap.inputHash,
-        confirmedBy: approver.id,
-        approverSubject: this.kernel.userSubject(approver),
+        confirmedBy: approverSubject.id,
+        approverSubject,
       },
     });
+    if (receipt.status === 'denied') {
+      throw new Error(`EXECUTION_DENIED: ${receipt.decision.reasonCode}`);
+    }
 
     ap.status = 'approved';
     ap.resolvedByUserId = approver.id;

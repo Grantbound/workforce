@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { createInterface } from 'node:readline/promises';
+import { stdin as inputStream, stdout as outputStream } from 'node:process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ModelRouter } from '@grantbound/workforce-model-router';
+import { ModelRouter, type ModelProviderKind } from '@grantbound/workforce-model-router';
 import type { EncryptedBackupEnvelope } from './backup.js';
 import { WorkforceEngine } from './runtime.js';
 import { createWorkforceServer } from './server.js';
@@ -100,6 +102,19 @@ function buildRouterFromEnv(): ModelRouter {
       sovereignVpcOnly: false,
       costPer1kInputUsd: 0.003,
       costPer1kOutputUsd: 0.015,
+    });
+  }
+  if (process.env.GEMINI_API_KEY) {
+    router.registerEndpoint({
+      id: 'gemini',
+      label: 'Google Gemini API',
+      provider: 'gemini',
+      model: process.env.GEMINI_MODEL ?? 'gemini-2.5-flash',
+      baseUrl: process.env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: process.env.GEMINI_API_KEY,
+      sovereignVpcOnly: false,
+      costPer1kInputUsd: 0.0003,
+      costPer1kOutputUsd: 0.0025,
     });
   }
   return router;
@@ -431,6 +446,74 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'setup') {
+    const rl = createInterface({ input: inputStream, output: outputStream });
+    try {
+      console.log('\nGrantbound Workforce — Interactive CLI Setup (Encrypted Vault, Zero Telemetry)\n');
+      let admin = engine.store.listUsers(engine.orgId)[0];
+      if (!admin) {
+        const displayName = (await rl.question('Admin full name: ')).trim() || 'Workspace Admin';
+        const email = (await rl.question('Admin email: ')).trim() || 'admin@local';
+        admin = engine.createUser({
+          displayName,
+          email,
+          roles: ['admin', 'member'],
+          groups: ['all-employees', 'approvers'],
+        });
+        console.log(`✓ Created admin user ${admin.displayName} (${admin.email})`);
+      } else {
+        console.log(`Using existing admin user: ${admin.displayName} (${admin.email})`);
+      }
+
+      const providerInput = (
+        await rl.question('Model provider [openai-compat / anthropic / gemini / ollama / mlx / bedrock / vertex / skip]: ')
+      )
+        .trim()
+        .toLowerCase();
+      if (providerInput && providerInput !== 'skip') {
+        const provider = providerInput as ModelProviderKind;
+        const defaultModel =
+          provider === 'anthropic'
+            ? 'claude-sonnet-4-20250514'
+            : provider === 'gemini'
+              ? 'gemini-2.5-flash'
+              : provider === 'ollama'
+                ? 'qwen2.5:14b'
+                : provider === 'mlx'
+                  ? 'mlx-community/Qwen2.5-14B-Instruct-4bit'
+                  : 'gpt-4.1-mini';
+        const model = (await rl.question(`Model ID [${defaultModel}]: `)).trim() || defaultModel;
+        const baseUrl = (await rl.question('Base URL (leave blank for provider default): ')).trim() || undefined;
+        const apiKey =
+          provider === 'ollama' || provider === 'mlx'
+            ? ''
+            : (await rl.question('API Key / Bearer Token (stored AES-256-GCM encrypted in Control Plane Vault): ')).trim();
+        const ep = engine.configureModelEndpoint({
+          label: `${provider} (${model})`,
+          provider,
+          model,
+          baseUrl,
+          apiKey: apiKey || undefined,
+          makeDefault: true,
+        });
+        console.log(`✓ Saved encrypted model provider: ${ep.label}`);
+      }
+
+      const launchArchitect = (await rl.question('Provision Setup Architect bot to help configure coworkers & channels? [Y/n]: '))
+        .trim()
+        .toLowerCase();
+      if (launchArchitect !== 'n' && launchArchitect !== 'no') {
+        const { bot } = engine.provisionSetupArchitect(admin.id);
+        console.log(`✓ Provisioned ${bot.name} (HMAC-gated Grantbound approvals enabled)`);
+      }
+      console.log('\nSetup complete! Run `npm start` and open http://127.0.0.1:4110\n');
+    } finally {
+      rl.close();
+      engine.close();
+    }
+    return;
+  }
+
   if (cmd === 'serve') {
     const portIdx = args.indexOf('--port');
     const port = portIdx >= 0 ? Number(args[portIdx + 1]) : Number(process.env.PORT ?? 4110);
@@ -452,12 +535,15 @@ async function main(): Promise<void> {
     server.listen(port, host, () => {
       console.log(`Grantbound Workforce Control Plane listening on http://${host}:${port}`);
       console.log(`Data directory: ${dataDir} (embedded node:sqlite · zero telemetry)`);
+      if (engine.store.listUsers(engine.orgId).length === 0) {
+        console.log(`First-run setup ready — open http://${host}:${port} to configure your admin account, model provider, and Setup Architect bot.`);
+      }
     });
     return;
   }
 
   console.log(
-    'Commands: serve [--port 4110] | backup [file] | restore <file> | bot export <id> | bot import <file> [ownerId] | daemon print-plist | daemon print-systemd',
+    'Commands: serve [--port 4110] [--demo] | setup | backup [file] | restore <file> | bot export <id> | bot import <file> [ownerId] | daemon print-plist | daemon print-systemd',
   );
   engine.close();
 }

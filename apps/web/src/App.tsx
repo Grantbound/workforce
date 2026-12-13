@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import './styles.css';
+import { ModelProviderForm, SetupWizard, type ProviderDraft } from './SetupWizard';
 import { usePwa } from './usePwa';
 
 interface User { id: string; displayName: string; email: string; roles: string[]; groups: string[]; active: boolean; }
@@ -62,7 +63,10 @@ interface AccessRequest {
 }
 interface SecretMeta { name: string; allowTargets: string[]; provider: string; createdAt: string; }
 interface IdpMeta { id: string; name: string; protocol: string; emailDomains: string[]; issuerUrl: string; hasSecret: boolean; }
-interface ModelEndpoint { id: string; label: string; provider: string; model: string; sovereignVpcOnly: boolean; }
+interface ModelEndpoint {
+  id: string; label: string; provider: string; model: string; sovereignVpcOnly: boolean;
+  hasApiKey?: boolean; isDefault?: boolean;
+}
 interface UsageRec { dateKey: string; inputTokens: number; outputTokens: number; estimatedUsd: number; }
 interface ChannelGuardrail { channelId: string; armed: boolean; triggerUri?: string; armedAt: string; }
 
@@ -118,12 +122,7 @@ export function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  // First-Run Setup & In-App Creation Modals
-  const [setupName, setSetupName] = useState('');
-  const [setupEmail, setSetupEmail] = useState('');
-  const [setupBotName, setSetupBotName] = useState('');
-  const [setupBotPrompt, setSetupBotPrompt] = useState('You are a helpful AI coworker operating under strict Grantbound deny-by-default policies.');
-  const [setupBotEgress, setSetupBotEgress] = useState<'allowlist_only' | 'internal_only' | 'deny_all'>('allowlist_only');
+  // In-App Creation Modals
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [newBotName, setNewBotName] = useState('');
   const [newBotPrompt, setNewBotPrompt] = useState('You are a helpful AI coworker operating under strict Grantbound deny-by-default policies.');
@@ -136,6 +135,15 @@ export function App() {
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserRole, setNewUserRole] = useState<'member' | 'admin'>('member');
+  const [addModelOpen, setAddModelOpen] = useState(false);
+  const [modelDraft, setModelDraft] = useState<ProviderDraft>({
+    provider: 'openai-compat',
+    label: 'OpenAI / OpenAI-Compatible',
+    model: 'gpt-4.1-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    sovereignVpcOnly: false,
+  });
 
   // Control Plane filters & Dry-Run Policy Simulator
   const [policySearch, setPolicySearch] = useState('');
@@ -235,43 +243,67 @@ export function App() {
     }
   }
 
-  async function handleFirstRunSetup(e: React.FormEvent) {
-    e.preventDefault();
-    if (!setupName.trim() || !setupEmail.trim()) return;
+  async function launchSetupArchitect() {
+    if (!userId) return;
     setBusy(true);
     try {
-      const uRes = await fetch('/api/v1/orgs/default/users', {
+      const res = await fetch('/api/v1/orgs/default/setup/architect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          displayName: setupName.trim(),
-          email: setupEmail.trim(),
-          roles: ['admin', 'member'],
-          groups: ['all-employees', 'approvers'],
-        }),
+        body: JSON.stringify({ ownerUserId: userId }),
       });
-      if (!uRes.ok) return;
-      const { user } = (await uRes.json()) as { user: User };
-      if (setupBotName.trim()) {
-        await fetch('/api/v1/orgs/default/bots', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: setupBotName.trim(),
-            kind: 'specialist',
-            ownerUserId: user.id,
-            rolePrompt: setupBotPrompt.trim(),
-            egressPolicy: setupBotEgress,
-            createDirectChannel: true,
-          }),
-        });
+      if (res.ok) {
+        const data = (await res.json()) as { channel: Channel };
+        await refreshState(userId);
+        setActiveChannelId(data.channel.id);
+        setTab('workspace');
+        setDrawerOpen(false);
+        notify('Setup Architect ready — propose coworkers, channels, or routines via chat.');
       }
-      setUserId(user.id);
-      await refreshState(user.id);
-      notify(`Workspace initialized for ${user.displayName}.`);
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleSaveModel(e: React.FormEvent) {
+    e.preventDefault();
+    if (!modelDraft.model.trim()) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orgs/default/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: modelDraft.label,
+          provider: modelDraft.provider,
+          model: modelDraft.model.trim(),
+          baseUrl: modelDraft.baseUrl.trim() || undefined,
+          apiKey: modelDraft.apiKey.trim() || undefined,
+          sovereignVpcOnly: modelDraft.sovereignVpcOnly,
+          makeDefault: true,
+        }),
+      });
+      if (res.ok) {
+        setAddModelOpen(false);
+        setModelDraft((prev) => ({ ...prev, apiKey: '' }));
+        await refreshState(userId);
+        notify(`Saved encrypted model provider "${modelDraft.model}".`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setDefaultModel(id: string) {
+    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(id)}/default`, { method: 'POST' });
+    await refreshState(userId);
+    notify(`Active model endpoint switched to ${id}.`);
+  }
+
+  async function deleteModel(id: string) {
+    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await refreshState(userId);
+    notify(`Removed model endpoint ${id}.`);
   }
 
   async function handleCreateBot(e: React.FormEvent) {
@@ -608,89 +640,18 @@ export function App() {
 
   if (state.users.length === 0) {
     return (
-      <div className="setup-shell">
-        <div className="setup-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-            <div className="brand-mark" aria-hidden="true">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="11" width="18" height="11" rx="2" />
-                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-              </svg>
-            </div>
-            <div>
-              <h1>Set up Grantbound Workforce</h1>
-              <p className="setup-sub">Clean local instance · Zero telemetry · Deny-by-default</p>
-            </div>
-          </div>
-
-          <form className="modal-form" onSubmit={(e) => void handleFirstRunSetup(e)}>
-            <label className="field-label">
-              Admin Full Name
-              <input
-                className="field-input"
-                required
-                placeholder="e.g. Alex Rivera"
-                value={setupName}
-                onChange={(e) => setSetupName(e.target.value)}
-              />
-            </label>
-            <label className="field-label">
-              Admin Email
-              <input
-                className="field-input"
-                type="email"
-                required
-                placeholder="alex@company.com"
-                value={setupEmail}
-                onChange={(e) => setSetupEmail(e.target.value)}
-              />
-            </label>
-
-            <hr className="setup-divider" />
-            <div style={{ fontSize: 12, color: '#6b7280', fontWeight: 600 }}>
-              Optional: Create your first AI Coworker (or leave blank to start empty)
-            </div>
-
-            <label className="field-label">
-              First Coworker Name
-              <input
-                className="field-input"
-                placeholder="e.g. Operations Assistant"
-                value={setupBotName}
-                onChange={(e) => setSetupBotName(e.target.value)}
-              />
-            </label>
-            {setupBotName.trim().length > 0 && (
-              <>
-                <label className="field-label">
-                  Role Prompt
-                  <input
-                    className="field-input"
-                    value={setupBotPrompt}
-                    onChange={(e) => setSetupBotPrompt(e.target.value)}
-                  />
-                </label>
-                <label className="field-label">
-                  Sandbox Egress Policy
-                  <select
-                    className="field-select"
-                    value={setupBotEgress}
-                    onChange={(e) => setSetupBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
-                  >
-                    <option value="allowlist_only">allowlist_only (recommended)</option>
-                    <option value="internal_only">internal_only</option>
-                    <option value="deny_all">deny_all (air-gapped)</option>
-                  </select>
-                </label>
-              </>
-            )}
-
-            <button type="submit" className="btn btn-primary" disabled={busy} style={{ marginTop: 6, padding: '10px 14px' }}>
-              {busy ? 'Creating Workspace…' : 'Create Workspace'}
-            </button>
-          </form>
-        </div>
-      </div>
+      <SetupWizard
+        onComplete={async ({ userId: newUid, channelId, message }) => {
+          setUserId(newUid);
+          await refreshState(newUid);
+          if (channelId) {
+            setActiveChannelId(channelId);
+            await refreshMessages(channelId);
+          }
+          setTab('workspace');
+          notify(message);
+        }}
+      />
     );
   }
 
@@ -841,6 +802,11 @@ export function App() {
           <button type="button" className="sidebar-add-btn" onClick={() => setCreateBotOpen(true)}>
             + New Coworker
           </button>
+          {!state.bots.some((b) => b.slug === 'setup-architect') && (
+            <button type="button" className="sidebar-add-btn" onClick={() => void launchSetupArchitect()}>
+              ✨ Launch Setup Architect
+            </button>
+          )}
         </div>
 
         <div>
@@ -960,13 +926,21 @@ export function App() {
               <div className="message-feed">
                 {!activeChannel && (
                   <div className="empty-state-card">
-                    <strong style={{ fontSize: 15 }}>No AI Coworkers yet</strong>
+                    <strong style={{ fontSize: 15 }}>Your workspace is ready</strong>
                     <div style={{ fontSize: 13, color: '#6b7280' }}>
-                      Your workspace is clean. Provision your first AI Coworker to start chatting inside an isolated sandbox.
+                      Launch the Grantbound-governed Setup Architect to configure coworkers, channels, and routines via chat (with HMAC approval cards), or create them manually.
                     </div>
-                    <button type="button" className="btn btn-primary" onClick={() => setCreateBotOpen(true)}>
-                      + New Coworker
-                    </button>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                      <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void launchSetupArchitect()}>
+                        ✨ Launch Setup Architect
+                      </button>
+                      <button type="button" className="btn btn-secondary" onClick={() => setCreateBotOpen(true)}>
+                        + New Coworker
+                      </button>
+                      <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(true)}>
+                        Configure Model Provider
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1024,12 +998,21 @@ export function App() {
 
               <div className="composer-wrap">
                 <div className="quick-chips">
-                  <button className="chip" onClick={() => void send('read external vendor email ext-9914')}>read external</button>
-                  <button className="chip" onClick={() => void send('write note Q4 security review notes')}>write note</button>
-                  <button className="chip" onClick={() => void send('update salesforce OPP-2026-941')}>update salesforce</button>
-                  <button className="chip" onClick={() => void send('browse https://na142.salesforce.com/opportunity/941')}>browse salesforce</button>
-                  <button className="chip" onClick={() => void send('run shell whoami')}>run shell</button>
-                  <button className="chip" onClick={() => void send('@secops verify compliance posture')}>@secops triage</button>
+                  {activeChannel?.name.toLowerCase().includes('setup architect') ? (
+                    <>
+                      <button className="chip" onClick={() => void send('Create coworker named Deal Desk Bot')}>create coworker</button>
+                      <button className="chip" onClick={() => void send('Create channel #ops-war-room')}>create #ops-war-room</button>
+                      <button className="chip" onClick={() => void send('Create routine for daily morning summary')}>create daily routine</button>
+                    </>
+                  ) : (
+                    <>
+                      <button className="chip" onClick={() => void send('read external vendor email ext-9914')}>read external</button>
+                      <button className="chip" onClick={() => void send('write note Q4 security review notes')}>write note</button>
+                      <button className="chip" onClick={() => void send('update salesforce OPP-2026-941')}>update salesforce</button>
+                      <button className="chip" onClick={() => void send('browse https://na142.salesforce.com/opportunity/941')}>browse salesforce</button>
+                      <button className="chip" onClick={() => void send('run shell whoami')}>run shell</button>
+                    </>
+                  )}
                 </div>
                 <div className="composer-row">
                   <input
@@ -1539,7 +1522,12 @@ export function App() {
                 <section className="panel">
                   <div className="panel-head">
                     <h2 className="panel-title">BYOM Model Router &amp; Spend Circuit Breakers</h2>
-                    <span className="pill pill-green">Inline DLP: {state.dlpStats.rulesCount} rules</span>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <span className="pill pill-green">Inline DLP: {state.dlpStats.rulesCount} rules</span>
+                      <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddModelOpen(true)}>
+                        + Add Provider
+                      </button>
+                    </div>
                   </div>
                   <div className="table-scroll">
                     <table className="data-table">
@@ -1548,17 +1536,35 @@ export function App() {
                           <th>Endpoint</th>
                           <th>Model</th>
                           <th>Sovereignty</th>
+                          <th>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
                         {state.modelEndpoints.map((ep) => (
                           <tr key={ep.id}>
-                            <td><strong>{ep.label}</strong></td>
+                            <td>
+                              <strong>{ep.label}</strong>
+                              {ep.isDefault && <span className="pill pill-blue" style={{ marginLeft: 6 }}>Default</span>}
+                            </td>
                             <td><code>{ep.model}</code></td>
                             <td>
                               <span className={`pill ${ep.sovereignVpcOnly ? 'pill-green' : 'pill-amber'}`}>
                                 {ep.sovereignVpcOnly ? 'Sovereign / VPC-Only' : 'External ZDR'}
                               </span>
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                {!ep.isDefault && (
+                                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => void setDefaultModel(ep.id)}>
+                                    Set Default
+                                  </button>
+                                )}
+                                {ep.provider !== 'local-sim' && (
+                                  <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => void deleteModel(ep.id)}>
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -1828,6 +1834,27 @@ export function App() {
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setCreateUserOpen(false)}>Cancel</button>
                 <button type="submit" className="btn btn-primary" disabled={busy}>Add Teammate</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add BYOM Model Provider Modal */}
+      {addModelOpen && (
+        <div className="modal-backdrop" onClick={() => setAddModelOpen(false)}>
+          <div className="modal-sheet" style={{ maxWidth: 560 }} role="dialog" aria-modal="true" aria-label="Configure Model Provider" onClick={(e) => e.stopPropagation()}>
+            <h2>Configure Model Provider (BYOM)</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Connect OpenAI, Anthropic, Gemini, local Ollama/MLX, Bedrock, or Vertex AI. API keys are encrypted at rest in the Control Plane Vault.
+            </div>
+            <form onSubmit={(e) => void handleSaveModel(e)}>
+              <ModelProviderForm draft={modelDraft} onChange={setModelDraft} />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={busy || !modelDraft.model.trim()}>
+                  {busy ? 'Saving…' : 'Save & Set Active'}
+                </button>
               </div>
             </form>
           </div>
