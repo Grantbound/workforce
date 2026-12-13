@@ -1850,6 +1850,7 @@ export class WorkforceEngine {
       onRevokeSessions: () => {
         const u = this.store.getUser(userId);
         if (u) this.store.upsertUser({ ...u, active: false });
+        this.store.deleteSessionsForUser(userId);
       },
       onRevokeConnectorTokens: (uid) => {
         this.connectors.revokeAllUserConnections(uid);

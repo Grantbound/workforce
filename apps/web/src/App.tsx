@@ -595,7 +595,19 @@ export function App() {
   const [createUserOpen, setCreateUserOpen] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
   const [newUserRole, setNewUserRole] = useState<'member' | 'admin'>('member');
+
+  // Session Auth state (HttpOnly signed cookie — no insecure user-switcher dropdown)
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [hasUsers, setHasUsers] = useState(false);
+  const [authIdpProviders, setAuthIdpProviders] = useState<IdpMeta[]>([]);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [curPassword, setCurPassword] = useState('');
+  const [nextPassword, setNextPassword] = useState('');
 
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [modelDraft, setModelDraft] = useState<ProviderDraft>({
@@ -691,10 +703,123 @@ export function App() {
     setInstallModalOpen(true);
   }
 
+  async function checkAuth() {
+    try {
+      const res = await fetch('/api/v1/orgs/default/auth/me');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        authenticated: boolean;
+        hasUsers: boolean;
+        user?: User;
+        idpProviders?: IdpMeta[];
+      };
+      setHasUsers(data.hasUsers);
+      setAuthenticated(data.authenticated);
+      setAuthIdpProviders(data.idpProviders ?? []);
+      if (data.authenticated && data.user) {
+        setUserId(data.user.id);
+        await refreshState(data.user.id);
+      } else {
+        setState(null);
+        setUserId('');
+      }
+      setAuthChecked(true);
+    } catch {
+      // Offline banner handles network loss
+    }
+  }
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!loginEmail.trim() || !loginPassword) return;
+    setBusy(true);
+    setLoginError(null);
+    try {
+      const res = await fetch('/api/v1/orgs/default/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: loginEmail.trim(), password: loginPassword }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { user?: User; detail?: string };
+      if (!res.ok || !data.user) {
+        setLoginError(data.detail ?? 'Invalid email or password.');
+        return;
+      }
+      setLoginPassword('');
+      setLoginError(null);
+      setAuthenticated(true);
+      setHasUsers(true);
+      setUserId(data.user.id);
+      setActiveChannelId('');
+      setMessagesByChannel({});
+      setLiveRunsByChannel({});
+      setTab('workspace');
+      await refreshState(data.user.id);
+      notify(`Signed in as ${data.user.displayName}.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    setBusy(true);
+    try {
+      await fetch('/api/v1/orgs/default/auth/logout', { method: 'POST' });
+      if (state?.idpProviders) {
+        setAuthIdpProviders(state.idpProviders);
+      }
+      setAuthenticated(false);
+      setState(null);
+      setUserId('');
+      setActiveChannelId('');
+      setMessagesByChannel({});
+      setLiveRunsByChannel({});
+      setDrawerOpen(false);
+      setLoginPassword('');
+      setLoginError(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (nextPassword.length < 6) {
+      notify('New password must be at least 6 characters.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orgs/default/auth/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword: curPassword, newPassword: nextPassword }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { detail?: string };
+      if (res.ok) {
+        setCurPassword('');
+        setNextPassword('');
+        notify('Updated your password.');
+      } else {
+        notify(data.detail ?? 'Could not update password.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function refreshState(uid = userId) {
     try {
-      const qs = uid ? `?userId=${encodeURIComponent(uid)}` : '';
-      const res = await fetch(`/api/v1/orgs/default/state${qs}`);
+      const res = await fetch('/api/v1/orgs/default/state', {
+        headers: { 'X-Require-Session': '1' },
+      });
+      if (res.status === 401) {
+        setAuthenticated(false);
+        setHasUsers(true);
+        setState(null);
+        setUserId('');
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as WorkspaceState;
       setState(data);
@@ -1168,6 +1293,7 @@ export function App() {
         body: JSON.stringify({
           displayName: newUserName.trim(),
           email: newUserEmail.trim(),
+          password: newUserPassword || undefined,
           roles: newUserRole === 'admin' ? ['admin', 'member'] : ['member'],
           groups: newUserRole === 'admin' ? ['all-employees', 'approvers'] : ['all-employees'],
         }),
@@ -1177,8 +1303,12 @@ export function App() {
         setCreateUserOpen(false);
         setNewUserName('');
         setNewUserEmail('');
+        setNewUserPassword('');
         await refreshState(userId);
         notify(`Added ${user.displayName} to your team.`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not add team member: ${err.detail ?? 'Request failed'}`);
       }
     } finally {
       setBusy(false);
@@ -1523,12 +1653,12 @@ export function App() {
   }
 
   useEffect(() => {
-    void refreshState(userId);
-  }, [userId]);
+    void checkAuth();
+  }, []);
 
   useEffect(() => {
-    if (activeChannelId) void refreshMessages(activeChannelId);
-  }, [activeChannelId]);
+    if (authenticated && activeChannelId) void refreshMessages(activeChannelId);
+  }, [authenticated, activeChannelId]);
 
   useEffect(() => {
     if (!state) return;
@@ -1538,7 +1668,7 @@ export function App() {
 
   // Single stable SSE connection — never torn down on channel switch, routes strictly by event.channelId
   useEffect(() => {
-    if (!pwa.isOnline) return;
+    if (!pwa.isOnline || !authenticated) return;
     const es = new EventSource('/api/v1/orgs/default/events?channelId=*');
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
@@ -1872,14 +2002,16 @@ export function App() {
     return state.bots.find((b) => b.id === activeChannel.botIds[0]);
   }, [state, activeChannel]);
 
-  if (!state) {
+  if (!authChecked) {
     return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Loading Grantbound Workforce…</div>;
   }
 
-  if (state.users.length === 0) {
+  if (!hasUsers) {
     return (
       <SetupWizard
         onComplete={async ({ userId: newUid, channelId, message }) => {
+          setHasUsers(true);
+          setAuthenticated(true);
           setUserId(newUid);
           await refreshState(newUid);
           if (channelId) {
@@ -1891,6 +2023,108 @@ export function App() {
         }}
       />
     );
+  }
+
+  if (!authenticated) {
+    return (
+      <div className="setup-shell">
+        <div className="setup-card" style={{ maxWidth: 420 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 18 }}>
+            <div className="brand-mark" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+            </div>
+            <div>
+              <h1 style={{ margin: 0, fontSize: 19 }}>Sign in to Grantbound Workforce</h1>
+              <p className="setup-sub" style={{ margin: '2px 0 0' }}>
+                Enter your workspace email and password
+              </p>
+            </div>
+          </div>
+
+          {loginError && (
+            <div
+              role="alert"
+              style={{
+                marginBottom: 12,
+                padding: '9px 11px',
+                borderRadius: 8,
+                background: '#fef2f2',
+                border: '1px solid #fecaca',
+                color: '#991b1b',
+                fontSize: 12.5,
+              }}
+            >
+              {loginError}
+            </div>
+          )}
+
+          <form className="modal-form" onSubmit={(e) => void handleLogin(e)}>
+            <label className="field-label">
+              Email Address
+              <input
+                className="field-input"
+                type="email"
+                required
+                autoComplete="username"
+                placeholder="you@company.com"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+              />
+            </label>
+            <label className="field-label">
+              Password
+              <input
+                className="field-input"
+                type="password"
+                required
+                autoComplete="current-password"
+                placeholder="Enter your password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="btn btn-primary" style={{ width: '100%' }} disabled={busy}>
+              {busy ? 'Signing in…' : 'Sign In'}
+            </button>
+          </form>
+
+          <div style={{ marginTop: 12, fontSize: 11.5, color: '#6b7280', lineHeight: 1.5 }}>
+            First time signing in after an upgrade? Enter a new password (6+ characters) for your account email to secure it.
+          </div>
+
+          {authIdpProviders.length > 0 && (
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e5e7eb' }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: '#4b5563', marginBottom: 6 }}>
+                Configured Enterprise SSO
+              </div>
+              {authIdpProviders.map((idp) => (
+                <div
+                  key={idp.id}
+                  style={{
+                    fontSize: 12,
+                    padding: '6px 10px',
+                    borderRadius: 7,
+                    background: '#eff6ff',
+                    border: '1px solid #bfdbfe',
+                    color: '#1e40af',
+                    marginBottom: 4,
+                  }}
+                >
+                  <strong>{idp.name}</strong> ({idp.emailDomains.join(', ')})
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!state) {
+    return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Loading workspace…</div>;
   }
 
   const isAdmin = Boolean(state.activeUser?.roles.includes('admin'));
@@ -1977,24 +2211,30 @@ export function App() {
           </button>
         </div>
 
-        <div className="principal-pill">
-          <span className="bot-status-dot online" />
-          <select
-            aria-label="Current User"
-            className="principal-select"
-            value={userId}
-            onChange={(e) => {
-              setUserId(e.target.value);
-              setActiveChannelId('');
-              setDrawerOpen(false);
-            }}
+        <div className="principal-pill" style={{ gap: 8 }}>
+          <span
+            className="msg-avatar human sm"
+            style={{ width: 26, height: 26, fontSize: 10.5, flexShrink: 0 }}
+            aria-hidden="true"
           >
-            {state.users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.displayName} {u.active ? '' : '(Inactive)'}
-              </option>
-            ))}
-          </select>
+            {getInitials(state.activeUser?.displayName ?? 'U')}
+          </span>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div
+              style={{
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: '#f9fafb',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={state.activeUser?.email}
+            >
+              {state.activeUser?.displayName}
+            </div>
+            <div style={{ fontSize: 10.5, color: '#9ca3af' }}>{isAdmin ? 'Admin' : 'Member'}</div>
+          </div>
           <button
             type="button"
             className="kill-btn"
@@ -2004,8 +2244,19 @@ export function App() {
               selectTab('settings');
             }}
             title="My Preferences"
+            aria-label="My Preferences"
           >
             ⚙
+          </button>
+          <button
+            type="button"
+            className="kill-btn"
+            style={{ opacity: 1, background: '#1f2937', color: '#e5e7eb', borderColor: '#4b5563' }}
+            onClick={() => void handleLogout()}
+            disabled={busy}
+            title="Log out to switch accounts"
+          >
+            Log Out
           </button>
         </div>
 
@@ -3491,9 +3742,49 @@ export function App() {
                         onChange={(e) => setPrefEmail(e.target.value)}
                       />
                     </label>
-                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleLogout()}>
+                        Log Out
+                      </button>
                       <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
                         Save Profile
+                      </button>
+                    </div>
+                  </form>
+                </section>
+
+                <section className="panel">
+                  <div className="panel-head">
+                    <h2 className="panel-title">Change Password</h2>
+                  </div>
+                  <form className="modal-form" style={{ marginTop: 0 }} onSubmit={(e) => void handleChangePassword(e)}>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                      <label className="field-label">
+                        Current Password
+                        <input
+                          className="field-input"
+                          type="password"
+                          autoComplete="current-password"
+                          value={curPassword}
+                          onChange={(e) => setCurPassword(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-label">
+                        New Password (6+ characters)
+                        <input
+                          className="field-input"
+                          type="password"
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={nextPassword}
+                          onChange={(e) => setNextPassword(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button type="submit" className="btn btn-secondary btn-sm" disabled={busy || nextPassword.length < 6}>
+                        Update Password
                       </button>
                     </div>
                   </form>
@@ -4552,6 +4843,18 @@ export function App() {
                   placeholder="jordan@company.com"
                   value={newUserEmail}
                   onChange={(e) => setNewUserEmail(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Initial Password (optional, 6+ characters)
+                <input
+                  className="field-input"
+                  type="password"
+                  minLength={6}
+                  autoComplete="new-password"
+                  placeholder="Leave blank to let them set it on first sign-in"
+                  value={newUserPassword}
+                  onChange={(e) => setNewUserPassword(e.target.value)}
                 />
               </label>
               <label className="field-label">

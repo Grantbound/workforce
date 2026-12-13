@@ -311,6 +311,7 @@ export function SetupWizard(props: {
   });
 
   // Step 3: Architect vs Manual
+  const [adminPassword, setAdminPassword] = useState('');
   const [setupMode, setSetupMode] = useState<'architect' | 'manual'>('architect');
   const [manualBotName, setManualBotName] = useState('');
   const [manualBotPrompt, setManualBotPrompt] = useState(
@@ -322,13 +323,14 @@ export function SetupWizard(props: {
     setBusy(true);
     setError(null);
     try {
-      // 1. Create Admin user
+      // 1. Create Admin user (sets HttpOnly session cookie automatically for first user)
       const uRes = await fetch('/api/v1/orgs/default/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           displayName: adminName.trim(),
           email: adminEmail.trim(),
+          password: adminPassword,
           roles: ['admin', 'member'],
           groups: ['all-employees', 'approvers'],
         }),
@@ -436,7 +438,7 @@ export function SetupWizard(props: {
             className="modal-form"
             onSubmit={(e) => {
               e.preventDefault();
-              if (adminName.trim() && adminEmail.trim()) setStep(2);
+              if (adminName.trim() && adminEmail.trim() && adminPassword.length >= 6) setStep(2);
             }}
           >
             <label className="field-label">
@@ -458,6 +460,19 @@ export function SetupWizard(props: {
                 placeholder="alex@company.com"
                 value={adminEmail}
                 onChange={(e) => setAdminEmail(e.target.value)}
+              />
+            </label>
+            <label className="field-label">
+              Password (at least 6 characters)
+              <input
+                className="field-input"
+                type="password"
+                required
+                minLength={6}
+                autoComplete="new-password"
+                placeholder="Choose a login password"
+                value={adminPassword}
+                onChange={(e) => setAdminPassword(e.target.value)}
               />
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>

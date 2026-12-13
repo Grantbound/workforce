@@ -253,7 +253,15 @@ export class WorkforceStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS ws_sessions (
+        token_hash TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
+    this.ensureColumn('ws_users', 'password_hash', 'TEXT');
     this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('ws_audit_events', 'checkpoint_id', 'TEXT');
     this.ensureColumn('ws_channels', 'description', 'TEXT');
@@ -271,12 +279,18 @@ export class WorkforceStore {
     this.db.close();
   }
 
-  // --- Users ---
+  // --- Users & Sessions ---
   upsertUser(user: WorkforceUser): void {
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO ws_users (id, org_id, email, display_name, roles_json, groups_json, active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ws_users (id, org_id, email, display_name, roles_json, groups_json, active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           email = excluded.email,
+           display_name = excluded.display_name,
+           roles_json = excluded.roles_json,
+           groups_json = excluded.groups_json,
+           active = excluded.active`,
       )
       .run(
         user.id,
@@ -290,8 +304,26 @@ export class WorkforceStore {
       );
   }
 
+  setUserPasswordHash(userId: string, passwordHash: string): void {
+    this.db.prepare('UPDATE ws_users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
+  }
+
+  getUserPasswordHash(userId: string): string | undefined {
+    const row = this.db.prepare('SELECT password_hash FROM ws_users WHERE id = ?').get(userId) as
+      | { password_hash?: string | null }
+      | undefined;
+    return row?.password_hash ? String(row.password_hash) : undefined;
+  }
+
   getUser(userId: string): WorkforceUser | undefined {
     const row = this.db.prepare('SELECT * FROM ws_users WHERE id = ?').get(userId) as Record<string, unknown> | undefined;
+    return row ? this.mapUser(row) : undefined;
+  }
+
+  getUserByEmail(orgId: string, email: string): WorkforceUser | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM ws_users WHERE org_id = ? AND lower(email) = lower(?) LIMIT 1')
+      .get(orgId, email.trim()) as Record<string, unknown> | undefined;
     return row ? this.mapUser(row) : undefined;
   }
 
@@ -301,6 +333,39 @@ export class WorkforceStore {
       unknown
     >[];
     return rows.map((r) => this.mapUser(r));
+  }
+
+  saveSession(session: { tokenHash: string; orgId: string; userId: string; expiresAt: string; createdAt: string }): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_sessions (token_hash, org_id, user_id, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(session.tokenHash, session.orgId, session.userId, session.expiresAt, session.createdAt);
+  }
+
+  getSessionByTokenHash(
+    tokenHash: string,
+  ): { tokenHash: string; orgId: string; userId: string; expiresAt: string; createdAt: string } | undefined {
+    const r = this.db.prepare('SELECT * FROM ws_sessions WHERE token_hash = ?').get(tokenHash) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return undefined;
+    return {
+      tokenHash: String(r.token_hash),
+      orgId: String(r.org_id),
+      userId: String(r.user_id),
+      expiresAt: String(r.expires_at),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  deleteSessionByTokenHash(tokenHash: string): void {
+    this.db.prepare('DELETE FROM ws_sessions WHERE token_hash = ?').run(tokenHash);
+  }
+
+  deleteSessionsForUser(userId: string): void {
+    this.db.prepare('DELETE FROM ws_sessions WHERE user_id = ?').run(userId);
   }
 
   private mapUser(r: Record<string, unknown>): WorkforceUser {

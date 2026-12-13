@@ -94,13 +94,16 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
 
     await page.getByPlaceholder('e.g. Alex Rivera').fill('Alex Admin');
     await page.getByPlaceholder('alex@company.com').fill('alex@acme.test');
+    await page.getByPlaceholder('Choose a login password').fill('admin-secret-123');
     await page.getByRole('button', { name: /Next: Choose AI Model/i }).click();
 
     await page.getByRole('button', { name: 'Skip for now' }).click();
     await page.getByRole('button', { name: /Launch Setup Architect/i }).click();
 
-    // 2. Land in Setup Architect direct chat with coworker avatar & rich Markdown
+    // 2. Land in Setup Architect direct chat with coworker avatar & rich Markdown (and no user-switcher dropdown)
     await expect(page.getByRole('heading', { name: 'Setup Architect' })).toBeVisible();
+    await expect(page.locator('.sidebar select')).toHaveCount(0);
+    await expect(page.locator('.sidebar').getByRole('button', { name: 'Log Out' })).toBeVisible();
     await expect(page.locator('.chat-pane .msg-avatar').first()).toBeVisible();
     await expect(page.locator('.sidebar .coworker-item.active')).toHaveCount(1);
     await expect(page.locator('.sidebar .channel-btn.active')).toHaveCount(0);
@@ -179,8 +182,12 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
   test('Collapsible Computer, Apps & MCP Servers, Automations, Activity & Safety, and Settings', async ({ page }) => {
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
+    let expectingAuthError = false;
     page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
+      if (msg.type() === 'error') {
+        if (expectingAuthError && (msg.text().includes('status of 401') || msg.text().includes('status of 403'))) return;
+        consoleErrors.push(msg.text());
+      }
     });
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
@@ -188,6 +195,7 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await page.goto(baseUrl);
     await page.getByPlaceholder('e.g. Alex Rivera').fill('Alex Admin');
     await page.getByPlaceholder('alex@company.com').fill('alex@acme.test');
+    await page.getByPlaceholder('Choose a login password').fill('admin-secret-123');
     await page.getByRole('button', { name: /Next: Choose AI Model/i }).click();
     await page.getByRole('button', { name: 'Skip for now' }).click();
     await page.getByRole('button', { name: /Set Up Manually/i }).click();
@@ -318,17 +326,25 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await nameInput.fill('Alex Rivera');
     await page.getByRole('button', { name: 'Save Profile' }).click();
 
-    // Team & Access: add member, promote to admin, deactivate
+    // Team & Access: add Jordan Lee (promote + deactivate) and Sam Taylor (active with initial password)
     await page.getByRole('button', { name: /Team & Access/i }).click();
     await page.getByRole('button', { name: '+ Add Team Member' }).click();
     await page.getByPlaceholder('e.g. Jordan Lee').fill('Jordan Lee');
     await page.getByPlaceholder('jordan@company.com').fill('jordan@acme.test');
+    await page.getByPlaceholder('Leave blank to let them set it on first sign-in').fill('jordan-pass-123');
     await page.locator('.modal-sheet').getByRole('button', { name: 'Add Team Member' }).click();
     const jordanRow = page.locator('tr', { hasText: 'Jordan Lee' });
     await expect(jordanRow).toBeVisible();
     await jordanRow.locator('select').selectOption('admin');
     await jordanRow.getByRole('button', { name: 'Deactivate' }).click();
     await expect(jordanRow.getByText('Deactivated')).toBeVisible();
+
+    await page.getByRole('button', { name: '+ Add Team Member' }).click();
+    await page.getByPlaceholder('e.g. Jordan Lee').fill('Sam Taylor');
+    await page.getByPlaceholder('jordan@company.com').fill('sam@acme.test');
+    await page.getByPlaceholder('Leave blank to let them set it on first sign-in').fill('sam-pass-123');
+    await page.locator('.modal-sheet').getByRole('button', { name: 'Add Team Member' }).click();
+    await expect(page.locator('tr', { hasText: 'Sam Taylor' })).toBeVisible();
 
     // Workspace & Security: verify encrypted keys, SSO configuration, encrypted backup & Emergency Controls
     await page.getByRole('button', { name: 'Workspace & Security' }).click();
@@ -351,6 +367,39 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await expect(page.locator('.sidebar .coworker-item .kill-btn.resume')).toBeVisible();
     await page.getByRole('button', { name: 'Resume All Coworkers' }).click();
     await expect(page.locator('.sidebar .coworker-item .kill-btn.resume')).toHaveCount(0);
+
+    // 6. Log Out -> Sign In screen (verify SSO notice, wrong password error, deactivated account block, switch to Sam, switch back to Alex)
+    await expect(page.locator('.sidebar select')).toHaveCount(0);
+    await page.locator('.sidebar').getByRole('button', { name: 'Log Out' }).click();
+    await expect(page.getByRole('heading', { name: 'Sign in to Grantbound Workforce' })).toBeVisible();
+    await expect(page.getByText('Okta Workforce', { exact: true })).toBeVisible();
+
+    expectingAuthError = true;
+    await page.getByPlaceholder('you@company.com').fill('sam@acme.test');
+    await page.getByPlaceholder('Enter your password').fill('wrong-password');
+    await page.getByRole('button', { name: 'Sign In' }).click();
+    await expect(page.getByRole('alert')).toContainText(/Invalid email or password/i);
+
+    await page.getByPlaceholder('you@company.com').fill('jordan@acme.test');
+    await page.getByPlaceholder('Enter your password').fill('jordan-pass-123');
+    await page.getByRole('button', { name: 'Sign In' }).click();
+    await expect(page.getByRole('alert')).toContainText(/deactivated/i);
+    expectingAuthError = false;
+
+    // Sign in as Sam Taylor (Member)
+    await page.getByPlaceholder('you@company.com').fill('sam@acme.test');
+    await page.getByPlaceholder('Enter your password').fill('sam-pass-123');
+    await page.getByRole('button', { name: 'Sign In' }).click();
+    await expect(page.locator('.sidebar')).toContainText('Sam Taylor');
+    await expect(page.locator('.sidebar select')).toHaveCount(0);
+
+    // Log out and sign back in as Alex Rivera (Admin)
+    await page.locator('.sidebar').getByRole('button', { name: 'Log Out' }).click();
+    await expect(page.getByRole('heading', { name: 'Sign in to Grantbound Workforce' })).toBeVisible();
+    await page.getByPlaceholder('you@company.com').fill('alex@acme.test');
+    await page.getByPlaceholder('Enter your password').fill('admin-secret-123');
+    await page.getByRole('button', { name: 'Sign In' }).click();
+    await expect(page.locator('.sidebar')).toContainText('Alex Rivera');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
