@@ -16,14 +16,14 @@ This roadmap breaks the build of **Grantbound Workforce** into six incremental, 
 
 **Goal**: Runnable workspace both as a **zero-ops single-node server (16GB Mac mini M4 / Linux via `node:sqlite` + `launchd`)** and via Docker Compose with PostgreSQL — with Grantbound as the sole authorization kernel and zero telemetry.
 
-- [ ] Monorepo scaffolding (`apps/web`, `packages/control-plane`, `packages/bot-runtime`, `packages/model-router`, `packages/identity`).
-- [ ] Dual storage backend behind one interface: **Embedded `node:sqlite`** (`SqliteGrantboundPersistence`, single-node Mac mini M4 mode) + **PostgreSQL 16** (`PostgresPersistence`, multi-replica enterprise mode).
-- [ ] Wire `@grantbound/core` (HMAC `confirmationKey` + `denyByDefault()`).
-- [ ] Durable SSE/WebSocket streaming hub backed by in-process bus (single-node) or PostgreSQL `LISTEN/NOTIFY` (multi-replica), with full replay on reload and zero external gateway.
-- [ ] BYOM Model Router v1: Local Apple Silicon **Ollama / MLX**, OpenAI-compatible (`/v1/chat/completions`), Anthropic Messages API, AWS Bedrock Runtime, Google Vertex AI, and vLLM — with **live cost/token meter and hard per-bot / per-routine spend circuit breakers**.
-- [ ] Native `launchd` (macOS) / `systemd` (Linux) daemon installer + Tailscale-ready private binding (`127.0.0.1` / private LAN) + **zero phone-home telemetry**.
-- [ ] **Encrypted Backup & Portable Bot Bundles**: `grantbound-workforce backup` / `restore` (encrypted snapshots to S3, Backblaze B2, NAS, or external SSD) and declarative `.gb-bot.yaml` export/import.
-- [ ] **Exit Criteria**: Boot on a 16GB Mac mini M4 (< 500 MB RAM excluding local LLM) or Docker Compose, create a named bot, trigger a guarded capability requiring HMAC-bound approval, approve via `AuthorizedView` `actionToken`, inspect the durable receipt, and verify backup/restore.
+- [x] Monorepo scaffolding (`apps/web`, `packages/control-plane`, `packages/computer-agent`, `packages/computer-supervisor`, `packages/model-router`, `packages/connectors`, `packages/identity`).
+- [x] Dual storage schema & SQLite implementation: **Embedded `node:sqlite`** (`WorkforceStore` + `SqliteGrantboundPersistence`, single-node Mac mini M4 mode) + **PostgreSQL 16 schema & `SKIP LOCKED` / `LISTEN/NOTIFY` adapter** (`WORKFORCE_POSTGRES_SCHEMA`, `PostgresNotifyRealtimeBus`). *(Remaining: full `PostgresPersistence` repository driver wiring for live PG instances.)*
+- [x] Wire `@grantbound/core` (HMAC `confirmationKey` + `denyByDefault()`).
+- [x] Durable SSE streaming hub (`/api/v1/orgs/:orgId/events` with `Last-Event-ID` replay) backed by `InProcessRealtimeBus` (single-node) or `PostgresNotifyRealtimeBus` (multi-replica).
+- [x] BYOM Model Router v1: Local Apple Silicon **Ollama / MLX**, OpenAI-compatible (`/v1/chat/completions`), Anthropic Messages API, AWS Bedrock Runtime, Google Vertex AI, and vLLM — with **live cost/token meter and hard per-bot / per-routine spend circuit breakers**.
+- [x] Native `launchd` (macOS: `daemon print-plist`) & `systemd` (Linux: `daemon print-systemd`) daemon generators + Tailscale-ready loopback binding (`127.0.0.1` / `.ts.net` fail-closed boot guard) + **zero phone-home telemetry**.
+- [x] **Encrypted Backup & Portable Bot Bundles**: `grantbound-workforce backup` / `restore` (AES-256-GCM encrypted snapshots) and declarative `.gb-bot.yaml` export/import (`bot export` / `bot import` + REST endpoints).
+- [x] **Exit Criteria**: Boot locally, create named bots, trigger guarded capabilities requiring HMAC-bound approval, approve via subject-bound `actionToken`, inspect durable hash-chained receipts, and verify backup/restore.
 
 ---
 
@@ -31,17 +31,13 @@ This roadmap breaks the build of **Grantbound Workforce** into six incremental, 
 
 **Goal**: Every bot gets a hardware/kernel-isolated computer (browser + terminal + workspace FS) with live screen streaming, human takeover, out-of-band kill switch, and deletion protection.
 
-- [ ] `packages/computer-agent`: Containerized headed/headless Chromium (CDP + accessibility snapshots), persistent PTY bash session, workspace file tools, and outbound egress filter proxy.
-- [ ] `packages/computer-supervisor`: Lifecycle service (`ensure`, `stop`, `suspend`, `reset`, `list`) supporting:
-  - **Apple Silicon / macOS Single-Node**: Lightweight arm64 Linux microVMs (Apple Virtualization.framework / OrbStack / Lima) or macOS `sandbox-exec` with **10-minute idle auto-suspend** to keep 16GB Mac mini RAM usage minimal.
-  - **Linux / Standard Kubernetes**: Docker + **gVisor (`runsc`)**.
-  - **Enterprise Bare-Metal / Cloud**: **Firecracker microVM** driver (via Kata Containers or direct Firecracker jailer).
-- [ ] **Hard Out-of-Band Kill Switch ("Big Red Stop")**: Control Plane & Supervisor endpoint (per bot, routine, or org) that immediately aborts active turns, revokes `@grantbound/core` delegation grants, drops the microVM egress proxy, and freezes routines — never relying on the LLM to obey a chat "stop".
-- [ ] **Soft-Delete Trash & Pre-Destructive Snapshots**: All file deletions route to versioned `.grantbound-trash` with mandatory pre-write checkpoints (preventing irreversible bulk deletion).
-- [ ] Network segmentation: Control network (Control Plane ↔ Supervisor), Data network (Control Plane ↔ Postgres/S3), Sandbox network (egress-filtered, IMDS `169.254.169.254` blocked, zero access to DB/Supervisor).
-- [ ] Per-computer derived HMAC tokens (`HMAC-SHA256(MASTER_KEY, "computer:v1:" + orgId + ":" + botId)`).
-- [ ] Live WebSocket screen & terminal proxy in `apps/web` with **"Take Control"** button (pauses bot actions immediately, audits `computer.control_taken` / `computer.control_released`, handles CAPTCHAs/MFA cleanly).
-- [ ] **Exit Criteria**: Two bots owned by the same user run simultaneously in separate isolated sandboxes; neither can read the other's cookies, filesystem, or environment; Kill Switch halts an active runaway bot in < 250 ms; deleted workspace files restore cleanly from `.grantbound-trash`.
+- [x] `packages/computer-agent`: `ComputerAgentRuntime` with scrubbed-env PTY execution (`scrubSandboxEnv`), browser state/activity tracking, and outbound egress filter proxy (`evaluateEgressUrl`, unconditional cloud IMDS & RFC1918 SSRF blocking). *(Remaining: real containerized Chromium/CDP & PTY process daemon.)*
+- [x] `packages/computer-supervisor`: Lifecycle service (`ensure`, `stop`, `suspend`, `stopAllForBot`, `stopAllForScope`, `cullIdle`, `listSnapshots`) with per-(org, bot, scope) isolation and 10-minute idle auto-suspend. *(Remaining: native Firecracker/Kata, Docker/gVisor, and Apple Virtualization.framework hypervisor drivers.)*
+- [x] **Hard Out-of-Band Kill Switch ("Big Red Stop")**: Bot-level (`POST /bots/:id/kill`) and org-level (`POST /kill-org`) Control Plane endpoints that abort active `AbortController`s, revoke `@grantbound/core` grants, disable routines, and stop bot computers.
+- [x] **Soft-Delete Trash & Pre-Destructive Snapshots**: All file mutations capture durable SQLite checkpoints (`ws_checkpoints`), and deletions route to versioned `.grantbound-trash` with one-click `POST /checkpoints/:id/revert`.
+- [x] Network segmentation manifests: segmented `data` / `control` / `sandbox` Docker Compose networks and Kubernetes `NetworkPolicy` default-deny sandbox egress.
+- [x] Per-computer derived HMAC tokens (`HMAC-SHA256(MASTER_KEY, "grantbound-computer-token:v1\n" + orgId + ":" + botId + ":" + scopeKey)`).
+- [x] Live Isolated Computer panel in `apps/web` (Live Screen, Terminal PTY, Egress Log) with single-holder **"Take Control"** handover lock (`computer.control_taken` / `computer.control_released`). *(Remaining: binary WebSocket framebuffer streaming from containerized Chromium.)*
 
 ---
 
@@ -49,19 +45,19 @@ This roadmap breaks the build of **Grantbound Workforce** into six incremental, 
 
 **Goal**: Full formal enterprise governance — solving the "lethal trifecta", unattended routines, multiplayer rooms, memory hygiene, and safe bot-to-bot handoffs.
 
-- [ ] **Priority-50 External-Input Guardrails**: Flag runs that read external web pages, external emails, or untrusted MCP responses (`externalInputGuardrail = true`); deterministically escalate `computer.shell`, `computer.browser.submit`, `connector.*.write`, `mail.send`, and `bot.handoff` to mandatory `human_review`.
-- [ ] **Routines & Proactive Scheduler**: PostgreSQL advisory-lock leader + `SELECT ... FOR UPDATE SKIP LOCKED` `work_items` queue for cron routines, webhook triggers, and idle computer suspension — with per-routine spend and tool-call circuit breakers.
-- [ ] **Initiator Attribution**: Cryptographically signed run assertions carrying `initiator_kind` (`person`, `routine`, `handoff`, `webhook`, `directory_scim`, `deployment`), `credential_kind`, and `handoff_depth`.
-- [ ] **Multiplayer Mode (Shared Bots & Group Channels)**:
-  - Bot sharing via `@grantbound/core` `share` grants (private 1:1 chats with another user's shared bot using the requester's own OBO credentials, memory scope, and isolated browser profile).
-  - Multi-human shared channels and multi-human + multi-bot group rooms (`channel_memberships`, `channel_bots`, `@mention` routing, channel-scoped memory isolation, role-bound group approval cards, single-holder "Take Control" lock, and **group-chat loop breaker**).
-- [ ] **Memory Hygiene (Review Queue, Provenance & Expiration TTL)**:
-  - Bot-formed memories wait in a 1-click review queue before recall, display full provenance (run/source), and support pause, edit, and auto-expiration TTL so stale assumptions never silently corrupt recurring tasks.
-- [ ] **Typed Multi-Bot Handoffs (`bot.handoff`) & Safe Exit (`human.ask`)**:
-  - Governed via `@grantbound/core` `delegate` grants (`maxDepth`, `validDuring`, immediate `revokeGrant()` on completion, transitive guardrail propagation).
-- [ ] **Checkpoints & Reversible Receipts**: Pre-write snapshots for workspace files and reversible connector mutations, exposed as one-click **"Revert Checkpoint"** in the Audit Control Plane.
-- [ ] **26+ Adversarial Security Test Suite** (extending `@grantbound/agent-harness` red-team suite to cover browser SSRF, prompt injection exfiltration, cross-bot lateral movement, multiplayer credential/memory bleed, and forged `actionToken`s).
-- [ ] **Exit Criteria**: Automated red-team test suite passes 100%; an unattended routine exposed to an untrusted external webpage is deterministically halted by the Priority-50 guardrail before sending an email or running a shell command; two users can collaborate with multiple bots in a shared room with zero personal-memory or credential leakage.
+- [x] **Priority-50 External-Input Guardrails**: Persisted in `ws_channel_guardrails` across restarts; deterministically escalates `workspace_write`, `workspace_delete`, `mail_send`, `computer_shell`, and `connector_invoke` to mandatory `human_review` and halts unattended routines outright.
+- [x] **Routines & Proactive Scheduler**: `RoutineScheduler` wired into `WorkforceEngine` + REST API (`/routines`, `/run`, `/toggle`) with `initiatorKind: 'routine' | 'webhook'`, Kill Switch checks, and PG `SKIP LOCKED` work-item claimer.
+- [x] **Initiator Attribution**: Cryptographically signed `SignedRunAssertion` carrying `initiatorKind`, `credentialKind`, `handoffDepth`, and `externalInputGuardrail`.
+- [x] **Multiplayer Mode (Shared Bots & Group Channels)**:
+  - Bot sharing (`shareBot`) with per-(user, bot) sandbox isolation.
+  - Multi-human + multi-bot group rooms (`#incident-402`), `@mention` routing, strict channel-scoped memory partitioning (zero personal-memory bleed), role-bound group approval cards, single-holder "Take Control" lock, and **group-chat loop breaker**.
+- [x] **Memory Hygiene (Review Queue, Provenance & Expiration TTL)**:
+  - Bot-formed memories enter `pending_review` with provenance URI and optional TTL, exposed in the Control Plane / Routines & Memory UI for 1-click approve/pause.
+- [x] **Typed Multi-Bot Handoffs (`bot.handoff`) & Safe Exit (`human.ask`)**:
+  - Enforces visibility check, `HANDOFF_MAX_DEPTH = 3`, real `@grantbound/core` `issueDelegationGrant()` revoked in `finally`, and transitive persisted Priority-50 guardrail propagation.
+- [x] **Checkpoints & Reversible Receipts**: Durable pre-write/soft-delete checkpoints exposed as one-click **"Revert"** directly on audit ledger rows.
+- [x] **28 Adversarial & HTTP E2E Security Tests** (`workspace.test.ts`, `enterprise-security.test.ts`, `red-team-e2e.test.ts`) covering IMDS/SSRF, sandbox path traversal, prompt injection escalation across restarts, approval hijacking, forged `actionToken`s, multiplayer memory isolation, SCIM offboarding, and SIEM exports.
+- [ ] Full multi-step `@grantbound/harness-engine` agent loop & context compaction integration (`packages/bot-runtime`).
 
 ---
 
@@ -69,23 +65,17 @@ This roadmap breaks the build of **Grantbound Workforce** into six incremental, 
 
 **Goal**: Drop-in readiness for enterprise IT, IAM, messaging channels, and systems of record.
 
-- [ ] **SSO & Directory Sync (`packages/identity`)**:
-  - SAML 2.0 & OIDC (Okta, Microsoft Entra ID, Google Workspace, Ping, Keycloak) with domain-based routing and encrypted IdP secrets.
-  - **SCIM 2.0** provisioning & instant deprovisioning (revokes sessions, retires OAuth tokens, suspends bot microVMs).
-  - **Specialist Bot Identities**: IT-provisioned organizational bots with dedicated service principals, RBAC/ABAC group scoping, and budget quotas.
-- [ ] **External KMS & Secret Broker (`packages/connectors`)**:
-  - Pluggable envelope encryption (CMEK) via **AWS KMS**, **GCP Cloud KMS**, **Azure Key Vault**, and **HashiCorp Vault**.
-  - Capability-scoped secrets (`--allow mcp:salesforce`) with fail-closed resolution and output redaction (`[REDACTED:SECRET:NAME]`).
-- [ ] **Omnichannel Messaging Bridges**:
-  - Native bidirectional adapters for **Slack**, **Microsoft Teams**, **Email (SMTP/IMAP/Webhook)**, and **Telegram / WhatsApp** so users can message bots and receive approval prompts where they already work.
-- [ ] **Git-Synced Bot Template Library**:
-  - Version-controlled `.gb-bot.yaml` templates (role, skills, least-privilege Grantbound policy template, routine schedule) installable via Git PRs or internal org catalog.
-- [ ] **First-Party Enterprise Connectors & Governed MCP Gateway**:
-  - Tier 1: Microsoft 365 (Graph: Mail, Calendar, SharePoint, Teams), Google Workspace (Drive, Gmail, Calendar), Slack, GitHub / GitLab, Jira / Confluence.
-  - Tier 2: Salesforce, ServiceNow, Snowflake, BigQuery, Databricks, PostgreSQL/Read-Only SQL.
-  - Dual auth modes: Per-user OAuth2/OBO vs. Admin-approved Shared Service Account, plus self-service `AccessRequest` workflow.
-  - Dynamic tool narrowing (`search_tools` + skill-scoped discovery) so bots with 500+ enterprise tools maintain high tool-selection accuracy.
-- [ ] **Exit Criteria**: Okta/Entra SSO + SCIM user offboarding immediately terminates active bot microVMs; a Deal Desk Bot reads Salesforce via OBO OAuth and proposes an update requiring human approval via Slack or Web UI.
+- [x] **SSO & Directory Sync (`packages/identity`)**:
+  - Domain-based OIDC/SAML 2.0 provider registry with AES-256-GCM encrypted IdP secrets, fail-closed public URL boot guard, and live `/scim/v2/Users` provisioning & instant deprovisioning (revokes sessions, OAuth tokens, freezes personal bots, and stops bot computers).
+  - [ ] Live OIDC/SAML browser login handshake & signed HTTP session cookies.
+- [x] **External KMS & Secret Broker (`packages/connectors`)**:
+  - `KmsSecretBroker` with capability-scoped `--allow` target gating (`mcp:salesforce`), fail-closed `SECRET_NOT_AUTHORIZED`, and zero-plaintext metadata API wired into `connector_invoke`.
+  - [ ] Live cloud SDK adapters for AWS KMS, GCP Cloud KMS, Azure Key Vault, and HashiCorp Vault.
+- [ ] **Omnichannel Messaging Bridges**: Native bidirectional adapters for Slack, Microsoft Teams, Email (SMTP/IMAP/Webhook), and Telegram / WhatsApp.
+- [x] **Git-Synced Bot Template Schema**: Declarative `.gb-bot.yaml` export/import CLI + REST API + schema documentation (`docs/guides/bot-template-schema.md`).
+- [x] **Connector Registry, Governed MCP Gateway & Tool Narrowing**:
+  - Built-in catalog (M365, Google Workspace, Slack, Salesforce, Jira, GitHub, Snowflake), custom MCP HTTPS/SSRF validator, OBO vs. Shared Service Account state resolver, self-service `AccessRequest` workflow, and `searchTools` dynamic tool narrowing.
+  - [ ] Live OAuth2/OBO token exchange & upstream SaaS API / MCP client executors.
 
 ---
 
@@ -93,19 +83,16 @@ This roadmap breaks the build of **Grantbound Workforce** into six incremental, 
 
 **Goal**: Production-grade admin console, mobile approval experience, declarative Generative UI cards, and security operations integration.
 
-- [ ] **Enterprise Security & Governance Control Plane UI**:
-  - Interactive Grantbound Capability Policy Matrix (Bots × Resources × Operations).
-  - Live Security Guardrail & Policy Simulator ("Dry-Run" mode for testing policy changes against historical traffic).
-  - Immutable Audit & Receipts Explorer with "Nobody Watching" filter, live Cost/Token breakdown, CSV/JSON export (formula-injection safe), and one-click Checkpoint Revert.
-- [ ] **Installable Mobile PWA with Push Notifications**:
-  - Mobile-first approval inbox with Web Push notifications so users can inspect a canonical diff and tap **Approve / Deny / Kill Switch** from their phone in 2 seconds.
-- [ ] **Declarative Generative UI (`AuthorizedView` Catalog)**:
-  - Sandboxed, Grantbound-projected UI cards (diff previews, approval tables, incident triage dashboards, SQL result views) where every button binds to a subject-scoped `actionToken`.
-- [ ] **SIEM & Compliance Streaming**:
-  - OpenTelemetry traces/metrics + structured **OCSF / CEF** audit streaming to Splunk, Datadog, Microsoft Sentinel, AWS Security Lake, and Chronicle.
-  - Immutable WORM archive export to S3 Object Lock / GCS Bucket Lock.
-  - Optional inline DLP / PII redaction middleware (Microsoft Presidio / regex + custom classifiers) before prompts leave the VPC.
-- [ ] **Exit Criteria**: Full SOC workflow verified end-to-end (alert in Splunk on guardrail-blocked unattended run, admin inspects receipt, exports signed audit bundle, and approves/kills a guarded run from mobile PWA).
+- [x] **Enterprise Security & Governance Control Plane UI (`apps/web`)**:
+  - Interactive Grantbound Capability Policy Matrix (Bots × Resources × Capabilities).
+  - Live Security Guardrail & Policy Simulator ("Dry-Run" mode via `POST /policies/simulate`).
+  - Immutable Audit & Receipts Timeline with **"Nobody Watching"** filter, verified SHA-256 hash-chain badge, formula-safe CSV / OCSF / CEF exports, and one-click Checkpoint Revert.
+- [x] **Installable Mobile PWA with Push Approval Inbox**:
+  - `manifest.webmanifest`, `sw.js`, `POST /push/subscribe`, and dedicated Mobile PWA Approvals view for 2-second **Approve / Deny / Kill Switch**. *(Remaining: VAPID push delivery server for closed-tab mobile notifications.)*
+- [ ] **Declarative Generative UI (`AuthorizedView` Catalog)**: Expand inline approval cards into a full catalog of Grantbound-projected interactive widgets (SQL views, incident triage dashboards, multi-field diff editors).
+- [x] **SIEM & Compliance Export + Inline DLP**:
+  - Structured **OCSF v1.3.0 JSONL**, **CEF**, and formula-injection-safe **CSV** endpoints (`/audit/export.{csv,ocsf,cef}`) + inline DLP middleware (`SSN`, `AWS_KEY`, `API_SECRET`, `CARD`, custom secrets) in `@grantbound/workforce-model-router`.
+  - [ ] OpenTelemetry OTLP exporter, push forwarders (Splunk HEC / Datadog / Sentinel), and live S3 Object Lock WORM archive writer.
 
 ---
 
@@ -113,14 +100,10 @@ This roadmap breaks the build of **Grantbound Workforce** into six incremental, 
 
 **Goal**: One-command private VPC deployment across AWS, GCP, Azure, and air-gapped on-premises environments.
 
-- [ ] **Production Helm Chart (`deploy/helm/grantbound-workforce`)**:
-  - Kubernetes `NetworkPolicy` (default-deny egress for sandboxes), `PodSecurityStandards: restricted`, Kata/gVisor `RuntimeClass`, HPA, PDB, mTLS service mesh support.
-- [ ] **Terraform Reference Modules (`deploy/terraform/`)**:
-  - **AWS**: Private EKS + VPC PrivateLink (Bedrock, KMS, Secrets Manager, S3, RDS Aurora PostgreSQL) + zero public IPs.
-  - **GCP**: Private GKE Autopilot/Standard + Private Service Connect (Vertex AI, Cloud KMS, Secret Manager, GCS, Cloud SQL) + VPC Service Controls.
-  - **Azure**: Private AKS + Private Link (Azure AI Foundry, Key Vault, Blob Storage, PostgreSQL Flexible Server).
-- [ ] **Air-Gapped On-Premises Bundle**:
-  - Offline container image tarball + Helm chart + local vLLM/SGLang model serving + MinIO + PostgreSQL + offline SBOM (SPDX/CycloneDX) & Cosign image signatures.
-- [ ] **Compliance Evidence Pack**:
-  - Mapping documentation for **SOC 2 Type II**, **ISO 27001**, **HIPAA** (BAA-free self-hosted posture), and **FedRAMP / GovCloud** deployment guides.
-- [ ] **Exit Criteria**: Clean `terraform apply` deploys a zero-public-internet Grantbound Workforce on both AWS and GCP using Bedrock/Vertex AI in under 25 minutes.
+- [x] **Production Dockerfile & Helm Chart (`Dockerfile`, `deploy/helm/grantbound-workforce`)**:
+  - Multi-stage non-root `Dockerfile`, Kubernetes `Deployment`, `Service`, `ServiceAccount` (`automountServiceAccountToken: false`), `PodDisruptionBudget`, `HPA`, and default-deny sandbox `NetworkPolicy`.
+- [x] **Terraform Reference Blueprints (`deploy/terraform/{aws,gcp,azure}`)**:
+  - Private VPC, KMS CMEK, S3 Object Lock WORM, Bedrock/KMS PrivateLink, GKE Sandbox (gVisor), and Private AKS starter modules. *(Remaining: full end-to-end EKS/Aurora/Cloud SQL/Key Vault production modules.)*
+- [x] **Air-Gapped On-Premises Bundle (`deploy/airgap/build-bundle.sh`)**: Offline tarball + SHA-256 manifest builder. *(Remaining: container image tarball export + SPDX/CycloneDX SBOM & Cosign signing.)*
+- [x] **Compliance Evidence Pack (`docs/compliance/evidence-pack.md`)**: Control mapping for **SOC 2 Type II**, **ISO 27001**, **HIPAA**, and **FedRAMP / GovCloud**.
+

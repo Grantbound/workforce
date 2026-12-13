@@ -80,6 +80,7 @@ export interface ModelTurnResponse {
 export class ModelRouter {
   private readonly endpoints = new Map<string, ModelEndpoint>();
   readonly circuitBreaker: BudgetCircuitBreaker;
+  private dlpRedactionTotal = 0;
 
   constructor(endpoints: ModelEndpoint[] = [], circuitBreaker = new BudgetCircuitBreaker()) {
     this.circuitBreaker = circuitBreaker;
@@ -97,6 +98,10 @@ export class ModelRouter {
         costPer1kOutputUsd: 0,
       });
     }
+  }
+
+  getDlpStats(): { totalRedactions: number; rulesCount: number } {
+    return { totalRedactions: this.dlpRedactionTotal, rulesCount: DEFAULT_DLP_RULES.length };
   }
 
   registerEndpoint(endpoint: ModelEndpoint): void {
@@ -152,6 +157,7 @@ export class ModelRouter {
       dlpRedactions += res.redactions.reduce((acc, r) => acc + r.count, 0);
       return { ...m, content: res.text };
     });
+    this.dlpRedactionTotal += dlpRedactions;
 
     let result: { text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number };
 
@@ -344,6 +350,48 @@ export class ModelRouter {
         ],
         inputTokens,
         outputTokens: 32,
+      };
+    }
+    if (lower.includes('update salesforce') && hasTool('connector_invoke')) {
+      return {
+        text: 'Preparing Salesforce CRM Opportunity update via Grantbound...',
+        toolCalls: [
+          {
+            id: `tc_${Date.now()}`,
+            name: 'connector_invoke',
+            arguments: {
+              connectorId: 'salesforce',
+              toolName: 'salesforce.opportunity.update',
+              payload: {
+                opportunityId: 'OPP-2026-941',
+                stageName: 'Closed Won',
+                amountUsd: 1120000,
+                discountPct: 12.5,
+              },
+            },
+          },
+        ],
+        inputTokens,
+        outputTokens: 36,
+      };
+    }
+    if (lower.includes('browse ') && hasTool('computer_navigate')) {
+      const urlMatch = lastUser.match(/https?:\/\/\S+/i);
+      const url = urlMatch ? urlMatch[0] : 'https://na142.salesforce.com/lightning/r/Opportunity/OPP-2026-941/view';
+      return {
+        text: `Navigating isolated bot computer to ${url}...`,
+        toolCalls: [{ id: `tc_${Date.now()}`, name: 'computer_navigate', arguments: { url } }],
+        inputTokens,
+        outputTokens: 26,
+      };
+    }
+    if (lower.includes('run shell') && hasTool('computer_shell')) {
+      const cmd = lastUser.split(/run shell/i)[1]?.trim() || 'whoami';
+      return {
+        text: `Preparing isolated PTY shell command "${cmd}"...`,
+        toolCalls: [{ id: `tc_${Date.now()}`, name: 'computer_shell', arguments: { command: cmd } }],
+        inputTokens,
+        outputTokens: 24,
       };
     }
     if (lower.includes('write note') && hasTool('workspace_write')) {

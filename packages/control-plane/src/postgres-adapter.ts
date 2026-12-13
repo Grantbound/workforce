@@ -11,7 +11,7 @@ export interface PgSqlClient {
   query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<{ rows: T[] }>;
 }
 
-export const WORKSPACE_POSTGRES_SCHEMA = /* sql */ `
+export const WORKFORCE_POSTGRES_SCHEMA = /* sql */ `
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS ws_bots (
   role_prompt TEXT NOT NULL,
   model_endpoint_id TEXT,
   egress_policy TEXT NOT NULL DEFAULT 'allowlist_only',
+  egress_allowlist_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   allowed_capabilities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   daily_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 5.0,
   daily_budget_tokens INTEGER NOT NULL DEFAULT 500000,
@@ -65,6 +66,14 @@ CREATE TABLE IF NOT EXISTS ws_channels (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS ws_channel_guardrails (
+  channel_id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  armed BOOLEAN NOT NULL DEFAULT FALSE,
+  trigger_uri TEXT,
+  armed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS ws_messages (
   id TEXT PRIMARY KEY,
   org_id TEXT NOT NULL,
@@ -74,6 +83,19 @@ CREATE TABLE IF NOT EXISTS ws_messages (
   author_name TEXT NOT NULL,
   content TEXT NOT NULL,
   run_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ws_checkpoints (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  existed_before BOOLEAN NOT NULL DEFAULT FALSE,
+  previous_content TEXT,
+  trashed_path TEXT,
+  reverted_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -138,12 +160,16 @@ CREATE TABLE IF NOT EXISTS ws_audit_events (
   capability TEXT NOT NULL,
   decision TEXT NOT NULL,
   receipt_id TEXT,
+  checkpoint_id TEXT,
   summary TEXT NOT NULL,
   prev_hash TEXT NOT NULL,
   event_hash TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 `;
+
+/** @deprecated Use `WORKFORCE_POSTGRES_SCHEMA`. */
+export const WORKSPACE_POSTGRES_SCHEMA = WORKFORCE_POSTGRES_SCHEMA;
 
 /**
  * Claims the next queued work item across multiple Control Plane replicas using
@@ -182,7 +208,7 @@ export async function claimNextWorkItem(
 }
 
 /**
- * Multi-replica RealtimeBus backed by PostgreSQL NOTIFY while keeping local listeners in sync.
+ * Multi-replica RealtimeBus backed by PostgreSQL LISTEN/NOTIFY while keeping local listeners in sync.
  */
 export class PostgresNotifyRealtimeBus implements RealtimeBus {
   private readonly listeners = new Map<string, Set<(ev: WorkforceEvent) => void>>();
@@ -199,20 +225,41 @@ export class PostgresNotifyRealtimeBus implements RealtimeBus {
       payload,
       at: new Date().toISOString(),
     };
-    const bucket = this.history.get(channelId) ?? [];
-    bucket.push(ev);
-    if (bucket.length > 500) bucket.shift();
-    this.history.set(channelId, bucket);
+    this.recordAndFanOut(ev);
 
-    // Emit lightweight PG NOTIFY hint asynchronously
+    // Emit lightweight PG NOTIFY payload asynchronously
     void this.pg
-      .query('SELECT pg_notify($1, $2)', ['grantbound_ws_events', JSON.stringify({ seq: ev.seq, channelId, type })])
+      .query('SELECT pg_notify($1, $2)', ['grantbound_wf_events', JSON.stringify(ev)])
       .catch(() => {});
 
-    for (const key of [channelId, '*']) {
+    return ev;
+  }
+
+  /**
+   * Dispatches an event received from a PostgreSQL `LISTEN grantbound_wf_events` subscriber
+   * on peer replicas into local SSE/WebSocket listeners.
+   */
+  handleRemoteNotification(rawPayload: string): void {
+    try {
+      const ev = JSON.parse(rawPayload) as WorkforceEvent;
+      if (ev && ev.channelId && ev.type) {
+        this.seq = Math.max(this.seq, ev.seq);
+        this.recordAndFanOut(ev);
+      }
+    } catch {
+      // Ignore malformed notification payloads
+    }
+  }
+
+  private recordAndFanOut(ev: WorkforceEvent): void {
+    const bucket = this.history.get(ev.channelId) ?? [];
+    bucket.push(ev);
+    if (bucket.length > 500) bucket.shift();
+    this.history.set(ev.channelId, bucket);
+
+    for (const key of [ev.channelId, '*']) {
       for (const fn of this.listeners.get(key) ?? []) fn(ev);
     }
-    return ev;
   }
 
   subscribe(channelId: string, listener: (event: WorkforceEvent) => void): () => void {
@@ -223,6 +270,15 @@ export class PostgresNotifyRealtimeBus implements RealtimeBus {
   }
 
   replay(channelId: string, afterSeq = 0): WorkforceEvent[] {
+    if (channelId === '*') {
+      const all: WorkforceEvent[] = [];
+      for (const list of this.history.values()) {
+        for (const ev of list) {
+          if (ev.seq > afterSeq) all.push(ev);
+        }
+      }
+      return all.sort((a, b) => a.seq - b.seq);
+    }
     return (this.history.get(channelId) ?? []).filter((e) => e.seq > afterSeq);
   }
 }

@@ -7,11 +7,13 @@ import type {
   BotProfile,
   BotShare,
   Channel,
+  ChannelGuardrailState,
   ChannelMessage,
   MemoryItem,
   MemoryScope,
   MemoryStatus,
   PendingApproval,
+  PersistedCheckpoint,
   WorkforceUser,
 } from './types.js';
 
@@ -67,6 +69,7 @@ export class WorkforceStore {
         role_prompt TEXT NOT NULL,
         model_endpoint_id TEXT,
         egress_policy TEXT NOT NULL,
+        egress_allowlist_json TEXT NOT NULL DEFAULT '[]',
         allowed_capabilities_json TEXT NOT NULL,
         daily_budget_usd REAL NOT NULL,
         daily_budget_tokens INTEGER NOT NULL,
@@ -94,6 +97,14 @@ export class WorkforceStore {
         member_user_ids_json TEXT NOT NULL,
         bot_ids_json TEXT NOT NULL,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_channel_guardrails (
+        channel_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        armed INTEGER NOT NULL DEFAULT 0,
+        trigger_uri TEXT,
+        armed_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS ws_messages (
@@ -144,6 +155,19 @@ export class WorkforceStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS ws_checkpoints (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        existed_before INTEGER NOT NULL DEFAULT 0,
+        previous_content TEXT,
+        trashed_path TEXT,
+        reverted_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS ws_audit_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         id TEXT NOT NULL UNIQUE,
@@ -157,12 +181,22 @@ export class WorkforceStore {
         capability TEXT NOT NULL,
         decision TEXT NOT NULL,
         receipt_id TEXT,
+        checkpoint_id TEXT,
         summary TEXT NOT NULL,
         prev_hash TEXT NOT NULL,
         event_hash TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
     `);
+    this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('ws_audit_events', 'checkpoint_id', 'TEXT');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   close(): void {
@@ -219,9 +253,9 @@ export class WorkforceStore {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO ws_bots
-         (id, org_id, name, slug, kind, owner_user_id, role_prompt, model_endpoint_id, egress_policy,
+         (id, org_id, name, slug, kind, owner_user_id, role_prompt, model_endpoint_id, egress_policy, egress_allowlist_json,
           allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         bot.id,
@@ -233,6 +267,7 @@ export class WorkforceStore {
         bot.rolePrompt,
         bot.modelEndpointId ?? null,
         bot.egressPolicy,
+        JSON.stringify(bot.egressAllowlist ?? []),
         JSON.stringify(bot.allowedCapabilities),
         bot.dailyBudgetUsd,
         bot.dailyBudgetTokens,
@@ -269,6 +304,7 @@ export class WorkforceStore {
       rolePrompt: String(r.role_prompt),
       modelEndpointId: r.model_endpoint_id ? String(r.model_endpoint_id) : undefined,
       egressPolicy: String(r.egress_policy) as BotProfile['egressPolicy'],
+      egressAllowlist: r.egress_allowlist_json ? (JSON.parse(String(r.egress_allowlist_json)) as string[]) : [],
       allowedCapabilities: JSON.parse(String(r.allowed_capabilities_json)) as string[],
       dailyBudgetUsd: Number(r.daily_budget_usd),
       dailyBudgetTokens: Number(r.daily_budget_tokens),
@@ -555,6 +591,97 @@ export class WorkforceStore {
     };
   }
 
+  // --- Persisted Priority-50 Channel Guardrails ---
+  setChannelGuardrail(state: ChannelGuardrailState): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_channel_guardrails (channel_id, org_id, armed, trigger_uri, armed_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(state.channelId, state.orgId, state.armed ? 1 : 0, state.triggerUri ?? null, state.armedAt);
+  }
+
+  getChannelGuardrail(channelId: string): ChannelGuardrailState | undefined {
+    const r = this.db.prepare('SELECT * FROM ws_channel_guardrails WHERE channel_id = ?').get(channelId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return undefined;
+    return {
+      channelId: String(r.channel_id),
+      orgId: String(r.org_id),
+      armed: Number(r.armed) === 1,
+      triggerUri: r.trigger_uri ? String(r.trigger_uri) : undefined,
+      armedAt: String(r.armed_at),
+    };
+  }
+
+  listChannelGuardrails(orgId: string): ChannelGuardrailState[] {
+    const rows = this.db.prepare('SELECT * FROM ws_channel_guardrails WHERE org_id = ?').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => ({
+      channelId: String(r.channel_id),
+      orgId: String(r.org_id),
+      armed: Number(r.armed) === 1,
+      triggerUri: r.trigger_uri ? String(r.trigger_uri) : undefined,
+      armedAt: String(r.armed_at),
+    }));
+  }
+
+  // --- Persisted Pre-Write / Soft-Delete Checkpoints ---
+  saveCheckpoint(cp: PersistedCheckpoint): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_checkpoints
+         (id, org_id, bot_id, scope_key, rel_path, existed_before, previous_content, trashed_path, reverted_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        cp.id,
+        cp.orgId,
+        cp.botId,
+        cp.scopeKey,
+        cp.relPath,
+        cp.existedBefore ? 1 : 0,
+        cp.previousContent ?? null,
+        cp.trashedPath ?? null,
+        cp.revertedAt ?? null,
+        cp.createdAt,
+      );
+  }
+
+  getCheckpoint(id: string): PersistedCheckpoint | undefined {
+    const r = this.db.prepare('SELECT * FROM ws_checkpoints WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapCheckpoint(r) : undefined;
+  }
+
+  listCheckpoints(orgId: string, limit = 50): PersistedCheckpoint[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_checkpoints WHERE org_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(orgId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapCheckpoint(r));
+  }
+
+  markCheckpointReverted(id: string, revertedAt: string): void {
+    this.db.prepare('UPDATE ws_checkpoints SET reverted_at = ? WHERE id = ?').run(revertedAt, id);
+  }
+
+  private mapCheckpoint(r: Record<string, unknown>): PersistedCheckpoint {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      botId: String(r.bot_id),
+      scopeKey: String(r.scope_key),
+      relPath: String(r.rel_path),
+      existedBefore: Number(r.existed_before) === 1,
+      previousContent: r.previous_content !== null && r.previous_content !== undefined ? String(r.previous_content) : undefined,
+      trashedPath: r.trashed_path ? String(r.trashed_path) : undefined,
+      revertedAt: r.reverted_at ? String(r.reverted_at) : undefined,
+      createdAt: String(r.created_at),
+    };
+  }
+
   // --- Hash-Chained Immutable Audit Ledger ---
   appendAuditEvent(
     ev: Omit<AuditEvent, 'seq' | 'id' | 'prevHash' | 'eventHash' | 'createdAt'> & { id?: string; createdAt?: string },
@@ -586,8 +713,8 @@ export class WorkforceStore {
       .prepare(
         `INSERT INTO ws_audit_events
          (id, org_id, channel_id, bot_id, actor_id, initiator_kind, credential_kind, guardrail_triggered,
-          capability, decision, receipt_id, summary, prev_hash, event_hash, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          capability, decision, receipt_id, checkpoint_id, summary, prev_hash, event_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -601,6 +728,7 @@ export class WorkforceStore {
         ev.capability,
         ev.decision,
         ev.receiptId ?? null,
+        ev.checkpointId ?? null,
         ev.summary,
         prevHash,
         eventHash,
@@ -620,6 +748,7 @@ export class WorkforceStore {
       capability: ev.capability,
       decision: ev.decision,
       receiptId: ev.receiptId,
+      checkpointId: ev.checkpointId,
       summary: ev.summary,
       prevHash,
       eventHash,
@@ -644,6 +773,7 @@ export class WorkforceStore {
       capability: String(r.capability),
       decision: String(r.decision) as AuditEvent['decision'],
       receiptId: r.receipt_id ? String(r.receipt_id) : undefined,
+      checkpointId: r.checkpoint_id ? String(r.checkpoint_id) : undefined,
       summary: String(r.summary),
       prevHash: String(r.prev_hash),
       eventHash: String(r.event_hash),

@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: grantbound-control-plane
+  labels:
+    app.kubernetes.io/name: grantbound-workforce
+    grantbound.workforce/plane: control-plane
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app.kubernetes.io/name: grantbound-workforce
+    grantbound.workforce/plane: control-plane
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: {{ .Values.service.port }}
+      protocol: TCP

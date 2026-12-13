@@ -46,7 +46,7 @@ export function toOcsfEvent(ev: AuditEvent): Record<string, unknown> {
 export function toCefLine(ev: AuditEvent): string {
   const severity = ev.decision === 'killed' ? 8 : ev.guardrailTriggered ? 6 : ev.decision === 'denied' ? 5 : 2;
   const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/=/g, '\\=');
-  return `CEF:0|Grantbound|Workspace|1.0|${esc(ev.capability)}|${esc(ev.decision)}|${severity}|suser=${esc(ev.actorId)} cs1Label=initiatorKind cs1=${esc(ev.initiatorKind)} cs2Label=guardrailTriggered cs2=${String(ev.guardrailTriggered)} msg=${esc(ev.summary)}`;
+  return `CEF:0|Grantbound|Workforce|1.0|${esc(ev.capability)}|${esc(ev.decision)}|${severity}|suser=${esc(ev.actorId)} cs1Label=initiatorKind cs1=${esc(ev.initiatorKind)} cs2Label=guardrailTriggered cs2=${String(ev.guardrailTriggered)} msg=${esc(ev.summary)}`;
 }
 
 /**

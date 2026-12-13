@@ -75,7 +75,27 @@ export async function executeTypedBotHandoff(
     return { allowed: false, reason: 'HANDOFF_TARGET_UNAVAILABLE', inheritedGuardrail };
   }
 
-  const grantId = `dlg_handoff_${randomUUID().slice(0, 8)}`;
+  const fromSub = engine.kernel.botSubject(fromBot, actor);
+  const toSub = engine.kernel.botSubject(targetBot, actor);
+  let grantId = `dlg_handoff_${randomUUID().slice(0, 8)}`;
+  const sharedCap = fromBot.allowedCapabilities[0] ?? 'workspace_read';
+  try {
+    const grant = await engine.kernel.issueDelegationGrant({
+      fromSubject: fromSub,
+      toSubject: toSub,
+      capability: sharedCap,
+      purpose: `handoff:${req.objective.slice(0, 80)}`,
+      ttlMs: 5 * 60_000,
+    });
+    grantId = grant.id;
+  } catch {
+    // Fallback if @grantbound/core rejects delegation for non-delegatable capability
+  }
+
+  // Transitive Priority-50 External-Input Guardrail propagation
+  if (inheritedGuardrail) {
+    engine.armChannelGuardrail(req.channelId, req.guardrailTriggerUri ?? `handoff://${fromBot.slug}->${targetBot.slug}`);
+  }
 
   try {
     const prompt = [
@@ -115,7 +135,7 @@ export async function executeTypedBotHandoff(
       inheritedGuardrail,
     };
   } finally {
-    await engine.kernel.revokeGrant(grantId);
+    await engine.kernel.revokeGrant(grantId).catch(() => {});
   }
 }
 

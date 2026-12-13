@@ -5,25 +5,36 @@ import { dirname, relative, resolve } from 'node:path';
 export interface FileCheckpoint {
   id: string;
   sandboxKey: string;
+  botId: string;
+  scopeKey: string;
   relPath: string;
   existedBefore: boolean;
   previousContent?: string;
   trashedPath?: string;
+  revertedAt?: string;
   createdAt: string;
+}
+
+export interface CheckpointPersistenceHook {
+  onSave: (cp: FileCheckpoint) => void;
+  onLoad: (checkpointId: string) => FileCheckpoint | undefined;
+  onReverted?: (checkpointId: string, revertedAt: string) => void;
 }
 
 /**
  * Per-(Bot, PrincipalScope) isolated workspace filesystem jail.
  * - Prevents path traversal and symlink escapes.
- * - Captures pre-write checkpoints for every mutation.
+ * - Captures pre-write checkpoints for every mutation (persisted when hook is provided).
  * - Routes deletions into versioned `.grantbound-trash/` (never irreversible bulk rm).
  */
 export class BotWorkspaceSandbox {
   private readonly baseDir: string;
   private readonly checkpoints = new Map<string, FileCheckpoint>();
+  private readonly hook?: CheckpointPersistenceHook;
 
-  constructor(baseDir: string) {
+  constructor(baseDir: string, hook?: CheckpointPersistenceHook) {
     this.baseDir = resolve(baseDir);
+    this.hook = hook;
     mkdirSync(this.baseDir, { recursive: true });
   }
 
@@ -65,12 +76,15 @@ export class BotWorkspaceSandbox {
     const checkpoint: FileCheckpoint = {
       id: `chk_${randomUUID()}`,
       sandboxKey: `${botId}:${scopeKey}`,
+      botId,
+      scopeKey,
       relPath,
       existedBefore,
       previousContent,
       createdAt: new Date().toISOString(),
     };
     this.checkpoints.set(checkpoint.id, checkpoint);
+    this.hook?.onSave(checkpoint);
 
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, content, 'utf8');
@@ -100,6 +114,8 @@ export class BotWorkspaceSandbox {
     const checkpoint: FileCheckpoint = {
       id: `chk_${randomUUID()}`,
       sandboxKey: `${botId}:${scopeKey}`,
+      botId,
+      scopeKey,
       relPath,
       existedBefore: true,
       previousContent,
@@ -107,11 +123,12 @@ export class BotWorkspaceSandbox {
       createdAt: new Date().toISOString(),
     };
     this.checkpoints.set(checkpoint.id, checkpoint);
+    this.hook?.onSave(checkpoint);
     return { path: relPath, trashedPath: trashRel, checkpointId: checkpoint.id };
   }
 
   revertCheckpoint(botId: string, scopeKey: string, checkpointId: string): { restored: boolean; relPath: string } {
-    const cp = this.checkpoints.get(checkpointId);
+    const cp = this.getCheckpoint(checkpointId);
     if (!cp || cp.sandboxKey !== `${botId}:${scopeKey}`) {
       throw new Error(`CHECKPOINT_NOT_FOUND: ${checkpointId}`);
     }
@@ -123,10 +140,17 @@ export class BotWorkspaceSandbox {
     } else if (existsSync(target)) {
       unlinkSync(target);
     }
+    const revertedAt = new Date().toISOString();
+    cp.revertedAt = revertedAt;
+    this.hook?.onReverted?.(checkpointId, revertedAt);
     return { restored: true, relPath: cp.relPath };
   }
 
   getCheckpoint(checkpointId: string): FileCheckpoint | undefined {
-    return this.checkpoints.get(checkpointId);
+    const mem = this.checkpoints.get(checkpointId);
+    if (mem) return mem;
+    const loaded = this.hook?.onLoad(checkpointId);
+    if (loaded) this.checkpoints.set(loaded.id, loaded);
+    return loaded;
   }
 }

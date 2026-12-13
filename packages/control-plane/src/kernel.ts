@@ -13,6 +13,8 @@ import {
   type Receipt,
   type Subject,
 } from '@grantbound/core';
+import type { ComputerSupervisor } from '@grantbound/workforce-computer-supervisor';
+import type { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
 import type { BotWorkspaceSandbox } from './sandbox.js';
 import type { BotProfile, CredentialKind, InitiatorKind, SignedRunAssertion, WorkforceUser } from './types.js';
 
@@ -21,7 +23,52 @@ export interface KernelOptions {
   confirmationKey?: string;
   assertionSigningKey?: string;
   sandbox: BotWorkspaceSandbox;
+  supervisor?: ComputerSupervisor;
+  connectors?: ConnectorRegistry;
+  vault?: KmsSecretBroker;
 }
+
+export interface PolicyMatrixRow {
+  botId: string;
+  botName: string;
+  capability: string;
+  resource: string;
+  risk: string;
+  mode: 'allow' | 'prepare_confirm' | 'guardrail_escalated' | 'denied';
+  guardrailProtected: boolean;
+}
+
+export interface PolicySimulationResult {
+  botId: string;
+  capability: string;
+  initiatorKind: InitiatorKind;
+  externalInputGuardrail: boolean;
+  effect: 'allow' | 'deny';
+  requiresHumanApproval: boolean;
+  unattendedHalted: boolean;
+  reasonCode: string;
+  matchedObligations: string[];
+}
+
+export const CORE_CAPABILITY_IDS = [
+  'workspace_read',
+  'workspace_write',
+  'workspace_delete',
+  'external_inbox_read',
+  'mail_send',
+  'computer_navigate',
+  'computer_shell',
+  'connector_search_tools',
+  'connector_invoke',
+] as const;
+
+const GUARDRAIL_ESCALATED_CAPS = new Set([
+  'workspace_write',
+  'workspace_delete',
+  'mail_send',
+  'computer_shell',
+  'connector_invoke',
+]);
 
 /**
  * Grantbound Security Kernel for Grantbound Workforce.
@@ -34,9 +81,15 @@ export class GrantboundKernel {
   private readonly sqliteHandle: NodeSqliteHandle;
   private readonly assertionSigningKey: string;
   private readonly sandbox: BotWorkspaceSandbox;
+  private readonly supervisor?: ComputerSupervisor;
+  private readonly connectors?: ConnectorRegistry;
+  private readonly vault?: KmsSecretBroker;
 
   constructor(options: KernelOptions) {
     this.sandbox = options.sandbox;
+    this.supervisor = options.supervisor;
+    this.connectors = options.connectors;
+    this.vault = options.vault;
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
     this.assertionSigningKey = options.assertionSigningKey ?? randomBytes(32).toString('hex');
 
@@ -175,6 +228,147 @@ export class GrantboundKernel {
           return { sent: true, to, subject, deliveredAt: new Date().toISOString() };
         },
       }),
+      defineCapability({
+        id: 'computer_navigate',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Navigate the bot isolated computer browser through the egress allowlist & IMDS blocker.',
+        inputSchema: { type: 'object', required: ['url'], properties: { url: { type: 'string' } } },
+        outputSchema: { type: 'object', properties: { allowed: { type: 'boolean' }, reason: { type: 'string' }, url: { type: 'string' } } },
+        sensitivity: 'public',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        metadata: { trust: 'untrusted' },
+        handler: async (input, ctx) => {
+          const { url } = input as { url: string };
+          const orgId = String(ctx.orgId ?? 'default');
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          if (!this.supervisor) {
+            return { allowed: false, reason: 'SUPERVISOR_UNAVAILABLE', url };
+          }
+          const entry = this.supervisor.getRuntime(orgId, botId, scopeKey);
+          if (!entry) {
+            throw new Error(`COMPUTER_NOT_PROVISIONED:${botId}:${scopeKey}`);
+          }
+          this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
+          const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
+          const nav = entry.runtime.navigate(token, url);
+          return { allowed: nav.decision.allowed, reason: nav.decision.reason, url, page: nav.page };
+        },
+      }),
+      defineCapability({
+        id: 'computer_shell',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Execute a command inside the isolated bot PTY terminal with ambient secrets scrubbed.',
+        inputSchema: { type: 'object', required: ['command'], properties: { command: { type: 'string' } } },
+        outputSchema: { type: 'object', properties: { output: { type: 'string' }, exitCode: { type: 'number' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'irreversible',
+        handler: async (input, ctx) => {
+          const { command } = input as { command: string };
+          const orgId = String(ctx.orgId ?? 'default');
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          if (!this.supervisor) {
+            return { output: 'Supervisor unavailable', exitCode: 1 };
+          }
+          const entry = this.supervisor.getRuntime(orgId, botId, scopeKey);
+          if (!entry) throw new Error(`COMPUTER_NOT_PROVISIONED:${botId}:${scopeKey}`);
+          this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
+          const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
+          return entry.runtime.executeShell(token, command);
+        },
+      }),
+      defineCapability({
+        id: 'connector_search_tools',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Search only the enterprise connector and MCP tools granted to this bot (dynamic tool narrowing).',
+        inputSchema: { type: 'object', required: ['query'], properties: { query: { type: 'string' } } },
+        outputSchema: { type: 'object', properties: { tools: { type: 'array' } } },
+        sensitivity: 'confidential',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          const { query } = input as { query: string };
+          const botId = String(ctx.botId ?? 'default');
+          const tools = this.connectors ? this.connectors.searchTools(botId, query) : [];
+          return { query, tools };
+        },
+      }),
+      defineCapability({
+        id: 'connector_invoke',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Invoke a credentialed enterprise connector action (Salesforce, Jira, M365, Slack, Snowflake) via KMS secret broker.',
+        inputSchema: {
+          type: 'object',
+          required: ['connectorId', 'toolName'],
+          properties: {
+            connectorId: { type: 'string' },
+            toolName: { type: 'string' },
+            payload: { type: 'object' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' }, connectorId: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['external_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'required',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          const { connectorId, toolName, payload } = input as {
+            connectorId: string;
+            toolName: string;
+            payload?: Record<string, unknown>;
+          };
+          const botId = String(ctx.botId ?? 'default');
+          const actorUserId = String(ctx.actorUserId ?? 'unknown');
+          if (this.connectors) {
+            const access = this.connectors.resolveAccessState(actorUserId, botId, connectorId);
+            if (access !== 'ready') {
+              throw new Error(`CONNECTOR_NOT_READY:${connectorId}:${access}`);
+            }
+          }
+          // Broker credential resolution via KMS/Vault if a secret is registered for this connector
+          let credentialBrokered = false;
+          if (this.vault) {
+            const orgId = String(ctx.orgId ?? 'default');
+            const meta = this.vault.listMetadata(orgId);
+            const secretMatch = meta.find((s) => s.allowTargets.includes(`mcp:${connectorId}`));
+            if (secretMatch) {
+              // Resolve fail-closed without ever returning plaintext in receipt
+              this.vault.resolveSecretForTarget(orgId, secretMatch.name, `mcp:${connectorId}`);
+              credentialBrokered = true;
+            }
+          }
+          return {
+            ok: true,
+            connectorId,
+            toolName,
+            credentialBrokered,
+            appliedFields: payload ?? {},
+            executedAt: new Date().toISOString(),
+          };
+        },
+      }),
     ];
 
     for (const cap of caps) {
@@ -185,8 +379,7 @@ export class GrantboundKernel {
     // Whenever a run has read untrusted external input (context.externalInputGuardrail === true),
     // any state-mutating or outbound capability escalates to mandatory human_review,
     // overriding Priority 20–30 workspace/bot allowlists.
-    const guardedIds = ['workspace_write', 'workspace_delete', 'mail_send'];
-    for (const capId of guardedIds) {
+    for (const capId of GUARDRAIL_ESCALATED_CAPS) {
       this.gb.policy.allow({
         id: `gb.sys.p50.external_input_guardrail.${capId}`,
         principal: { any: true },
@@ -244,6 +437,84 @@ export class GrantboundKernel {
     }
   }
 
+  getPolicyMatrix(bots: readonly BotProfile[]): PolicyMatrixRow[] {
+    const rows: PolicyMatrixRow[] = [];
+    for (const bot of bots) {
+      for (const capId of CORE_CAPABILITY_IDS) {
+        const res = this.gb.getResource(capId);
+        const allowed = bot.allowedCapabilities.includes(capId);
+        const confirmation = res && 'confirmation' in res ? String(res.confirmation) : 'none';
+        const risk = res && 'risk' in res ? String(res.risk) : 'low';
+        const guardrailProtected = GUARDRAIL_ESCALATED_CAPS.has(capId);
+        const resource = capId.startsWith('workspace_')
+          ? 'Sandbox FS'
+          : capId.startsWith('computer_')
+            ? 'Isolated Computer'
+            : capId.startsWith('connector_')
+              ? 'Enterprise Connectors'
+              : 'Mail / External';
+        let mode: PolicyMatrixRow['mode'] = 'denied';
+        if (allowed) {
+          mode = confirmation !== 'none' ? 'prepare_confirm' : guardrailProtected ? 'guardrail_escalated' : 'allow';
+        }
+        rows.push({
+          botId: bot.id,
+          botName: bot.name,
+          capability: capId,
+          resource,
+          risk,
+          mode,
+          guardrailProtected,
+        });
+      }
+    }
+    return rows;
+  }
+
+  async simulatePolicy(params: {
+    bot: BotProfile;
+    actorUser: WorkforceUser;
+    capability: string;
+    initiatorKind: InitiatorKind;
+    externalInputGuardrail: boolean;
+  }): Promise<PolicySimulationResult> {
+    const sub = this.botSubject(params.bot, params.actorUser);
+    const decision = await this.gb.authorize({
+      subject: sub,
+      operation: 'execute',
+      resource: { id: params.capability },
+      proposedInput: {},
+      purpose: `${params.initiatorKind}_dry_run`,
+      context: {
+        orgId: params.bot.orgId,
+        botId: params.bot.id,
+        actorUserId: params.actorUser.id,
+        initiatorKind: params.initiatorKind,
+        externalInputGuardrail: params.externalInputGuardrail,
+      },
+    });
+    const capRes = this.gb.getResource(params.capability);
+    const capConfirm = capRes && 'confirmation' in capRes ? String(capRes.confirmation) : 'none';
+    const obligations = (decision.obligations ?? []).map((o) => o.type);
+    const requiresHumanApproval =
+      decision.effect === 'allow' &&
+      (capConfirm !== 'none' || obligations.includes('require_confirmation') || obligations.includes('human_review'));
+    const unattendedHalted =
+      requiresHumanApproval && params.initiatorKind !== 'person' && params.externalInputGuardrail;
+
+    return {
+      botId: params.bot.id,
+      capability: params.capability,
+      initiatorKind: params.initiatorKind,
+      externalInputGuardrail: params.externalInputGuardrail,
+      effect: unattendedHalted ? 'deny' : decision.effect,
+      requiresHumanApproval,
+      unattendedHalted,
+      reasonCode: unattendedHalted ? 'PRIORITY_50_UNATTENDED_HALT' : decision.reasonCode,
+      matchedObligations: obligations,
+    };
+  }
+
   signRunAssertion(input: Omit<SignedRunAssertion, 'signature'>): SignedRunAssertion {
     const payload = JSON.stringify(input);
     const signature = createHmac('sha256', this.assertionSigningKey).update(payload).digest('hex');
@@ -299,18 +570,22 @@ export class GrantboundKernel {
     assertion: SignedRunAssertion,
     sandboxScope: string,
   ): {
+    orgId: string;
     channel: string;
     purpose: string;
     botId: string;
+    actorUserId: string;
     sandboxScope: string;
     initiatorKind: InitiatorKind;
     credentialKind: CredentialKind;
     externalInputGuardrail: boolean;
   } {
     return {
+      orgId: assertion.orgId,
       channel: assertion.channelId,
       purpose: `${assertion.initiatorKind}_turn`,
       botId: assertion.botId,
+      actorUserId: assertion.actorUserId,
       sandboxScope,
       initiatorKind: assertion.initiatorKind,
       credentialKind: assertion.credentialKind,
