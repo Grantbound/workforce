@@ -33,6 +33,7 @@ import type {
   Channel,
   ChannelGuardrailState,
   ChannelMessage,
+  ChannelPermissions,
   CredentialKind,
   InitiatorKind,
   MemoryItem,
@@ -549,6 +550,124 @@ export class WorkforceEngine {
     return bot;
   }
 
+  updateBot(
+    botId: string,
+    actorUserId: string,
+    patch: {
+      name?: string;
+      rolePrompt?: string;
+      kind?: BotProfile['kind'];
+      modelEndpointId?: string | null;
+      egressPolicy?: BotProfile['egressPolicy'];
+      egressAllowlist?: string[];
+      allowedCapabilities?: string[];
+      dailyBudgetUsd?: number;
+      dailyBudgetTokens?: number;
+    },
+  ): BotProfile {
+    const bot = this.store.getBot(botId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+    const actor = this.store.getUser(actorUserId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (bot.ownerUserId !== actor.id && !actor.roles.includes('admin')) {
+      throw new Error('BOT_UPDATE_DENIED: Only the coworker owner or an admin can edit this coworker.');
+    }
+
+    const nextName = patch.name?.trim() ? patch.name.trim() : bot.name;
+    const updated: BotProfile = {
+      ...bot,
+      name: nextName,
+      rolePrompt: patch.rolePrompt !== undefined ? patch.rolePrompt.trim() || bot.rolePrompt : bot.rolePrompt,
+      kind: patch.kind ?? bot.kind,
+      modelEndpointId:
+        patch.modelEndpointId === null
+          ? undefined
+          : patch.modelEndpointId !== undefined
+            ? patch.modelEndpointId.trim() || undefined
+            : bot.modelEndpointId,
+      egressPolicy: patch.egressPolicy ?? bot.egressPolicy,
+      egressAllowlist:
+        patch.egressAllowlist !== undefined
+          ? Array.from(new Set(patch.egressAllowlist.map((h) => h.trim()).filter(Boolean)))
+          : bot.egressAllowlist,
+      allowedCapabilities:
+        patch.allowedCapabilities !== undefined
+          ? Array.from(new Set(patch.allowedCapabilities.map((c) => c.trim()).filter(Boolean)))
+          : bot.allowedCapabilities,
+      dailyBudgetUsd:
+        patch.dailyBudgetUsd !== undefined && Number.isFinite(patch.dailyBudgetUsd) && patch.dailyBudgetUsd > 0
+          ? patch.dailyBudgetUsd
+          : bot.dailyBudgetUsd,
+      dailyBudgetTokens:
+        patch.dailyBudgetTokens !== undefined && Number.isFinite(patch.dailyBudgetTokens) && patch.dailyBudgetTokens > 0
+          ? patch.dailyBudgetTokens
+          : bot.dailyBudgetTokens,
+    };
+
+    this.store.saveBot(updated);
+    this.kernel.installBotPolicies(updated);
+
+    // Sync direct channel display name if renamed
+    if (nextName !== bot.name) {
+      for (const ch of this.store.listAllChannels(this.orgId)) {
+        if (ch.kind === 'direct' && ch.botIds.length === 1 && ch.botIds[0] === bot.id) {
+          this.store.saveChannel({ ...ch, name: `${nextName} (Direct)` });
+        }
+      }
+    }
+
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: updated.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'bot.update',
+      decision: 'allowed',
+      summary: `Updated coworker "${updated.name}" (${updated.allowedCapabilities.length} allowed actions, egress=${updated.egressPolicy})`,
+    });
+    return updated;
+  }
+
+  deleteBot(botId: string, actorUserId: string): boolean {
+    const bot = this.store.getBot(botId);
+    if (!bot) return false;
+    const actor = this.store.getUser(actorUserId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (bot.ownerUserId !== actor.id && !actor.roles.includes('admin')) {
+      throw new Error('BOT_DELETE_DENIED: Only the coworker owner or an admin can delete this coworker.');
+    }
+
+    this.supervisor.stopAllForBot(this.orgId, bot.id);
+    this.kernel.removeBotPolicies(bot.id);
+
+    // Remove bot from channels; remove orphaned direct channels
+    for (const ch of this.store.listAllChannels(this.orgId)) {
+      if (!ch.botIds.includes(bot.id)) continue;
+      const remaining = ch.botIds.filter((id) => id !== bot.id);
+      if (ch.kind === 'direct' && remaining.length === 0) {
+        this.store.deleteChannel(this.orgId, ch.id);
+      } else {
+        this.store.saveChannel({ ...ch, botIds: remaining });
+      }
+    }
+
+    const deleted = this.store.deleteBot(this.orgId, bot.id);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: bot.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'bot.delete',
+      decision: 'allowed',
+      summary: `Deleted coworker "${bot.name}"`,
+    });
+    return deleted;
+  }
+
   shareBot(input: {
     botId: string;
     grantedByUserId: string;
@@ -588,14 +707,56 @@ export class WorkforceEngine {
     return share;
   }
 
+  revokeBotShare(shareId: string, actorUserId: string): boolean {
+    const share = this.store.getBotShare(shareId);
+    if (!share) return false;
+    const bot = this.store.getBot(share.botId);
+    const actor = this.store.getUser(actorUserId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (bot && bot.ownerUserId !== actor.id && !actor.roles.includes('admin')) {
+      throw new Error('SHARE_REVOKE_DENIED: Only the coworker owner or an admin can revoke access.');
+    }
+    const deleted = this.store.deleteBotShare(this.orgId, shareId);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: share.botId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'bot.unshare',
+      decision: 'allowed',
+      summary: `Revoked ${share.targetType}:${share.targetId} access to coworker "${bot?.name ?? share.botId}"`,
+    });
+    return deleted;
+  }
+
+  private normalizeChannelPermissions(input?: Partial<ChannelPermissions>): ChannelPermissions {
+    const allowedCaps = Array.isArray(input?.allowedCapabilities)
+      ? Array.from(new Set(input.allowedCapabilities.map((c) => c.trim()).filter(Boolean)))
+      : undefined;
+    return {
+      approvalPolicy:
+        input?.approvalPolicy === 'admins_only' || input?.approvalPolicy === 'actor_only'
+          ? input.approvalPolicy
+          : 'any_member',
+      allowedCapabilities: allowedCaps && allowedCaps.length > 0 ? allowedCaps : undefined,
+      allowBotHandoffs: input?.allowBotHandoffs !== false,
+      memoryScope: input?.memoryScope === 'none' ? 'none' : 'channel',
+      requireApprovalForAllWrites: Boolean(input?.requireApprovalForAllWrites),
+    };
+  }
+
   // --- Channels (Direct, Shared Bot, Multi-Bot Group) ---
   createChannel(input: {
     id?: string;
     name: string;
+    description?: string;
     kind: Channel['kind'];
     createdByUserId: string;
     memberUserIds: string[];
     botIds: string[];
+    permissions?: Partial<ChannelPermissions>;
   }): Channel {
     const creator = this.store.getUser(input.createdByUserId);
     if (!creator) throw new Error(`USER_NOT_FOUND: ${input.createdByUserId}`);
@@ -613,14 +774,121 @@ export class WorkforceEngine {
       id: input.id ?? `ch_${randomUUID().slice(0, 8)}`,
       orgId: this.orgId,
       name: input.name,
+      description: input.description?.trim() || undefined,
       kind: input.kind,
       createdByUserId: creator.id,
       memberUserIds: uniqueMembers,
       botIds: Array.from(new Set(input.botIds)),
+      permissions: input.permissions ? this.normalizeChannelPermissions(input.permissions) : undefined,
       createdAt: new Date().toISOString(),
     };
     this.store.saveChannel(channel);
     return channel;
+  }
+
+  updateChannel(
+    channelId: string,
+    actorUserId: string,
+    patch: {
+      name?: string;
+      description?: string | null;
+      memberUserIds?: string[];
+      botIds?: string[];
+      permissions?: Partial<ChannelPermissions>;
+    },
+  ): Channel {
+    const existing = this.store.getChannel(channelId);
+    if (!existing) throw new Error(`CHANNEL_NOT_FOUND: ${channelId}`);
+    const actor = this.store.getUser(actorUserId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isAdmin = actor.roles.includes('admin');
+    if (existing.createdByUserId !== actor.id && !isAdmin) {
+      throw new Error('CHANNEL_UPDATE_DENIED: Only the channel creator or a workspace admin can edit this channel.');
+    }
+
+    let nextBotIds = existing.botIds;
+    if (patch.botIds !== undefined) {
+      const uniqueBots = Array.from(new Set(patch.botIds));
+      for (const botId of uniqueBots) {
+        const bot = this.store.getBot(botId);
+        if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+        if (!this.store.canUserAccessBot(actor, bot)) {
+          throw new Error(`BOT_ACCESS_DENIED: User "${actor.id}" does not have share access to bot "${bot.id}".`);
+        }
+      }
+      nextBotIds = uniqueBots;
+    }
+
+    let nextMembers = existing.memberUserIds;
+    if (patch.memberUserIds !== undefined) {
+      const validMembers = Array.from(
+        new Set(patch.memberUserIds.filter((uid) => Boolean(this.store.getUser(uid)))),
+      );
+      if (validMembers.length === 0) {
+        throw new Error('CHANNEL_EMPTY_MEMBERS: A channel must have at least one team member.');
+      }
+      nextMembers = validMembers;
+    }
+
+    const nextPermissions =
+      patch.permissions !== undefined
+        ? this.normalizeChannelPermissions({ ...existing.permissions, ...patch.permissions })
+        : existing.permissions;
+
+    const updated: Channel = {
+      ...existing,
+      name: patch.name?.trim() ? patch.name.trim() : existing.name,
+      description:
+        patch.description === null
+          ? undefined
+          : patch.description !== undefined
+            ? patch.description.trim() || undefined
+            : existing.description,
+      memberUserIds: nextMembers,
+      botIds: nextBotIds,
+      permissions: nextPermissions,
+    };
+
+    this.store.saveChannel(updated);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: updated.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'channel.update',
+      decision: 'allowed',
+      summary: `Updated channel "${updated.name}" (${updated.memberUserIds.length} members, ${updated.botIds.length} coworkers)`,
+    });
+    return updated;
+  }
+
+  deleteChannel(channelId: string, actorUserId: string): boolean {
+    const existing = this.store.getChannel(channelId);
+    if (!existing) return false;
+    const actor = this.store.getUser(actorUserId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isAdmin = actor.roles.includes('admin');
+    if (existing.createdByUserId !== actor.id && !isAdmin) {
+      throw new Error('CHANNEL_DELETE_DENIED: Only the channel creator or a workspace admin can delete this channel.');
+    }
+    if (existing.kind === 'direct') {
+      throw new Error('DIRECT_CHANNEL_PROTECTED: Direct coworker chats cannot be deleted directly.');
+    }
+    const deleted = this.store.deleteChannel(this.orgId, channelId);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'channel.delete',
+      decision: 'allowed',
+      summary: `Deleted team channel "${existing.name}"`,
+    });
+    return deleted;
   }
 
   // --- Messaging & Bot Execution ---
@@ -875,6 +1143,48 @@ export class WorkforceEngine {
 
           const execContext = this.kernel.buildExecutionContext(assertion, sandboxScope);
           const capResource = this.kernel.gb.getResource(tc.name);
+
+          // Enforce optional channel-level capability ceiling (attenuation on top of bot policy)
+          const channelCapCeiling = channel.permissions?.allowedCapabilities;
+          if (channelCapCeiling && channelCapCeiling.length > 0 && !channelCapCeiling.includes(tc.name)) {
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'CUSTOM',
+              name: 'grantbound.policy_check',
+              value: {
+                capability: tc.name,
+                effect: 'deny',
+                requiresApproval: false,
+                guardrailTriggered: assertion.externalInputGuardrail,
+                reasonCode: 'CHANNEL_CAPABILITY_RESTRICTED',
+              },
+              timestamp: Date.now(),
+            });
+            this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Checking permissions', timestamp: Date.now() });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_RESULT',
+              toolCallId,
+              role: 'tool',
+              content: `Blocked by channel permissions in "${channel.name}"`,
+              timestamp: Date.now(),
+            });
+            this.store.appendAuditEvent({
+              orgId: this.orgId,
+              channelId: channel.id,
+              botId: bot.id,
+              actorId: actor.id,
+              initiatorKind,
+              credentialKind,
+              guardrailTriggered: assertion.externalInputGuardrail,
+              capability: tc.name,
+              decision: 'denied',
+              summary: `Blocked "${tc.name}" by channel permissions in "${channel.name}"`,
+            });
+            finalReplyText = `Action "${tc.name}" is not permitted by this channel's permissions (${channel.name}).`;
+            continue;
+          }
+
           const decision = await this.kernel.gb.authorize({
             subject: botSub,
             operation: 'execute',
@@ -933,8 +1243,19 @@ export class WorkforceEngine {
 
           const capConfirmation =
             capResource && 'confirmation' in capResource ? String(capResource.confirmation) : 'none';
+          const capSideEffects =
+            capResource && 'sideEffects' in capResource && Array.isArray(capResource.sideEffects)
+              ? (capResource.sideEffects as string[])
+              : [];
+          const isMutatingAction =
+            capSideEffects.length > 0 ||
+            tc.name.includes('write') ||
+            tc.name.includes('delete') ||
+            tc.name.includes('send') ||
+            tc.name.includes('shell');
           const needsConfirmation =
             capConfirmation !== 'none' ||
+            (Boolean(channel.permissions?.requireApprovalForAllWrites) && isMutatingAction) ||
             prepared.obligations.some((o) => o.type === 'require_confirmation' || o.type === 'human_review');
 
           this.emitAgUi({
@@ -1216,10 +1537,20 @@ export class WorkforceEngine {
     const approver = this.store.getUser(input.approverUserId);
     if (!approver || !approver.active) throw new Error(`USER_UNAUTHORIZED: ${input.approverUserId}`);
 
-    const isAuthorizedApprover =
-      approver.id === ap.actorUserId ||
-      approver.roles.includes('admin') ||
-      (ap.approverGroup !== undefined && approver.groups.includes(ap.approverGroup));
+    const approvalChannel = this.store.getChannel(ap.channelId);
+    const channelApprovalPolicy = approvalChannel?.permissions?.approvalPolicy;
+    let isAuthorizedApprover = false;
+    if (channelApprovalPolicy === 'admins_only') {
+      isAuthorizedApprover = approver.roles.includes('admin');
+    } else if (channelApprovalPolicy === 'actor_only') {
+      isAuthorizedApprover = approver.id === ap.actorUserId;
+    } else {
+      isAuthorizedApprover =
+        approver.id === ap.actorUserId ||
+        approver.roles.includes('admin') ||
+        (approvalChannel?.kind === 'group_multi_bot' && approvalChannel.memberUserIds.includes(approver.id)) ||
+        (ap.approverGroup !== undefined && approver.groups.includes(ap.approverGroup));
+    }
     if (!isAuthorizedApprover) {
       throw new Error(`APPROVER_NOT_AUTHORIZED: User "${approver.id}" cannot approve this action.`);
     }
@@ -1413,6 +1744,12 @@ export class WorkforceEngine {
     provenanceSource?: string;
     ttlHours?: number;
   }): MemoryItem {
+    if (input.scope === 'channel' && input.channelId) {
+      const ch = this.store.getChannel(input.channelId);
+      if (ch?.permissions?.memoryScope === 'none') {
+        throw new Error(`CHANNEL_MEMORY_DISABLED: Saved channel memory is disabled in "${ch.name}".`);
+      }
+    }
     const now = new Date();
     const mem: MemoryItem = {
       id: `mem_${randomUUID().slice(0, 8)}`,

@@ -643,7 +643,17 @@ export class GrantboundKernel {
     };
   }
 
+  removeBotPolicies(botId: string): void {
+    const prefix = `bot.${botId}.allow.`;
+    for (const rule of this.gb.policy.list()) {
+      if (rule.id.startsWith(prefix)) {
+        this.gb.policy.remove(rule.id);
+      }
+    }
+  }
+
   installBotPolicies(bot: BotProfile): void {
+    this.removeBotPolicies(bot.id);
     const principalId = `bot:${bot.kind}:${bot.orgId}:${bot.id}`;
     for (const capId of bot.allowedCapabilities) {
       const policy: PolicyInput = {

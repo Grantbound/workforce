@@ -11,6 +11,7 @@ import type {
   Channel,
   ChannelGuardrailState,
   ChannelMessage,
+  ChannelPermissions,
   ExternalSenderPolicy,
   MemoryItem,
   MemoryScope,
@@ -255,6 +256,8 @@ export class WorkforceStore {
     `);
     this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('ws_audit_events', 'checkpoint_id', 'TEXT');
+    this.ensureColumn('ws_channels', 'description', 'TEXT');
+    this.ensureColumn('ws_channels', 'permissions_json', "TEXT NOT NULL DEFAULT '{}'");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -358,6 +361,12 @@ export class WorkforceStore {
     this.db.prepare('UPDATE ws_bots SET frozen = ? WHERE id = ?').run(frozen ? 1 : 0, botId);
   }
 
+  deleteBot(orgId: string, botId: string): boolean {
+    this.db.prepare('DELETE FROM ws_bot_shares WHERE org_id = ? AND bot_id = ?').run(orgId, botId);
+    const info = this.db.prepare('DELETE FROM ws_bots WHERE org_id = ? AND id = ?').run(orgId, botId);
+    return Number(info.changes) > 0;
+  }
+
   private mapBot(r: Record<string, unknown>): BotProfile {
     return {
       id: String(r.id),
@@ -397,6 +406,26 @@ export class WorkforceStore {
       );
   }
 
+  getBotShare(shareId: string): BotShare | undefined {
+    const r = this.db.prepare('SELECT * FROM ws_bot_shares WHERE id = ?').get(shareId) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      botId: String(r.bot_id),
+      grantedByUserId: String(r.granted_by_user_id),
+      targetType: String(r.target_type) as BotShare['targetType'],
+      targetId: String(r.target_id),
+      grantId: String(r.grant_id),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  deleteBotShare(orgId: string, shareId: string): boolean {
+    const info = this.db.prepare('DELETE FROM ws_bot_shares WHERE org_id = ? AND id = ?').run(orgId, shareId);
+    return Number(info.changes) > 0;
+  }
+
   listBotShares(orgId: string, botId?: string): BotShare[] {
     const rows = botId
       ? (this.db.prepare('SELECT * FROM ws_bot_shares WHERE org_id = ? AND bot_id = ?').all(orgId, botId) as Record<
@@ -432,19 +461,29 @@ export class WorkforceStore {
   saveChannel(channel: Channel): void {
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO ws_channels (id, org_id, name, kind, created_by_user_id, member_user_ids_json, bot_ids_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO ws_channels
+         (id, org_id, name, description, kind, created_by_user_id, member_user_ids_json, bot_ids_json, permissions_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         channel.id,
         channel.orgId,
         channel.name,
+        channel.description ?? null,
         channel.kind,
         channel.createdByUserId,
         JSON.stringify(channel.memberUserIds),
         JSON.stringify(channel.botIds),
+        JSON.stringify(channel.permissions ?? {}),
         channel.createdAt,
       );
+  }
+
+  deleteChannel(orgId: string, channelId: string): boolean {
+    this.db.prepare('DELETE FROM ws_messages WHERE org_id = ? AND channel_id = ?').run(orgId, channelId);
+    this.db.prepare('DELETE FROM ws_channel_guardrails WHERE org_id = ? AND channel_id = ?').run(orgId, channelId);
+    const info = this.db.prepare('DELETE FROM ws_channels WHERE org_id = ? AND id = ?').run(orgId, channelId);
+    return Number(info.changes) > 0;
   }
 
   getChannel(channelId: string): Channel | undefined {
@@ -452,23 +491,47 @@ export class WorkforceStore {
     return row ? this.mapChannel(row) : undefined;
   }
 
-  listChannelsForUser(orgId: string, userId: string): Channel[] {
+  listAllChannels(orgId: string): Channel[] {
     const rows = this.db.prepare('SELECT * FROM ws_channels WHERE org_id = ? ORDER BY created_at ASC').all(orgId) as Record<
       string,
       unknown
     >[];
-    return rows.map((r) => this.mapChannel(r)).filter((c) => c.memberUserIds.includes(userId));
+    return rows.map((r) => this.mapChannel(r));
+  }
+
+  listChannelsForUser(orgId: string, userId: string): Channel[] {
+    return this.listAllChannels(orgId).filter((c) => c.memberUserIds.includes(userId));
   }
 
   private mapChannel(r: Record<string, unknown>): Channel {
+    let parsedPerms: ChannelPermissions | undefined;
+    if (r.permissions_json) {
+      try {
+        const obj = JSON.parse(String(r.permissions_json)) as Partial<ChannelPermissions>;
+        if (obj && typeof obj === 'object' && Object.keys(obj).length > 0) {
+          parsedPerms = {
+            approvalPolicy:
+              obj.approvalPolicy === 'admins_only' || obj.approvalPolicy === 'actor_only' ? obj.approvalPolicy : 'any_member',
+            allowedCapabilities: Array.isArray(obj.allowedCapabilities) ? obj.allowedCapabilities : undefined,
+            allowBotHandoffs: obj.allowBotHandoffs !== false,
+            memoryScope: obj.memoryScope === 'none' ? 'none' : 'channel',
+            requireApprovalForAllWrites: Boolean(obj.requireApprovalForAllWrites),
+          };
+        }
+      } catch {
+        // ignore malformed legacy json
+      }
+    }
     return {
       id: String(r.id),
       orgId: String(r.org_id),
       name: String(r.name),
+      description: r.description ? String(r.description) : undefined,
       kind: String(r.kind) as Channel['kind'],
       createdByUserId: String(r.created_by_user_id),
       memberUserIds: JSON.parse(String(r.member_user_ids_json)) as string[],
       botIds: JSON.parse(String(r.bot_ids_json)) as string[],
+      permissions: parsedPerms,
       createdAt: String(r.created_at),
     };
   }

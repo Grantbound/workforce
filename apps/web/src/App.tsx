@@ -29,20 +29,41 @@ interface Bot {
   id: string;
   name: string;
   slug: string;
-  kind: string;
-  egressPolicy: string;
+  kind: 'personal' | 'specialist';
+  ownerUserId: string;
+  rolePrompt: string;
+  modelEndpointId?: string;
+  egressPolicy: 'allowlist_only' | 'internal_only' | 'deny_all';
   egressAllowlist?: string[];
   allowedCapabilities: string[];
   frozen: boolean;
   dailyBudgetUsd: number;
   dailyBudgetTokens: number;
 }
+interface BotShare {
+  id: string;
+  botId: string;
+  grantedByUserId: string;
+  targetType: 'user' | 'group' | 'org';
+  targetId: string;
+  createdAt: string;
+}
+interface ChannelPermissions {
+  approvalPolicy: 'any_member' | 'admins_only' | 'actor_only';
+  allowedCapabilities?: string[];
+  allowBotHandoffs: boolean;
+  memoryScope: 'channel' | 'none';
+  requireApprovalForAllWrites: boolean;
+}
 interface Channel {
   id: string;
   name: string;
+  description?: string;
   kind: string;
+  createdByUserId: string;
   memberUserIds: string[];
   botIds: string[];
+  permissions?: ChannelPermissions;
 }
 interface Message {
   id: string;
@@ -277,6 +298,7 @@ interface WorkspaceState {
   activeUser?: User;
   users: User[];
   bots: Bot[];
+  shares?: BotShare[];
   channels: Channel[];
   approvals: Approval[];
   memories: Memory[];
@@ -298,6 +320,18 @@ interface WorkspaceState {
   activeRuns?: ActiveRunState[];
   bridges?: MessagingBridgeSnapshot[];
 }
+
+const ALL_COWORKER_CAPABILITIES = [
+  'workspace_read',
+  'workspace_write',
+  'workspace_delete',
+  'external_inbox_read',
+  'mail_send',
+  'computer_navigate',
+  'computer_shell',
+  'connector_search_tools',
+  'connector_invoke',
+];
 
 const BOT_ACCENTS = ['#4f46e5', '#059669', '#0284c7', '#7c3aed', '#d97706', '#e11d48', '#0d9488'];
 
@@ -520,8 +554,43 @@ export function App() {
   const [newBotEgress, setNewBotEgress] = useState<'allowlist_only' | 'internal_only' | 'deny_all'>('allowlist_only');
   const [newBotAllowlist, setNewBotAllowlist] = useState('');
 
-  const [createChannelOpen, setCreateChannelOpen] = useState(false);
-  const [newChanName, setNewChanName] = useState('');
+  // Unified Create / Edit Team Channel Modal state
+  const [channelModalMode, setChannelModalMode] = useState<'create' | 'edit' | null>(null);
+  const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
+  const [chanName, setChanName] = useState('');
+  const [chanDesc, setChanDesc] = useState('');
+  const [chanMemberIds, setChanMemberIds] = useState<string[]>([]);
+  const [chanBotIds, setChanBotIds] = useState<string[]>([]);
+  const [chanApprovalPolicy, setChanApprovalPolicy] = useState<'any_member' | 'admins_only' | 'actor_only'>('any_member');
+  const [chanMemoryScope, setChanMemoryScope] = useState<'channel' | 'none'>('channel');
+  const [chanAllowHandoffs, setChanAllowHandoffs] = useState(true);
+  const [chanRequireWriteApproval, setChanRequireWriteApproval] = useState(false);
+  const [chanAllowedCaps, setChanAllowedCaps] = useState<string[]>([]);
+
+  // Edit Coworker & Sharing Modal state
+  const [editBotId, setEditBotId] = useState<string | null>(null);
+  const [editBotName, setEditBotName] = useState('');
+  const [editBotPrompt, setEditBotPrompt] = useState('');
+  const [editBotKind, setEditBotKind] = useState<'personal' | 'specialist'>('specialist');
+  const [editBotModelId, setEditBotModelId] = useState('');
+  const [editBotBudget, setEditBotBudget] = useState('10');
+  const [editBotEgress, setEditBotEgress] = useState<'allowlist_only' | 'internal_only' | 'deny_all'>('allowlist_only');
+  const [editBotAllowlist, setEditBotAllowlist] = useState('');
+  const [editBotCaps, setEditBotCaps] = useState<string[]>([]);
+  const [shareTargetType, setShareTargetType] = useState<'org' | 'user' | 'group'>('org');
+  const [shareTargetId, setShareTargetId] = useState('default');
+
+  // SSO IdP & Encrypted Backup Modals
+  const [addIdpOpen, setAddIdpOpen] = useState(false);
+  const [idpName, setIdpName] = useState('');
+  const [idpProtocol, setIdpProtocol] = useState<'oidc' | 'saml'>('oidc');
+  const [idpDomains, setIdpDomains] = useState('');
+  const [idpIssuerUrl, setIdpIssuerUrl] = useState('');
+  const [idpClientId, setIdpClientId] = useState('');
+  const [idpSecret, setIdpSecret] = useState('');
+
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [backupPassphrase, setBackupPassphrase] = useState('');
 
   const [createUserOpen, setCreateUserOpen] = useState(false);
   const [newUserName, setNewUserName] = useState('');
@@ -773,31 +842,315 @@ export function App() {
     }
   }
 
-  async function handleCreateChannel(e: React.FormEvent) {
+  function toggleListItem(list: string[], id: string): string[] {
+    return list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
+  }
+
+  function openCreateChannelModal() {
+    if (!state) return;
+    setChannelModalMode('create');
+    setEditingChannelId(null);
+    setChanName('');
+    setChanDesc('');
+    setChanMemberIds(state.users.filter((u) => u.active).map((u) => u.id));
+    setChanBotIds(state.bots.map((b) => b.id));
+    setChanApprovalPolicy('any_member');
+    setChanMemoryScope('channel');
+    setChanAllowHandoffs(true);
+    setChanRequireWriteApproval(false);
+    setChanAllowedCaps([]);
+  }
+
+  function openEditChannelModal(ch: Channel) {
+    setChannelModalMode('edit');
+    setEditingChannelId(ch.id);
+    setChanName(ch.name);
+    setChanDesc(ch.description ?? '');
+    setChanMemberIds([...ch.memberUserIds]);
+    setChanBotIds([...ch.botIds]);
+    setChanApprovalPolicy(ch.permissions?.approvalPolicy ?? 'any_member');
+    setChanMemoryScope(ch.permissions?.memoryScope ?? 'channel');
+    setChanAllowHandoffs(ch.permissions?.allowBotHandoffs !== false);
+    setChanRequireWriteApproval(Boolean(ch.permissions?.requireApprovalForAllWrites));
+    setChanAllowedCaps(ch.permissions?.allowedCapabilities ? [...ch.permissions.allowedCapabilities] : []);
+  }
+
+  async function handleSaveChannel(e: React.FormEvent) {
     e.preventDefault();
-    if (!newChanName.trim() || !userId || !state) return;
+    if (!chanName.trim() || !userId || !state) return;
+    if (chanMemberIds.length === 0) {
+      notify('Select at least one team member for this channel.');
+      return;
+    }
     setBusy(true);
     try {
-      const cleanName = newChanName.trim().startsWith('#') ? newChanName.trim() : `#${newChanName.trim()}`;
-      const res = await fetch('/api/v1/orgs/default/channels', {
-        method: 'POST',
+      const cleanName = chanName.trim().startsWith('#') ? chanName.trim() : `#${chanName.trim()}`;
+      const permissions: ChannelPermissions = {
+        approvalPolicy: chanApprovalPolicy,
+        memoryScope: chanMemoryScope,
+        allowBotHandoffs: chanAllowHandoffs,
+        requireApprovalForAllWrites: chanRequireWriteApproval,
+        allowedCapabilities: chanAllowedCaps.length > 0 ? chanAllowedCaps : undefined,
+      };
+      if (channelModalMode === 'edit' && editingChannelId) {
+        const res = await fetch(`/api/v1/orgs/default/channels/${encodeURIComponent(editingChannelId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            actorUserId: userId,
+            name: cleanName,
+            description: chanDesc.trim() || null,
+            memberUserIds: chanMemberIds,
+            botIds: chanBotIds,
+            permissions,
+          }),
+        });
+        if (res.ok) {
+          setChannelModalMode(null);
+          setEditingChannelId(null);
+          await refreshState(userId);
+          notify(`Saved settings for ${cleanName}.`);
+        } else {
+          const err = (await res.json().catch(() => ({}))) as { detail?: string };
+          notify(`Could not update channel: ${err.detail ?? 'Permission denied'}`);
+        }
+      } else {
+        const res = await fetch('/api/v1/orgs/default/channels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cleanName,
+            description: chanDesc.trim() || undefined,
+            kind: 'group_multi_bot',
+            createdByUserId: userId,
+            memberUserIds: chanMemberIds,
+            botIds: chanBotIds,
+            permissions,
+          }),
+        });
+        if (res.ok) {
+          const { channel } = (await res.json()) as { channel: Channel };
+          setChannelModalMode(null);
+          setChanName('');
+          await refreshState(userId);
+          setActiveChannelId(channel.id);
+          setTab('workspace');
+          notify(`Created channel ${channel.name}.`);
+        } else {
+          const err = (await res.json().catch(() => ({}))) as { detail?: string };
+          notify(`Could not create channel: ${err.detail ?? 'Request failed'}`);
+        }
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteChannel(chId: string, chName: string) {
+    if (!userId) return;
+    if (!window.confirm(`Delete team channel "${chName}" and its message history?`)) return;
+    setBusy(true);
+    try {
+      const res = await fetch(
+        `/api/v1/orgs/default/channels/${encodeURIComponent(chId)}?actorUserId=${encodeURIComponent(userId)}`,
+        { method: 'DELETE' },
+      );
+      if (res.ok) {
+        setChannelModalMode(null);
+        setEditingChannelId(null);
+        setActiveChannelId('');
+        await refreshState(userId);
+        notify(`Deleted channel ${chName}.`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not delete channel: ${err.detail ?? 'Permission denied'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openEditBotModal(bot: Bot) {
+    setEditBotId(bot.id);
+    setEditBotName(bot.name);
+    setEditBotPrompt(bot.rolePrompt ?? '');
+    setEditBotKind(bot.kind === 'personal' ? 'personal' : 'specialist');
+    setEditBotModelId(bot.modelEndpointId ?? '');
+    setEditBotBudget(String(bot.dailyBudgetUsd ?? 10));
+    setEditBotEgress(bot.egressPolicy ?? 'allowlist_only');
+    setEditBotAllowlist((bot.egressAllowlist ?? []).join(', '));
+    setEditBotCaps([...bot.allowedCapabilities]);
+    setShareTargetType('org');
+    setShareTargetId('default');
+  }
+
+  async function handleSaveBot(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editBotId || !editBotName.trim() || !userId) return;
+    setBusy(true);
+    try {
+      const allowlist = editBotAllowlist
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetch(`/api/v1/orgs/default/bots/${encodeURIComponent(editBotId)}`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: cleanName,
-          kind: 'group_multi_bot',
-          createdByUserId: userId,
-          memberUserIds: state.users.map((u) => u.id),
-          botIds: state.bots.map((b) => b.id),
+          actorUserId: userId,
+          name: editBotName.trim(),
+          rolePrompt: editBotPrompt.trim(),
+          kind: editBotKind,
+          modelEndpointId: editBotModelId || null,
+          egressPolicy: editBotEgress,
+          egressAllowlist: allowlist,
+          allowedCapabilities: editBotCaps,
+          dailyBudgetUsd: Math.max(0.5, Number(editBotBudget) || 5),
         }),
       });
       if (res.ok) {
-        const { channel } = (await res.json()) as { channel: Channel };
-        setCreateChannelOpen(false);
-        setNewChanName('');
+        setEditBotId(null);
         await refreshState(userId);
-        setActiveChannelId(channel.id);
-        setTab('workspace');
-        notify(`Created channel ${channel.name}.`);
+        notify(`Saved settings for ${editBotName.trim()}.`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not update coworker: ${err.detail ?? 'Permission denied'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleShareBot(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editBotId || !userId) return;
+    const tid = shareTargetType === 'org' ? 'default' : shareTargetId.trim();
+    if (!tid) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/v1/orgs/default/bots/${encodeURIComponent(editBotId)}/share`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantedByUserId: userId,
+          targetType: shareTargetType,
+          targetId: tid,
+        }),
+      });
+      if (res.ok) {
+        await refreshState(userId);
+        notify('Updated coworker sharing access.');
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not share coworker: ${err.detail ?? 'Permission denied'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevokeBotShare(botId: string, shareId: string) {
+    if (!userId) return;
+    await fetch(
+      `/api/v1/orgs/default/bots/${encodeURIComponent(botId)}/shares/${encodeURIComponent(shareId)}?actorUserId=${encodeURIComponent(userId)}`,
+      { method: 'DELETE' },
+    );
+    await refreshState(userId);
+    notify('Revoked coworker sharing access.');
+  }
+
+  async function handleDeleteBot(bot: Bot) {
+    if (!userId) return;
+    if (!window.confirm(`Delete coworker "${bot.name}" and stop its computer?`)) return;
+    setBusy(true);
+    try {
+      const res = await fetch(
+        `/api/v1/orgs/default/bots/${encodeURIComponent(bot.id)}?actorUserId=${encodeURIComponent(userId)}`,
+        { method: 'DELETE' },
+      );
+      if (res.ok) {
+        setEditBotId(null);
+        setActiveChannelId('');
+        await refreshState(userId);
+        notify(`Deleted coworker ${bot.name}.`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not delete coworker: ${err.detail ?? 'Permission denied'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddIdp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!idpName.trim() || !idpIssuerUrl.trim() || !idpDomains.trim() || !userId) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orgs/default/idp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actorUserId: userId,
+          name: idpName.trim(),
+          protocol: idpProtocol,
+          emailDomains: idpDomains
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          issuerUrl: idpIssuerUrl.trim(),
+          clientId: idpClientId.trim() || undefined,
+          clientSecretOrCert: idpSecret.trim() || undefined,
+        }),
+      });
+      if (res.ok) {
+        setAddIdpOpen(false);
+        setIdpName('');
+        setIdpDomains('');
+        setIdpIssuerUrl('');
+        setIdpClientId('');
+        setIdpSecret('');
+        await refreshState(userId);
+        notify(`Configured SSO provider "${idpName.trim()}".`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not save SSO provider: ${err.detail ?? 'Admin role required'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExportBackup(e: React.FormEvent) {
+    e.preventDefault();
+    if (backupPassphrase.trim().length < 8) {
+      notify('Enter a backup passphrase of at least 8 characters.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orgs/default/backup/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: backupPassphrase.trim() }),
+      });
+      if (res.ok) {
+        const { backup } = (await res.json()) as { backup: unknown };
+        const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+        const dlUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = dlUrl;
+        a.download = `grantbound-workforce-backup-${new Date().toISOString().slice(0, 10)}.enc.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(dlUrl);
+        setBackupOpen(false);
+        setBackupPassphrase('');
+        notify('Downloaded encrypted workspace backup.');
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not export backup: ${err.detail ?? 'Request failed'}`);
       }
     } finally {
       setBusy(false);
@@ -1753,7 +2106,7 @@ export function App() {
           {groupChannels.length === 0 && (
             <div style={{ fontSize: 11.5, color: '#6b7280', padding: '4px 8px' }}>No team channels yet</div>
           )}
-          <button type="button" className="sidebar-add-btn" onClick={() => setCreateChannelOpen(true)}>
+          <button type="button" className="sidebar-add-btn" onClick={() => openCreateChannelModal()}>
             + New Channel
           </button>
         </div>
@@ -1873,7 +2226,7 @@ export function App() {
                       {!activeChannel
                         ? 'Choose a coworker or team channel from the sidebar'
                         : activeChannel.kind === 'group_multi_bot'
-                          ? `${activeChannel.memberUserIds.length} ${activeChannel.memberUserIds.length === 1 ? 'person' : 'people'} · ${activeChannel.botIds.length} ${activeChannel.botIds.length === 1 ? 'coworker' : 'coworkers'}`
+                          ? `${activeChannel.memberUserIds.length} ${activeChannel.memberUserIds.length === 1 ? 'person' : 'people'} · ${activeChannel.botIds.length} ${activeChannel.botIds.length === 1 ? 'coworker' : 'coworkers'}${activeChannel.description ? ` · ${activeChannel.description}` : ''}${activeChannel.permissions?.approvalPolicy === 'admins_only' ? ' · Admin approvals only' : activeChannel.permissions?.approvalPolicy === 'actor_only' ? ' · Requester approvals only' : ''}`
                           : `Private 1-on-1 chat with ${cleanDirectChannelName(activeChannel.name)}`}
                     </div>
                   </div>
@@ -1890,6 +2243,26 @@ export function App() {
                     <span className="pill pill-green" title="Sensitive actions always ask for your approval before running.">
                       Protected
                     </span>
+                  )}
+                  {activeChannel?.kind === 'group_multi_bot' && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => openEditChannelModal(activeChannel)}
+                      title="Edit channel name, members, coworkers, and permissions"
+                    >
+                      Channel Settings
+                    </button>
+                  )}
+                  {activeDirectBot && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => openEditBotModal(activeDirectBot)}
+                      title="Edit coworker instructions, permissions, web access, budget, and team sharing"
+                    >
+                      Coworker Settings
+                    </button>
                   )}
                   {activeChannel && (
                     <button
@@ -2021,6 +2394,27 @@ export function App() {
                       </button>
                       <button className="chip" onClick={() => void send('Create routine for daily morning summary')}>
                         Create daily summary
+                      </button>
+                    </>
+                  ) : activeChannel?.kind === 'group_multi_bot' && activeChannel.botIds.length > 0 ? (
+                    <>
+                      {activeChannel.botIds.map((bid) => {
+                        const b = botById.get(bid);
+                        if (!b) return null;
+                        return (
+                          <button
+                            key={bid}
+                            type="button"
+                            className="chip"
+                            onClick={() => setDraft((prev) => `${prev ? `${prev} ` : ''}@${b.slug} `)}
+                            title={`Address ${b.name} in this channel`}
+                          >
+                            @{b.slug}
+                          </button>
+                        );
+                      })}
+                      <button className="chip" onClick={() => void send('write note Channel status update')}>
+                        Save a note
                       </button>
                     </>
                   ) : (
@@ -3277,6 +3671,17 @@ export function App() {
                       </a>
                     </div>
                   </div>
+                  <div className="toggle-row" style={{ marginTop: 10 }}>
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>Encrypted Workspace Backup</div>
+                      <div style={{ fontSize: 12, color: '#6b7280' }}>
+                        Download an encrypted backup of your coworkers, channels, knowledge, and audit history.
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setBackupOpen(true)}>
+                      Download Encrypted Backup
+                    </button>
+                  </div>
                 </section>
 
                 <section className="panel">
@@ -3321,33 +3726,44 @@ export function App() {
                     </div>
                   )}
 
-                  {state.idpProviders.length > 0 && (
-                    <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
-                      <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 8 }}>Single Sign-On (SSO)</div>
-                      {state.idpProviders.map((idp) => (
-                        <div
-                          key={idp.id}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            padding: '8px 12px',
-                            background: '#eff6ff',
-                            borderRadius: 8,
-                            border: '1px solid #bfdbfe',
-                            fontSize: 12.5,
-                          }}
-                        >
-                          <span>
-                            <strong>{idp.name}</strong>
-                            {!idp.name.toUpperCase().includes(idp.protocol.toUpperCase())
-                              ? ` (${idp.protocol.toUpperCase()})`
-                              : ''}
-                          </span>
-                          <span>{idp.emailDomains.join(', ')}</span>
-                        </div>
-                      ))}
+                  <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                      <div style={{ fontWeight: 600, fontSize: 12.5 }}>Single Sign-On (SSO)</div>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAddIdpOpen(true)}>
+                        + Configure SSO
+                      </button>
                     </div>
-                  )}
+                    {state.idpProviders.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+                        No enterprise SSO provider configured yet (Okta, Microsoft Entra ID, Google Workspace, OIDC, or SAML).
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {state.idpProviders.map((idp) => (
+                          <div
+                            key={idp.id}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              padding: '8px 12px',
+                              background: '#eff6ff',
+                              borderRadius: 8,
+                              border: '1px solid #bfdbfe',
+                              fontSize: 12.5,
+                            }}
+                          >
+                            <span>
+                              <strong>{idp.name}</strong>
+                              {!idp.name.toUpperCase().includes(idp.protocol.toUpperCase())
+                                ? ` (${idp.protocol.toUpperCase()})`
+                                : ''}
+                            </span>
+                            <span>{idp.emailDomains.join(', ')}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </section>
 
                 {/* Danger Zone (moved out of sidebar!) */}
@@ -3497,31 +3913,610 @@ export function App() {
         </div>
       )}
 
-      {/* New Team Channel Modal */}
-      {createChannelOpen && (
-        <div className="modal-backdrop" onClick={() => setCreateChannelOpen(false)}>
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Team Channel" onClick={(e) => e.stopPropagation()}>
-            <h2>New Team Channel</h2>
+      {/* Create / Edit Team Channel Modal (Name, Members, Coworkers, Permissions) */}
+      {channelModalMode !== null && (
+        <div className="modal-backdrop" onClick={() => setChannelModalMode(null)}>
+          <div
+            className="modal-sheet"
+            style={{ maxWidth: 600 }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={channelModalMode === 'edit' ? 'Channel Settings' : 'New Team Channel'}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2>{channelModalMode === 'edit' ? 'Channel Settings' : 'New Team Channel'}</h2>
             <div style={{ fontSize: 12.5, color: '#6b7280' }}>
-              A shared room where teammates and coworkers collaborate together. Use @coworker to talk to a specific coworker.
+              Choose who participates in this channel, which coworkers can join, and what permissions apply inside the room.
             </div>
-            <form className="modal-form" onSubmit={(e) => void handleCreateChannel(e)}>
+            <form className="modal-form" onSubmit={(e) => void handleSaveChannel(e)}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <label className="field-label">
+                  Channel Name
+                  <input
+                    className="field-input"
+                    required
+                    placeholder="e.g. #ops-war-room"
+                    value={chanName}
+                    onChange={(e) => setChanName(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Topic / Description (optional)
+                  <input
+                    className="field-input"
+                    placeholder="e.g. Incident triage & deal desk"
+                    value={chanDesc}
+                    onChange={(e) => setChanDesc(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              {/* Team Members Picker */}
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span className="field-label" style={{ margin: 0 }}>
+                    Team Members ({chanMemberIds.length} selected)
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ padding: '2px 8px', fontSize: 11 }}
+                      onClick={() => setChanMemberIds(state.users.filter((u) => u.active).map((u) => u.id))}
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ padding: '2px 8px', fontSize: 11 }}
+                      onClick={() => setChanMemberIds(userId ? [userId] : [])}
+                    >
+                      Only Me
+                    </button>
+                  </div>
+                </div>
+                <div className="check-picker-list">
+                  {state.users.map((u) => {
+                    const checked = chanMemberIds.includes(u.id);
+                    return (
+                      <label key={u.id} className="check-picker-row">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => setChanMemberIds((prev) => toggleListItem(prev, u.id))}
+                        />
+                        <span style={{ fontWeight: 600 }}>{u.displayName}</span>
+                        <span style={{ fontSize: 11.5, color: '#6b7280' }}>{u.email}</span>
+                        {u.roles.includes('admin') && (
+                          <span className="pill pill-blue" style={{ marginLeft: 'auto', fontSize: 10 }}>
+                            Admin
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* AI Coworkers Picker */}
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span className="field-label" style={{ margin: 0 }}>
+                    AI Coworkers in Channel ({chanBotIds.length} selected)
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ padding: '2px 8px', fontSize: 11 }}
+                      onClick={() => setChanBotIds(state.bots.map((b) => b.id))}
+                    >
+                      All Coworkers
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ padding: '2px 8px', fontSize: 11 }}
+                      onClick={() => setChanBotIds([])}
+                    >
+                      None
+                    </button>
+                  </div>
+                </div>
+                {state.bots.length === 0 ? (
+                  <div style={{ fontSize: 12, color: '#6b7280' }}>No coworkers created yet — you can add coworkers later.</div>
+                ) : (
+                  <div className="check-picker-list">
+                    {state.bots.map((b) => {
+                      const checked = chanBotIds.includes(b.id);
+                      return (
+                        <label key={b.id} className="check-picker-row">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => setChanBotIds((prev) => toggleListItem(prev, b.id))}
+                          />
+                          <BotAvatar slug={b.slug} name={b.name} size="sm" />
+                          <span style={{ fontWeight: 600 }}>{b.name}</span>
+                          <span style={{ fontSize: 11, color: '#6b7280' }}>@{b.slug}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Channel Permissions */}
+              <div className="perm-box">
+                <div style={{ fontWeight: 700, fontSize: 12.5 }}>Channel Permissions &amp; Safety</div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <label className="field-label">
+                    Who Can Approve Actions
+                    <select
+                      className="field-select"
+                      value={chanApprovalPolicy}
+                      onChange={(e) => setChanApprovalPolicy(e.target.value as 'any_member' | 'admins_only' | 'actor_only')}
+                    >
+                      <option value="any_member">Any channel member</option>
+                      <option value="admins_only">Workspace admins only</option>
+                      <option value="actor_only">Only the person who asked</option>
+                    </select>
+                  </label>
+                  <label className="field-label">
+                    Channel Memory
+                    <select
+                      className="field-select"
+                      value={chanMemoryScope}
+                      onChange={(e) => setChanMemoryScope(e.target.value as 'channel' | 'none')}
+                    >
+                      <option value="channel">Channel-only (no personal memory bleed)</option>
+                      <option value="none">Disabled (ephemeral room)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={chanAllowHandoffs}
+                    onChange={(e) => setChanAllowHandoffs(e.target.checked)}
+                  />
+                  Allow coworkers to hand off tasks to each other (@mentions)
+                </label>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={chanRequireWriteApproval}
+                    onChange={(e) => setChanRequireWriteApproval(e.target.checked)}
+                  />
+                  Require human approval for every file or app write in this channel
+                </label>
+
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                    Restrict Coworker Actions in This Channel (optional)
+                  </div>
+                  <div style={{ fontSize: 11.5, color: '#6b7280', marginBottom: 6 }}>
+                    {chanAllowedCaps.length === 0
+                      ? 'Unchecked = coworkers keep their default permissions. Check specific actions to limit this channel to only those actions.'
+                      : `Limited to ${chanAllowedCaps.length} selected action(s); all other actions will be blocked in this channel.`}
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {ALL_COWORKER_CAPABILITIES.map((cap) => {
+                      const active = chanAllowedCaps.includes(cap);
+                      return (
+                        <button
+                          key={cap}
+                          type="button"
+                          className={`bot-grant-chip ${active ? 'granted' : ''}`}
+                          onClick={() => setChanAllowedCaps((prev) => toggleListItem(prev, cap))}
+                        >
+                          {active ? '✓ ' : '+ '}
+                          {getCapabilityMeta(cap).shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                {channelModalMode === 'edit' && editingChannelId ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger-outline btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleDeleteChannel(editingChannelId, chanName)}
+                  >
+                    Delete Channel
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn-secondary" onClick={() => setChannelModalMode(null)}>
+                    Cancel
+                  </button>
+                  <button type="submit" className="btn btn-primary" disabled={busy || !chanName.trim()}>
+                    {busy ? 'Saving…' : channelModalMode === 'edit' ? 'Save Channel Settings' : 'Create Channel'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Coworker Settings & Sharing Modal */}
+      {editBotId && (() => {
+        const editingBot = botById.get(editBotId);
+        if (!editingBot) return null;
+        const botShares = (state.shares ?? []).filter((s) => s.botId === editingBot.id);
+        return (
+          <div className="modal-backdrop" onClick={() => setEditBotId(null)}>
+            <div
+              className="modal-sheet"
+              style={{ maxWidth: 620 }}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Coworker Settings"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <BotAvatar slug={editingBot.slug} name={editingBot.name} />
+                  <div>
+                    <h2 style={{ margin: 0 }}>Coworker Settings</h2>
+                    <div style={{ fontSize: 12, color: '#6b7280' }}>
+                      Configure permissions, web access, AI model, daily budget, and who can chat with {editingBot.name}.
+                    </div>
+                  </div>
+                </div>
+                <a
+                  className="btn btn-secondary btn-sm"
+                  href={`/api/v1/orgs/default/bots/${encodeURIComponent(editingBot.id)}/yaml`}
+                  download={`${editingBot.slug}.gb-bot.yaml`}
+                >
+                  Export YAML
+                </a>
+              </div>
+
+              <form className="modal-form" onSubmit={(e) => void handleSaveBot(e)}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <label className="field-label">
+                    Coworker Name
+                    <input
+                      className="field-input"
+                      required
+                      value={editBotName}
+                      onChange={(e) => setEditBotName(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    Coworker Type
+                    <select
+                      className="field-select"
+                      value={editBotKind}
+                      onChange={(e) => setEditBotKind(e.target.value as 'personal' | 'specialist')}
+                    >
+                      <option value="specialist">Shared Specialist (multiplayer-ready)</option>
+                      <option value="personal">Personal Coworker</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label className="field-label">
+                  Role &amp; Instructions
+                  <input
+                    className="field-input"
+                    value={editBotPrompt}
+                    onChange={(e) => setEditBotPrompt(e.target.value)}
+                  />
+                </label>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <label className="field-label">
+                    AI Model
+                    <select
+                      className="field-select"
+                      value={editBotModelId}
+                      onChange={(e) => setEditBotModelId(e.target.value)}
+                    >
+                      <option value="">Workspace Default</option>
+                      {state.modelEndpoints.map((ep) => (
+                        <option key={ep.id} value={ep.id}>
+                          {ep.label} ({ep.model})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field-label">
+                    Daily Spend Limit (USD)
+                    <input
+                      className="field-input"
+                      type="number"
+                      min="0.5"
+                      step="0.5"
+                      value={editBotBudget}
+                      onChange={(e) => setEditBotBudget(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <label className="field-label">
+                    Web Access
+                    <select
+                      className="field-select"
+                      value={editBotEgress}
+                      onChange={(e) => setEditBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
+                    >
+                      <option value="allowlist_only">Allowed websites only</option>
+                      <option value="internal_only">Internal network only</option>
+                      <option value="deny_all">No internet access</option>
+                    </select>
+                  </label>
+                  {editBotEgress === 'allowlist_only' && (
+                    <label className="field-label">
+                      Allowed Websites (comma-separated)
+                      <input
+                        className="field-input"
+                        placeholder="salesforce.com, api.github.com"
+                        value={editBotAllowlist}
+                        onChange={(e) => setEditBotAllowlist(e.target.value)}
+                      />
+                    </label>
+                  )}
+                </div>
+
+                <div className="perm-box">
+                  <div style={{ fontWeight: 700, fontSize: 12.5 }}>Allowed Actions (Enforced by Grantbound)</div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {ALL_COWORKER_CAPABILITIES.map((cap) => {
+                      const active = editBotCaps.includes(cap);
+                      return (
+                        <button
+                          key={cap}
+                          type="button"
+                          className={`bot-grant-chip ${active ? 'granted' : ''}`}
+                          onClick={() => setEditBotCaps((prev) => toggleListItem(prev, cap))}
+                        >
+                          {active ? '✓ ' : '+ '}
+                          {getCapabilityMeta(cap).shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-danger-outline btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleDeleteBot(editingBot)}
+                  >
+                    Delete Coworker
+                  </button>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="button" className="btn btn-secondary" onClick={() => setEditBotId(null)}>
+                      Cancel
+                    </button>
+                    <button type="submit" className="btn btn-primary" disabled={busy}>
+                      {busy ? 'Saving…' : 'Save Coworker'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {/* Share Coworker (Multiplayer Per-User Isolated 1:1 Access) */}
+              <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid #e5e7eb' }}>
+                <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>Share With Team</div>
+                <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10 }}>
+                  Teammates get their own isolated 1-on-1 chat and computer using their own connected apps — never yours.
+                </div>
+                <form
+                  onSubmit={(e) => void handleShareBot(e)}
+                  style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}
+                >
+                  <select
+                    className="field-select"
+                    style={{ width: 'auto' }}
+                    value={shareTargetType}
+                    onChange={(e) => {
+                      const next = e.target.value as 'org' | 'user' | 'group';
+                      setShareTargetType(next);
+                      if (next === 'org') setShareTargetId('default');
+                      else if (next === 'user') setShareTargetId(state.users.find((u) => u.id !== userId)?.id ?? userId);
+                      else setShareTargetId('all-employees');
+                    }}
+                  >
+                    <option value="org">Everyone in Workspace</option>
+                    <option value="user">Specific Teammate</option>
+                    <option value="group">Team Group</option>
+                  </select>
+                  {shareTargetType === 'user' && (
+                    <select
+                      className="field-select"
+                      style={{ flex: 1 }}
+                      value={shareTargetId}
+                      onChange={(e) => setShareTargetId(e.target.value)}
+                    >
+                      {state.users.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.displayName} ({u.email})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {shareTargetType === 'group' && (
+                    <input
+                      className="field-input"
+                      style={{ flex: 1 }}
+                      placeholder="e.g. revops, approvers"
+                      value={shareTargetId}
+                      onChange={(e) => setShareTargetId(e.target.value)}
+                    />
+                  )}
+                  <button type="submit" className="btn btn-secondary btn-sm" disabled={busy}>
+                    + Share
+                  </button>
+                </form>
+
+                {botShares.length === 0 ? (
+                  <div style={{ fontSize: 12, color: '#6b7280' }}>Private to owner and workspace admins.</div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {botShares.map((sh) => {
+                      const targetLabel =
+                        sh.targetType === 'org'
+                          ? 'Everyone in Workspace'
+                          : sh.targetType === 'user'
+                            ? state.users.find((u) => u.id === sh.targetId)?.displayName ?? sh.targetId
+                            : `Group: ${sh.targetId}`;
+                      return (
+                        <div
+                          key={sh.id}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            padding: '6px 10px',
+                            background: '#f8fafc',
+                            border: '1px solid #e2e8f0',
+                            borderRadius: 8,
+                            fontSize: 12,
+                          }}
+                        >
+                          <span>
+                            <strong>{targetLabel}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-danger-outline btn-sm"
+                            style={{ padding: '2px 8px', fontSize: 11 }}
+                            onClick={() => void handleRevokeBotShare(editingBot.id, sh.id)}
+                          >
+                            Revoke
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Configure Enterprise SSO (OIDC / SAML) Modal */}
+      {addIdpOpen && (
+        <div className="modal-backdrop" onClick={() => setAddIdpOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Configure Single Sign-On" onClick={(e) => e.stopPropagation()}>
+            <h2>Configure Single Sign-On (SSO)</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Connect Okta, Microsoft Entra ID, Google Workspace, or any OIDC / SAML 2.0 identity provider.
+            </div>
+            <form className="modal-form" onSubmit={(e) => void handleAddIdp(e)}>
+              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 10 }}>
+                <label className="field-label">
+                  Provider Name
+                  <input
+                    className="field-input"
+                    required
+                    placeholder="e.g. Okta Workforce"
+                    value={idpName}
+                    onChange={(e) => setIdpName(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Protocol
+                  <select className="field-select" value={idpProtocol} onChange={(e) => setIdpProtocol(e.target.value as 'oidc' | 'saml')}>
+                    <option value="oidc">OIDC</option>
+                    <option value="saml">SAML 2.0</option>
+                  </select>
+                </label>
+              </div>
               <label className="field-label">
-                Channel Name
+                Company Email Domains (comma-separated)
                 <input
                   className="field-input"
                   required
-                  placeholder="e.g. #ops-war-room"
-                  value={newChanName}
-                  onChange={(e) => setNewChanName(e.target.value)}
+                  placeholder="acme.com, acme.io"
+                  value={idpDomains}
+                  onChange={(e) => setIdpDomains(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Issuer / Metadata URL
+                <input
+                  className="field-input"
+                  type="url"
+                  required
+                  placeholder="https://acme.okta.com/oauth2/default"
+                  value={idpIssuerUrl}
+                  onChange={(e) => setIdpIssuerUrl(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Client ID (optional)
+                <input className="field-input" value={idpClientId} onChange={(e) => setIdpClientId(e.target.value)} />
+              </label>
+              <label className="field-label">
+                Client Secret or SAML Certificate (optional)
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder="Stored encrypted locally"
+                  value={idpSecret}
+                  onChange={(e) => setIdpSecret(e.target.value)}
                 />
               </label>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setCreateChannelOpen(false)}>
+                <button type="button" className="btn btn-secondary" onClick={() => setAddIdpOpen(false)}>
                   Cancel
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={busy}>
-                  Create Channel
+                  Save SSO Provider
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Download Encrypted Backup Modal */}
+      {backupOpen && (
+        <div className="modal-backdrop" onClick={() => setBackupOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Download Encrypted Backup" onClick={(e) => e.stopPropagation()}>
+            <h2>Download Encrypted Backup</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Your workspace backup is encrypted with AES-256-GCM using your passphrase. Keep this passphrase safe — it is required to restore.
+            </div>
+            <form className="modal-form" onSubmit={(e) => void handleExportBackup(e)}>
+              <label className="field-label">
+                Backup Passphrase (minimum 8 characters)
+                <input
+                  className="field-input"
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  placeholder="Enter a strong passphrase"
+                  value={backupPassphrase}
+                  onChange={(e) => setBackupPassphrase(e.target.value)}
+                />
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setBackupOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy || backupPassphrase.trim().length < 8}>
+                  {busy ? 'Encrypting…' : 'Download Backup'}
                 </button>
               </div>
             </form>

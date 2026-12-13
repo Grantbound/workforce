@@ -587,6 +587,32 @@ async function main(): Promise<void> {
           ownerUserId: typeof flags.owner === 'string' ? flags.owner : undefined,
         }),
       );
+    } else if (sub === 'update' && positional[1]) {
+      const allowlist = typeof flags.allowlist === 'string' ? flags.allowlist.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      const caps = typeof flags.capabilities === 'string' ? flags.capabilities.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_update_bot', {
+          botId: positional[1],
+          actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
+          name: typeof flags.name === 'string' ? flags.name : undefined,
+          rolePrompt: typeof flags.prompt === 'string' ? flags.prompt : undefined,
+          kind: typeof flags.kind === 'string' ? flags.kind : undefined,
+          egressPolicy: typeof flags['web-access'] === 'string' ? flags['web-access'] : undefined,
+          egressAllowlist: allowlist,
+          allowedCapabilities: caps,
+          dailyBudgetUsd: typeof flags.budget === 'string' ? Number(flags.budget) : undefined,
+        }),
+      );
+    } else if (sub === 'share' && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_share_bot', {
+          botId: positional[1],
+          targetType: typeof flags['target-type'] === 'string' ? flags['target-type'] : 'org',
+          targetId: typeof flags['target-id'] === 'string' ? flags['target-id'] : 'default',
+        }),
+      );
+    } else if (sub === 'delete' && positional[1]) {
+      printJson(await executeWorkforceMcpTool(engine, 'workforce_delete_bot', { botId: positional[1] }));
     } else if (sub === 'pause' && positional[1]) {
       printJson(await executeWorkforceMcpTool(engine, 'workforce_pause_bot', { botId: positional[1] }));
     } else if (sub === 'resume' && positional[1]) {
@@ -596,7 +622,7 @@ async function main(): Promise<void> {
     } else if (sub === 'resume-all') {
       printJson(await executeWorkforceMcpTool(engine, 'workforce_resume_all_bots'));
     } else {
-      console.error('Usage: bots list | create | architect | pause <id> | resume <id> | pause-all | resume-all');
+      console.error('Usage: bots list | create | update <id> | share <id> | delete <id> | architect | pause <id> | resume <id> | pause-all | resume-all');
       process.exitCode = 1;
     }
     engine.close();
@@ -604,6 +630,20 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'channels') {
+    const parseCsv = (val: unknown) =>
+      typeof val === 'string' ? val.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+    const parsePermissions = () => {
+      const p: Record<string, unknown> = {};
+      if (typeof flags['approval-policy'] === 'string') p.approvalPolicy = flags['approval-policy'];
+      if (typeof flags['memory-scope'] === 'string') p.memoryScope = flags['memory-scope'];
+      if (flags.handoffs !== undefined) p.allowBotHandoffs = flags.handoffs !== 'false' && flags.handoffs !== false;
+      if (flags['require-write-approval'] !== undefined) {
+        p.requireApprovalForAllWrites = flags['require-write-approval'] === 'true' || flags['require-write-approval'] === true;
+      }
+      if (typeof flags['allowed-capabilities'] === 'string') p.allowedCapabilities = parseCsv(flags['allowed-capabilities']);
+      return Object.keys(p).length > 0 ? p : undefined;
+    };
+
     if (sub === 'list') {
       printJson(
         await executeWorkforceMcpTool(engine, 'workforce_list_channels', {
@@ -614,11 +654,34 @@ async function main(): Promise<void> {
       printJson(
         await executeWorkforceMcpTool(engine, 'workforce_create_channel', {
           name: String(flags.name ?? positional[1] ?? ''),
+          description: typeof flags.description === 'string' ? flags.description : undefined,
           kind: typeof flags.kind === 'string' ? flags.kind : 'group_multi_bot',
+          memberUserIds: parseCsv(flags.members),
+          botIds: parseCsv(flags.bots),
+          permissions: parsePermissions(),
+        }),
+      );
+    } else if (sub === 'update' && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_update_channel', {
+          channelId: positional[1],
+          actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
+          name: typeof flags.name === 'string' ? flags.name : undefined,
+          description: typeof flags.description === 'string' ? flags.description : undefined,
+          memberUserIds: parseCsv(flags.members),
+          botIds: parseCsv(flags.bots),
+          permissions: parsePermissions(),
+        }),
+      );
+    } else if (sub === 'delete' && positional[1]) {
+      printJson(
+        await executeWorkforceMcpTool(engine, 'workforce_delete_channel', {
+          channelId: positional[1],
+          actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
         }),
       );
     } else {
-      console.error('Usage: channels list | channels create --name "#room"');
+      console.error('Usage: channels list | create --name "#room" [--members u1,u2] [--bots b1,b2] | update <id> ... | delete <id>');
       process.exitCode = 1;
     }
     engine.close();
