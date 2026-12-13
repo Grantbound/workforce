@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
+import { detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
 import { executeTypedBotHandoff } from './handoff.js';
 import type { WorkforceEngine } from './runtime.js';
 import { exportAuditCsv, toCefLine, toOcsfEvent } from './siem.js';
@@ -376,6 +377,65 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           externalInputGuardrail: Boolean(body.externalInputGuardrail),
         });
         return sendJson(res, 200, result);
+      }
+
+      // BYOM Model Provider Management & Local Ollama/MLX Auto-Detection
+      if (pathname === `${orgPrefix}/models/detect-local` && method === 'GET') {
+        const detected = await detectLocalProviders();
+        return sendJson(res, 200, detected);
+      }
+      if (pathname === `${orgPrefix}/models/test` && method === 'POST') {
+        const body = await readJson(req);
+        const result = await engine.testModelEndpoint({
+          provider: String(body.provider ?? 'openai-compat') as ModelProviderKind,
+          model: String(body.model ?? ''),
+          baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
+          apiKey: body.apiKey ? String(body.apiKey) : undefined,
+          sovereignVpcOnly: body.sovereignVpcOnly !== undefined ? Boolean(body.sovereignVpcOnly) : undefined,
+        });
+        return sendJson(res, 200, result);
+      }
+      if (pathname === `${orgPrefix}/models` && method === 'POST') {
+        const body = await readJson(req);
+        const provider = String(body.provider ?? '').trim() as ModelProviderKind;
+        const model = String(body.model ?? '').trim();
+        if (!provider || !model) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'provider and model are required.' });
+        }
+        const endpoint = engine.configureModelEndpoint({
+          id: body.id ? String(body.id) : undefined,
+          label: String(body.label ?? `${provider} (${model})`),
+          provider,
+          model,
+          baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
+          apiKey: body.apiKey ? String(body.apiKey) : undefined,
+          sovereignVpcOnly: body.sovereignVpcOnly !== undefined ? Boolean(body.sovereignVpcOnly) : undefined,
+          costPer1kInputUsd: body.costPer1kInputUsd !== undefined ? Number(body.costPer1kInputUsd) : undefined,
+          costPer1kOutputUsd: body.costPer1kOutputUsd !== undefined ? Number(body.costPer1kOutputUsd) : undefined,
+          makeDefault: body.makeDefault !== undefined ? Boolean(body.makeDefault) : true,
+        });
+        return sendJson(res, 201, { endpoint });
+      }
+      const modelDefaultMatch = pathname.match(new RegExp(`^${orgPrefix}/models/([^/]+)/default$`));
+      if (modelDefaultMatch && method === 'POST') {
+        engine.setDefaultModelEndpoint(decodeURIComponent(modelDefaultMatch[1]!));
+        return sendJson(res, 200, { defaultEndpointId: decodeURIComponent(modelDefaultMatch[1]!) });
+      }
+      const modelDeleteMatch = pathname.match(new RegExp(`^${orgPrefix}/models/([^/]+)$`));
+      if (modelDeleteMatch && method === 'DELETE') {
+        const removed = engine.removeModelEndpoint(decodeURIComponent(modelDeleteMatch[1]!));
+        return sendJson(res, 200, { removed });
+      }
+
+      // Setup Architect Bot Provisioning (Grantbound HMAC-gated onboarding assistant)
+      if (pathname === `${orgPrefix}/setup/architect` && method === 'POST') {
+        const body = await readJson(req);
+        const ownerUserId = String(body.ownerUserId ?? engine.store.listUsers(engine.orgId)[0]?.id ?? '');
+        if (!ownerUserId) {
+          return sendJson(res, 400, { error: 'no_admin_user', detail: 'Create an admin user before provisioning Setup Architect.' });
+        }
+        const provisioned = engine.provisionSetupArchitect(ownerUserId);
+        return sendJson(res, 201, provisioned);
       }
 
       // Mobile PWA Web Push Subscription

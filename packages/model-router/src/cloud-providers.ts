@@ -161,3 +161,81 @@ export async function callVertexGenerateContent(
     outputTokens: json.usageMetadata?.candidatesTokenCount ?? 0,
   };
 }
+
+/**
+ * Calls Google Gemini API (AI Studio / generativelanguage.googleapis.com).
+ */
+export async function callGeminiGenerateContent(
+  endpoint: ModelEndpoint,
+  messages: RouterMessage[],
+  tools: RouterToolSpec[],
+  signal?: AbortSignal,
+): Promise<CloudTurnResult> {
+  const base = (endpoint.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
+  const systemInstruction = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+  const contents = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+
+  const body: Record<string, unknown> = {
+    contents,
+    ...(systemInstruction ? { systemInstruction: { parts: [{ text: systemInstruction }] } } : {}),
+    ...(tools.length > 0
+      ? {
+          tools: [
+            {
+              functionDeclarations: tools.map((t) => ({
+                name: t.name,
+                description: t.description,
+                parameters: t.inputSchema,
+              })),
+            },
+          ],
+        }
+      : {}),
+  };
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (endpoint.apiKey) headers['x-goog-api-key'] = endpoint.apiKey;
+
+  const res = await fetch(`${base}/models/${encodeURIComponent(endpoint.model)}:generateContent`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) throw new Error(`GEMINI_HTTP_${res.status}: ${await res.text()}`);
+
+  const json = (await res.json()) as {
+    candidates?: Array<{
+      content?: { parts?: Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }> };
+    }>;
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+  };
+
+  const textParts: string[] = [];
+  const toolCalls: RouterToolCall[] = [];
+  for (const part of json.candidates?.[0]?.content?.parts ?? []) {
+    if (part.text) textParts.push(part.text);
+    if (part.functionCall) {
+      toolCalls.push({
+        id: `gem_${Date.now()}_${toolCalls.length}`,
+        name: part.functionCall.name,
+        arguments: part.functionCall.args ?? {},
+      });
+    }
+  }
+  return {
+    text: textParts.join('\n'),
+    toolCalls,
+    inputTokens: json.usageMetadata?.promptTokenCount ?? 0,
+    outputTokens: json.usageMetadata?.candidatesTokenCount ?? 0,
+  };
+}
+

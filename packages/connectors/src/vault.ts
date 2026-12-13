@@ -87,4 +87,17 @@ export class KmsSecretBroker {
       decipher.final(),
     ]).toString('utf8');
   }
+
+  getSecretRecord(orgId: string, name: string): SecretRecord | undefined {
+    return this.secrets.get(`${orgId}:${name}`);
+  }
+
+  importSecretRecord(record: SecretRecord): void {
+    this.secrets.set(`${record.orgId}:${record.name}`, record);
+  }
+
+  deleteSecret(orgId: string, name: string): boolean {
+    return this.secrets.delete(`${orgId}:${name}`);
+  }
 }
+

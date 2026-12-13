@@ -18,6 +18,42 @@ import type { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-c
 import type { BotWorkspaceSandbox } from './sandbox.js';
 import type { BotProfile, CredentialKind, InitiatorKind, SignedRunAssertion, WorkforceUser } from './types.js';
 
+export interface SetupCapabilityHandlers {
+  createBot: (input: {
+    name: string;
+    rolePrompt: string;
+    egressPolicy?: 'deny_all' | 'allowlist_only' | 'internal_only';
+    egressAllowlist?: string[];
+    dailyBudgetUsd?: number;
+    ownerUserId: string;
+  }) => Record<string, unknown>;
+  createChannel: (input: {
+    name: string;
+    kind?: 'direct' | 'group_multi_bot';
+    createdByUserId: string;
+    botIds?: string[];
+  }) => Record<string, unknown>;
+  createRoutine: (input: {
+    name: string;
+    botId?: string;
+    channelId?: string;
+    intervalMinutes?: number;
+    prompt: string;
+    maxDailyUsd?: number;
+  }) => Record<string, unknown>;
+  registerMcp: (input: {
+    id: string;
+    name: string;
+    baseUrl: string;
+    authMode?: 'user_oauth_obo' | 'shared_service_account' | 'mtls';
+  }) => Record<string, unknown>;
+  addUser: (input: {
+    displayName: string;
+    email: string;
+    role?: 'member' | 'admin';
+  }) => Record<string, unknown>;
+}
+
 export interface KernelOptions {
   grantboundDbPath: string;
   confirmationKey?: string;
@@ -26,6 +62,7 @@ export interface KernelOptions {
   supervisor?: ComputerSupervisor;
   connectors?: ConnectorRegistry;
   vault?: KmsSecretBroker;
+  setupHandlers?: SetupCapabilityHandlers;
 }
 
 export interface PolicyMatrixRow {
@@ -62,12 +99,21 @@ export const CORE_CAPABILITY_IDS = [
   'connector_invoke',
 ] as const;
 
+export const SETUP_CAPABILITY_IDS = [
+  'workforce_create_bot',
+  'workforce_create_channel',
+  'workforce_create_routine',
+  'workforce_register_mcp',
+  'workforce_add_user',
+] as const;
+
 const GUARDRAIL_ESCALATED_CAPS = new Set([
   'workspace_write',
   'workspace_delete',
   'mail_send',
   'computer_shell',
   'connector_invoke',
+  ...SETUP_CAPABILITY_IDS,
 ]);
 
 /**
@@ -84,12 +130,14 @@ export class GrantboundKernel {
   private readonly supervisor?: ComputerSupervisor;
   private readonly connectors?: ConnectorRegistry;
   private readonly vault?: KmsSecretBroker;
+  private readonly setupHandlers?: SetupCapabilityHandlers;
 
   constructor(options: KernelOptions) {
     this.sandbox = options.sandbox;
     this.supervisor = options.supervisor;
     this.connectors = options.connectors;
     this.vault = options.vault;
+    this.setupHandlers = options.setupHandlers;
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
     this.assertionSigningKey = options.assertionSigningKey ?? randomBytes(32).toString('hex');
 
@@ -367,6 +415,179 @@ export class GrantboundKernel {
             appliedFields: payload ?? {},
             executedAt: new Date().toISOString(),
           };
+        },
+      }),
+      defineCapability({
+        id: 'workforce_create_bot',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Provision a new AI Coworker with deny-by-default Grantbound policies and a dedicated Direct channel.',
+        inputSchema: {
+          type: 'object',
+          required: ['name', 'rolePrompt'],
+          properties: {
+            name: { type: 'string', description: 'Display name of the AI coworker, e.g. Deal Desk Bot' },
+            rolePrompt: { type: 'string', description: 'System instructions defining the coworker role and boundaries' },
+            egressPolicy: { type: 'string', enum: ['allowlist_only', 'internal_only', 'deny_all'] },
+            egressAllowlist: { type: 'array', items: { type: 'string' }, description: 'Allowed hostnames e.g. *.salesforce.com' },
+            dailyBudgetUsd: { type: 'number', description: 'Daily model spend circuit breaker in USD' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { botId: { type: 'string' }, name: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.setupHandlers) throw new Error('SETUP_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            name: string;
+            rolePrompt: string;
+            egressPolicy?: 'deny_all' | 'allowlist_only' | 'internal_only';
+            egressAllowlist?: string[];
+            dailyBudgetUsd?: number;
+          };
+          return this.setupHandlers.createBot({
+            ...args,
+            ownerUserId: String(ctx.actorUserId ?? 'unknown'),
+          });
+        },
+      }),
+      defineCapability({
+        id: 'workforce_create_channel',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Create a Direct or Multiplayer channel with channel-scoped memory and optional bot members.',
+        inputSchema: {
+          type: 'object',
+          required: ['name'],
+          properties: {
+            name: { type: 'string', description: 'Channel name, e.g. #ops-war-room' },
+            kind: { type: 'string', enum: ['group_multi_bot', 'direct'] },
+            botIds: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        outputSchema: { type: 'object', properties: { channelId: { type: 'string' }, name: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.setupHandlers) throw new Error('SETUP_HANDLERS_UNAVAILABLE');
+          const args = input as { name: string; kind?: 'direct' | 'group_multi_bot'; botIds?: string[] };
+          return this.setupHandlers.createChannel({
+            ...args,
+            createdByUserId: String(ctx.actorUserId ?? 'unknown'),
+          });
+        },
+      }),
+      defineCapability({
+        id: 'workforce_create_routine',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Schedule a proactive recurring routine with a daily USD spend cap.',
+        inputSchema: {
+          type: 'object',
+          required: ['name', 'prompt'],
+          properties: {
+            name: { type: 'string' },
+            botId: { type: 'string' },
+            channelId: { type: 'string' },
+            intervalMinutes: { type: 'number', description: 'Run interval in minutes' },
+            prompt: { type: 'string' },
+            maxDailyUsd: { type: 'number' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { routineId: { type: 'string' }, name: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.setupHandlers) throw new Error('SETUP_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            name: string;
+            botId?: string;
+            channelId?: string;
+            intervalMinutes?: number;
+            prompt: string;
+            maxDailyUsd?: number;
+          };
+          return this.setupHandlers.createRoutine({
+            ...args,
+            channelId: args.channelId ?? String(ctx.channelId ?? ''),
+          });
+        },
+      }),
+      defineCapability({
+        id: 'workforce_register_mcp',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Register an enterprise MCP server connector in the Control Plane with SSRF enforcement.',
+        inputSchema: {
+          type: 'object',
+          required: ['id', 'name', 'baseUrl'],
+          properties: {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            baseUrl: { type: 'string', description: 'HTTPS MCP server URL' },
+            authMode: { type: 'string', enum: ['user_oauth_obo', 'shared_service_account', 'mtls'] },
+          },
+        },
+        outputSchema: { type: 'object', properties: { connectorId: { type: 'string' }, name: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input) => {
+          if (!this.setupHandlers) throw new Error('SETUP_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            id: string;
+            name: string;
+            baseUrl: string;
+            authMode?: 'user_oauth_obo' | 'shared_service_account' | 'mtls';
+          };
+          return this.setupHandlers.registerMcp(args);
+        },
+      }),
+      defineCapability({
+        id: 'workforce_add_user',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Add a teammate account to this Grantbound Workforce workspace.',
+        inputSchema: {
+          type: 'object',
+          required: ['displayName', 'email'],
+          properties: {
+            displayName: { type: 'string' },
+            email: { type: 'string' },
+            role: { type: 'string', enum: ['member', 'admin'] },
+          },
+        },
+        outputSchema: { type: 'object', properties: { userId: { type: 'string' }, email: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input) => {
+          if (!this.setupHandlers) throw new Error('SETUP_HANDLERS_UNAVAILABLE');
+          const args = input as { displayName: string; email: string; role?: 'member' | 'admin' };
+          return this.setupHandlers.addUser(args);
         },
       }),
     ];

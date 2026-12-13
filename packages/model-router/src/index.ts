@@ -9,14 +9,14 @@
  */
 
 import { BudgetCircuitBreaker, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
-import { callBedrockConverse, callVertexGenerateContent } from './cloud-providers.js';
+import { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent } from './cloud-providers.js';
 import { redactText, DEFAULT_DLP_RULES, type DlpRule } from './dlp.js';
 
 export { BudgetCircuitBreaker, DEFAULT_BUDGET_POLICY, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
-export { callBedrockConverse, callVertexGenerateContent } from './cloud-providers.js';
+export { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent } from './cloud-providers.js';
 export { redactText, DEFAULT_DLP_RULES, type DlpRule, type RedactionResult } from './dlp.js';
 
-export type ModelProviderKind = 'ollama' | 'mlx' | 'vllm' | 'openai-compat' | 'anthropic' | 'bedrock' | 'vertex' | 'local-sim';
+export type ModelProviderKind = 'ollama' | 'mlx' | 'vllm' | 'openai-compat' | 'anthropic' | 'gemini' | 'bedrock' | 'vertex' | 'local-sim';
 export type DataSensitivity = 'public' | 'personal' | 'confidential' | 'restricted';
 
 export interface ModelEndpoint {
@@ -30,6 +30,19 @@ export interface ModelEndpoint {
   sovereignVpcOnly: boolean;
   costPer1kInputUsd?: number;
   costPer1kOutputUsd?: number;
+}
+
+export interface LocalProviderDetection {
+  ollama: { reachable: boolean; baseUrl: string; models: string[] };
+  mlx: { reachable: boolean; baseUrl: string; models: string[] };
+}
+
+export interface EndpointTestResult {
+  ok: boolean;
+  latencyMs: number;
+  provider: ModelProviderKind;
+  model: string;
+  message: string;
 }
 
 export interface RouterMessage {
@@ -77,8 +90,41 @@ export interface ModelTurnResponse {
   dlpRedactions: number;
 }
 
+export async function detectLocalProviders(): Promise<LocalProviderDetection> {
+  const ollamaUrl = (process.env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434').replace(/\/v1\/?$/, '').replace(/\/$/, '');
+  const mlxUrl = (process.env.MLX_BASE_URL ?? 'http://127.0.0.1:8080/v1').replace(/\/$/, '');
+
+  const probeOllama = async () => {
+    try {
+      const res = await fetch(`${ollamaUrl}/api/tags`, { signal: AbortSignal.timeout(1200) });
+      if (!res.ok) return { reachable: false, baseUrl: ollamaUrl, models: [] };
+      const json = (await res.json()) as { models?: Array<{ name?: string }> };
+      const models = (json.models ?? []).map((m) => m.name).filter((n): n is string => Boolean(n));
+      return { reachable: true, baseUrl: ollamaUrl, models };
+    } catch {
+      return { reachable: false, baseUrl: ollamaUrl, models: [] };
+    }
+  };
+
+  const probeMlx = async () => {
+    try {
+      const res = await fetch(`${mlxUrl}/models`, { signal: AbortSignal.timeout(1200) });
+      if (!res.ok) return { reachable: false, baseUrl: mlxUrl, models: [] };
+      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const models = (json.data ?? []).map((m) => m.id).filter((n): n is string => Boolean(n));
+      return { reachable: true, baseUrl: mlxUrl, models };
+    } catch {
+      return { reachable: false, baseUrl: mlxUrl, models: [] };
+    }
+  };
+
+  const [ollama, mlx] = await Promise.all([probeOllama(), probeMlx()]);
+  return { ollama, mlx };
+}
+
 export class ModelRouter {
   private readonly endpoints = new Map<string, ModelEndpoint>();
+  private defaultEndpointId?: string;
   readonly circuitBreaker: BudgetCircuitBreaker;
   private dlpRedactionTotal = 0;
 
@@ -87,6 +133,14 @@ export class ModelRouter {
     for (const ep of endpoints) {
       this.endpoints.set(ep.id, ep);
     }
+    if (this.endpoints.size === 0) {
+      this.ensureFallbackSim();
+    } else {
+      this.defaultEndpointId = endpoints[0]?.id;
+    }
+  }
+
+  private ensureFallbackSim(): void {
     if (this.endpoints.size === 0) {
       this.endpoints.set('local-sim', {
         id: 'local-sim',
@@ -97,6 +151,7 @@ export class ModelRouter {
         costPer1kInputUsd: 0,
         costPer1kOutputUsd: 0,
       });
+      this.defaultEndpointId = 'local-sim';
     }
   }
 
@@ -104,14 +159,46 @@ export class ModelRouter {
     return { totalRedactions: this.dlpRedactionTotal, rulesCount: DEFAULT_DLP_RULES.length };
   }
 
-  registerEndpoint(endpoint: ModelEndpoint): void {
+  registerEndpoint(endpoint: ModelEndpoint, options?: { makeDefault?: boolean }): void {
+    // Once a real provider is configured, drop the placeholder local-sim unless explicitly re-registered
+    if (endpoint.provider !== 'local-sim' && this.endpoints.has('local-sim')) {
+      this.endpoints.delete('local-sim');
+    }
     this.endpoints.set(endpoint.id, endpoint);
+    if (options?.makeDefault || !this.defaultEndpointId || this.defaultEndpointId === 'local-sim') {
+      this.defaultEndpointId = endpoint.id;
+    }
   }
 
-  listEndpoints(): Array<Omit<ModelEndpoint, 'apiKey'> & { hasApiKey: boolean }> {
+  removeEndpoint(id: string): boolean {
+    const existed = this.endpoints.delete(id);
+    if (this.defaultEndpointId === id) {
+      this.defaultEndpointId = [...this.endpoints.keys()][0];
+    }
+    this.ensureFallbackSim();
+    return existed;
+  }
+
+  setDefaultEndpoint(id: string): void {
+    if (!this.endpoints.has(id)) {
+      throw new Error(`MODEL_ENDPOINT_NOT_FOUND: ${id}`);
+    }
+    this.defaultEndpointId = id;
+  }
+
+  getDefaultEndpointId(): string | undefined {
+    return this.defaultEndpointId;
+  }
+
+  hasRealEndpoint(): boolean {
+    return [...this.endpoints.values()].some((e) => e.provider !== 'local-sim');
+  }
+
+  listEndpoints(): Array<Omit<ModelEndpoint, 'apiKey'> & { hasApiKey: boolean; isDefault: boolean }> {
     return [...this.endpoints.values()].map(({ apiKey, ...rest }) => ({
       ...rest,
       hasApiKey: Boolean(apiKey),
+      isDefault: rest.id === this.defaultEndpointId,
     }));
   }
 
@@ -130,12 +217,70 @@ export class ModelRouter {
       }
     }
 
+    if (this.defaultEndpointId) {
+      const def = this.endpoints.get(this.defaultEndpointId);
+      if (def && (!requireSovereign || def.sovereignVpcOnly)) {
+        return def;
+      }
+    }
+
     const candidates = [...this.endpoints.values()].filter((e) => !requireSovereign || e.sovereignVpcOnly);
     const chosen = candidates[0];
     if (!chosen) {
       throw new Error(`NO_ELIGIBLE_MODEL_ENDPOINT: No endpoint available for sensitivity "${sensitivity}".`);
     }
     return chosen;
+  }
+
+  async testEndpoint(endpoint: ModelEndpoint): Promise<EndpointTestResult> {
+    const started = Date.now();
+    try {
+      if (endpoint.provider === 'local-sim') {
+        return {
+          ok: true,
+          latencyMs: Date.now() - started,
+          provider: endpoint.provider,
+          model: endpoint.model,
+          message: 'Offline deterministic simulator ready.',
+        };
+      }
+      const pingMessages: RouterMessage[] = [
+        { role: 'user', content: 'Reply with OK.' },
+      ];
+      const signal = AbortSignal.timeout(12_000);
+      let outText = '';
+      if (endpoint.provider === 'anthropic') {
+        const res = await this.callAnthropic(endpoint, pingMessages, [], signal);
+        outText = res.text;
+      } else if (endpoint.provider === 'gemini') {
+        const res = await callGeminiGenerateContent(endpoint, pingMessages, [], signal);
+        outText = res.text;
+      } else if (endpoint.provider === 'bedrock') {
+        const res = await callBedrockConverse(endpoint, pingMessages, [], signal);
+        outText = res.text;
+      } else if (endpoint.provider === 'vertex') {
+        const res = await callVertexGenerateContent(endpoint, pingMessages, [], signal);
+        outText = res.text;
+      } else {
+        const res = await this.callOpenAiCompat(endpoint, pingMessages, [], signal);
+        outText = res.text;
+      }
+      return {
+        ok: true,
+        latencyMs: Date.now() - started,
+        provider: endpoint.provider,
+        model: endpoint.model,
+        message: `Connected to ${endpoint.model}${outText ? ` ("${outText.trim().slice(0, 40)}")` : ''}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        provider: endpoint.provider,
+        model: endpoint.model,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async complete(req: ModelTurnRequest): Promise<ModelTurnResponse> {
@@ -165,6 +310,8 @@ export class ModelRouter {
       result = this.runLocalSim(sanitizedMessages, req.tools ?? []);
     } else if (endpoint.provider === 'anthropic') {
       result = await this.callAnthropic(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
+    } else if (endpoint.provider === 'gemini') {
+      result = await callGeminiGenerateContent(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
     } else if (endpoint.provider === 'bedrock') {
       result = await callBedrockConverse(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
     } else if (endpoint.provider === 'vertex') {
@@ -199,7 +346,10 @@ export class ModelRouter {
     tools: RouterToolSpec[],
     signal?: AbortSignal,
   ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number }> {
-    const base = (endpoint.baseUrl ?? 'http://127.0.0.1:11434/v1').replace(/\/$/, '');
+    let base = (endpoint.baseUrl ?? (endpoint.provider === 'ollama' ? 'http://127.0.0.1:11434/v1' : 'https://api.openai.com/v1')).replace(/\/$/, '');
+    if (endpoint.provider === 'ollama' && !base.endsWith('/v1')) {
+      base = `${base}/v1`;
+    }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (endpoint.apiKey) headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
 
@@ -414,6 +564,64 @@ export class ModelRouter {
         toolCalls: [{ id: `tc_${Date.now()}`, name: 'workspace_delete', arguments: { path: 'notes/latest.md' } }],
         inputTokens,
         outputTokens: 24,
+      };
+    }
+
+    // Setup Architect deterministic intents (useful when offline / testing before adding live API keys)
+    if ((lower.includes('create coworker') || lower.includes('create bot') || lower.includes('set up a bot')) && hasTool('workforce_create_bot')) {
+      const nameMatch = lastUser.match(/(?:named|called)\s+["']?([a-zA-Z0-9 _-]{2,40})["']?/i);
+      const name = nameMatch?.[1]?.trim() || 'Operations Assistant';
+      return {
+        text: `I have prepared a Grantbound approval card to provision "${name}" in an isolated sandbox.`,
+        toolCalls: [
+          {
+            id: `tc_${Date.now()}`,
+            name: 'workforce_create_bot',
+            arguments: {
+              name,
+              rolePrompt: `You are ${name}, an enterprise AI coworker operating under strict Grantbound deny-by-default policies.`,
+              egressPolicy: 'allowlist_only',
+              dailyBudgetUsd: 10,
+            },
+          },
+        ],
+        inputTokens,
+        outputTokens: 32,
+      };
+    }
+    if ((lower.includes('create channel') || lower.includes('create room')) && hasTool('workforce_create_channel')) {
+      const nameMatch = lastUser.match(/(?:#([a-zA-Z0-9_-]{2,32})|(?:named|called)\s+["']?([a-zA-Z0-9 #_-]{2,32})["']?)/i);
+      const rawName = nameMatch?.[1] ? `#${nameMatch[1]}` : nameMatch?.[2]?.trim() || '#team-war-room';
+      return {
+        text: `I have prepared a Grantbound approval card to create multiplayer channel "${rawName}".`,
+        toolCalls: [
+          {
+            id: `tc_${Date.now()}`,
+            name: 'workforce_create_channel',
+            arguments: { name: rawName, kind: 'group_multi_bot' },
+          },
+        ],
+        inputTokens,
+        outputTokens: 28,
+      };
+    }
+    if (lower.includes('create routine') && hasTool('workforce_create_routine')) {
+      return {
+        text: 'I have prepared a Grantbound approval card to create a scheduled routine with spend caps.',
+        toolCalls: [
+          {
+            id: `tc_${Date.now()}`,
+            name: 'workforce_create_routine',
+            arguments: {
+              name: 'Daily Workspace Digest',
+              intervalMinutes: 60,
+              prompt: 'Summarize recent updates in this workspace and flag any pending items.',
+              maxDailyUsd: 1.5,
+            },
+          },
+        ],
+        inputTokens,
+        outputTokens: 28,
       };
     }
 
