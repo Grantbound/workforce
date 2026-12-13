@@ -13,3 +13,4 @@ export * from './handoff.js';
 export * from './siem.js';
 export * from './agui.js';
 export * from './mcp.js';
+export * from './bridges.js';

@@ -247,6 +247,31 @@ interface AgUiWireEvent {
   message?: string;
 }
 
+interface MessagingBridgeSnapshot {
+  id: string;
+  orgId: string;
+  provider: 'slack' | 'teams';
+  name: string;
+  botId: string;
+  botName?: string;
+  botSlug?: string;
+  mode: 'socket_mode' | 'events_api' | 'bot_framework';
+  enabled: boolean;
+  externalSenderPolicy: 'deny' | 'guardrail_p50';
+  externalChannelAllowlist: string[];
+  appId?: string;
+  tenantId?: string;
+  hasBotToken: boolean;
+  hasSigningSecret: boolean;
+  hasAppToken: boolean;
+  connected: boolean;
+  eventsProcessed: number;
+  lastEventAt?: string;
+  lastError?: string;
+  webhookPath: string;
+  interactivePath?: string;
+}
+
 interface WorkspaceState {
   orgId: string;
   activeUser?: User;
@@ -271,6 +296,7 @@ interface WorkspaceState {
   usage: Record<string, UsageRec>;
   pushSubscribersCount: number;
   activeRuns?: ActiveRunState[];
+  bridges?: MessagingBridgeSnapshot[];
 }
 
 const BOT_ACCENTS = ['#4f46e5', '#059669', '#0284c7', '#7c3aed', '#d97706', '#e11d48', '#0d9488'];
@@ -526,6 +552,19 @@ export function App() {
   const [routinePrompt, setRoutinePrompt] = useState('');
   const [routineBudget, setRoutineBudget] = useState('2.00');
 
+  const [addBridgeOpen, setAddBridgeOpen] = useState(false);
+  const [bridgeProvider, setBridgeProvider] = useState<'slack' | 'teams'>('slack');
+  const [bridgeBotId, setBridgeBotId] = useState('');
+  const [bridgeName, setBridgeName] = useState('');
+  const [bridgeMode, setBridgeMode] = useState<'socket_mode' | 'events_api' | 'bot_framework'>('socket_mode');
+  const [bridgeBotToken, setBridgeBotToken] = useState('');
+  const [bridgeAppToken, setBridgeAppToken] = useState('');
+  const [bridgeSigningSecret, setBridgeSigningSecret] = useState('');
+  const [bridgeAppId, setBridgeAppId] = useState('');
+  const [bridgeTenantId, setBridgeTenantId] = useState('');
+  const [bridgeAllowlist, setBridgeAllowlist] = useState('');
+  const [bridgeExternalPolicy, setBridgeExternalPolicy] = useState<'deny' | 'guardrail_p50'>('deny');
+
   // My Preferences form state
   const [prefName, setPrefName] = useState('');
   const [prefEmail, setPrefEmail] = useState('');
@@ -618,6 +657,7 @@ export function App() {
       if (data.bots.length > 0) {
         setSimBotId((prev) => (prev && data.bots.some((b) => b.id === prev) ? prev : data.bots[0]!.id));
         setRoutineBotId((prev) => (prev && data.bots.some((b) => b.id === prev) ? prev : data.bots[0]!.id));
+        setBridgeBotId((prev) => (prev && data.bots.some((b) => b.id === prev) ? prev : data.bots[0]!.id));
       }
       setActiveChannelId((prev) => {
         if (prev && data.channels.some((c) => c.id === prev)) return prev;
@@ -928,6 +968,71 @@ export function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleCreateBridge(e: React.FormEvent) {
+    e.preventDefault();
+    if (!bridgeBotId) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orgs/default/bridges', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: bridgeProvider,
+          botId: bridgeBotId,
+          name: bridgeName.trim() || undefined,
+          mode: bridgeProvider === 'teams' ? 'bot_framework' : bridgeMode,
+          externalSenderPolicy: bridgeExternalPolicy,
+          externalChannelAllowlist: bridgeAllowlist
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          appId: bridgeAppId.trim() || undefined,
+          tenantId: bridgeTenantId.trim() || undefined,
+          botToken: bridgeBotToken.trim() || undefined,
+          appToken: bridgeAppToken.trim() || undefined,
+          signingSecret: bridgeSigningSecret.trim() || undefined,
+        }),
+      });
+      if (res.ok) {
+        setAddBridgeOpen(false);
+        setBridgeName('');
+        setBridgeBotToken('');
+        setBridgeAppToken('');
+        setBridgeSigningSecret('');
+        setBridgeAppId('');
+        setBridgeTenantId('');
+        setBridgeAllowlist('');
+        await refreshState(userId);
+        notify(
+          bridgeProvider === 'slack'
+            ? 'Connected coworker to Slack.'
+            : 'Connected coworker to Microsoft Teams.',
+        );
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not save bridge: ${err.detail ?? 'Request failed'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleBridge(b: MessagingBridgeSnapshot) {
+    await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(b.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !b.enabled }),
+    });
+    notify(b.enabled ? `Paused ${b.name}.` : `Enabled ${b.name}.`);
+    await refreshState(userId);
+  }
+
+  async function deleteBridge(b: MessagingBridgeSnapshot) {
+    await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(b.id)}`, { method: 'DELETE' });
+    notify(`Removed ${b.name}.`);
+    await refreshState(userId);
   }
 
   function applyAgUiEvent(ev: AgUiWireEvent) {
@@ -2199,6 +2304,127 @@ export function App() {
                 </div>
               </div>
             </div>
+
+            {/* Messaging Channels: Slack & Microsoft Teams */}
+            <section className="panel">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">Messaging Channels (Slack &amp; Microsoft Teams)</h2>
+                  <div className="pane-subtitle">
+                    Add any coworker to Slack DMs/channels or Microsoft Teams so your team can message them directly and approve actions with one click.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={state.bots.length === 0}
+                  onClick={() => {
+                    if (!bridgeBotId && state.bots[0]) setBridgeBotId(state.bots[0].id);
+                    setAddBridgeOpen(true);
+                  }}
+                >
+                  + Add to Slack / Teams
+                </button>
+              </div>
+
+              {(state.bridges ?? []).length === 0 ? (
+                <div style={{ padding: '18px 4px', fontSize: 13, color: '#6b7280' }}>
+                  No Slack or Microsoft Teams channels connected yet. Click <strong>+ Add to Slack / Teams</strong> to make a coworker messageable right inside Slack or Teams.
+                </div>
+              ) : (
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Coworker</th>
+                        <th>Platform</th>
+                        <th>Endpoint &amp; Access</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(state.bridges ?? []).map((b) => {
+                        const bot = botById.get(b.botId);
+                        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+                        const modeLabel =
+                          b.provider === 'teams'
+                            ? 'Microsoft Teams'
+                            : b.mode === 'socket_mode'
+                              ? 'Slack · Socket Mode'
+                              : 'Slack · Events Webhook';
+                        return (
+                          <tr key={b.id}>
+                            <td>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <BotAvatar slug={b.botSlug ?? bot?.slug ?? 'coworker'} name={b.botName ?? bot?.name} size="sm" />
+                                <div>
+                                  <strong>{b.name}</strong>
+                                  <div style={{ fontSize: 11.5, color: '#6b7280' }}>
+                                    Coworker: {b.botName ?? bot?.name ?? b.botId}
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <span className={`pill ${b.provider === 'slack' ? 'pill-blue' : 'pill-slate'}`}>
+                                {modeLabel}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: 11.5 }}>
+                              {b.mode === 'socket_mode' ? (
+                                <div style={{ color: '#475569' }}>Outbound WebSocket (no public URL needed)</div>
+                              ) : (
+                                <div>
+                                  <code style={{ fontSize: 11, wordBreak: 'break-all' }}>{origin}{b.webhookPath}</code>
+                                </div>
+                              )}
+                              <div style={{ color: '#6b7280', marginTop: 2 }}>
+                                {b.externalSenderPolicy === 'guardrail_p50'
+                                  ? 'External senders allowed (Extra Review)'
+                                  : 'Workspace members only'}
+                                {b.externalChannelAllowlist.length > 0
+                                  ? ` · ${b.externalChannelAllowlist.length} allowed channel(s)`
+                                  : ''}
+                              </div>
+                              {b.lastError && (
+                                <div style={{ color: '#dc2626', marginTop: 2 }}>{b.lastError}</div>
+                              )}
+                            </td>
+                            <td>
+                              <span className={`pill ${b.enabled ? 'pill-green' : 'pill-slate'}`}>
+                                {b.enabled ? 'Active' : 'Paused'}
+                              </span>
+                              <div style={{ fontSize: 11, color: '#6b7280', marginTop: 3 }}>
+                                {b.eventsProcessed} {b.eventsProcessed === 1 ? 'message' : 'messages'}
+                              </div>
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => void toggleBridge(b)}
+                                >
+                                  {b.enabled ? 'Pause' : 'Enable'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-danger-outline btn-sm"
+                                  onClick={() => void deleteBridge(b)}
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
 
             {/* Connected Apps & MCP Servers */}
             <section className="panel">
@@ -3516,6 +3742,204 @@ export function App() {
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={busy}>
                   Create Automation
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add Coworker to Slack or Microsoft Teams Modal */}
+      {addBridgeOpen && (
+        <div className="modal-backdrop" onClick={() => setAddBridgeOpen(false)}>
+          <div
+            className="modal-sheet"
+            style={{ maxWidth: 560 }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add Coworker to Slack or Microsoft Teams"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2>Add Coworker to Slack or Microsoft Teams</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Connect a coworker so team members can DM or @mention them directly in Slack or Microsoft Teams. All credentials are stored encrypted locally and never shared with sandboxes.
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${bridgeProvider === 'slack' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => {
+                  setBridgeProvider('slack');
+                  if (bridgeMode === 'bot_framework') setBridgeMode('socket_mode');
+                }}
+              >
+                Slack
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${bridgeProvider === 'teams' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => {
+                  setBridgeProvider('teams');
+                  setBridgeMode('bot_framework');
+                }}
+              >
+                Microsoft Teams
+              </button>
+            </div>
+
+            <form className="modal-form" onSubmit={(e) => void handleCreateBridge(e)}>
+              <label className="field-label">
+                Coworker
+                <select
+                  className="field-select"
+                  value={bridgeBotId}
+                  onChange={(e) => setBridgeBotId(e.target.value)}
+                  required
+                >
+                  {state.bots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field-label">
+                Connection Name (optional)
+                <input
+                  className="field-input"
+                  placeholder={bridgeProvider === 'slack' ? 'e.g. Ops Helper in #it-helpdesk' : 'e.g. Ops Helper in Teams'}
+                  value={bridgeName}
+                  onChange={(e) => setBridgeName(e.target.value)}
+                />
+              </label>
+
+              {bridgeProvider === 'slack' ? (
+                <>
+                  <label className="field-label">
+                    Connection Mode
+                    <select
+                      className="field-select"
+                      value={bridgeMode === 'events_api' ? 'events_api' : 'socket_mode'}
+                      onChange={(e) => setBridgeMode(e.target.value as 'socket_mode' | 'events_api')}
+                    >
+                      <option value="socket_mode">Socket Mode (Recommended — works behind firewalls, no public URL needed)</option>
+                      <option value="events_api">Events API Webhook (Cloud / VPC HTTPS URL)</option>
+                    </select>
+                  </label>
+                  <label className="field-label">
+                    Slack Bot Token (<code>xoxb-...</code>)
+                    <input
+                      className="field-input"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="xoxb-..."
+                      value={bridgeBotToken}
+                      onChange={(e) => setBridgeBotToken(e.target.value)}
+                    />
+                  </label>
+                  {bridgeMode !== 'events_api' ? (
+                    <label className="field-label">
+                      Slack App-Level Token (<code>xapp-...</code>)
+                      <input
+                        className="field-input"
+                        type="password"
+                        autoComplete="off"
+                        placeholder="xapp-1-..."
+                        value={bridgeAppToken}
+                        onChange={(e) => setBridgeAppToken(e.target.value)}
+                      />
+                    </label>
+                  ) : (
+                    <label className="field-label">
+                      Slack Signing Secret
+                      <input
+                        className="field-input"
+                        type="password"
+                        autoComplete="off"
+                        placeholder="Used to verify incoming Slack webhook requests"
+                        value={bridgeSigningSecret}
+                        onChange={(e) => setBridgeSigningSecret(e.target.value)}
+                      />
+                    </label>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                    <label className="field-label">
+                      Azure Bot App ID
+                      <input
+                        className="field-input"
+                        placeholder="00000000-0000-0000-0000-000000000000"
+                        value={bridgeAppId}
+                        onChange={(e) => setBridgeAppId(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-label">
+                      Entra Tenant ID (optional)
+                      <input
+                        className="field-input"
+                        placeholder="Single-tenant directory ID"
+                        value={bridgeTenantId}
+                        onChange={(e) => setBridgeTenantId(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <label className="field-label">
+                    Azure Bot Client Secret
+                    <input
+                      className="field-input"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="Saved encrypted locally"
+                      value={bridgeBotToken}
+                      onChange={(e) => setBridgeBotToken(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    Webhook Shared Secret (optional)
+                    <input
+                      className="field-input"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="Optional extra secret checked on incoming Teams webhooks"
+                      value={bridgeSigningSecret}
+                      onChange={(e) => setBridgeSigningSecret(e.target.value)}
+                    />
+                  </label>
+                </>
+              )}
+
+              <label className="field-label">
+                Allowed Channel IDs (optional, comma-separated)
+                <input
+                  className="field-input"
+                  placeholder={bridgeProvider === 'slack' ? 'Leave blank for all channels, or e.g. C0123456, D0987654' : 'Leave blank for all Teams conversations'}
+                  value={bridgeAllowlist}
+                  onChange={(e) => setBridgeAllowlist(e.target.value)}
+                />
+              </label>
+
+              <label className="field-label">
+                Who Can Message This Coworker
+                <select
+                  className="field-select"
+                  value={bridgeExternalPolicy}
+                  onChange={(e) => setBridgeExternalPolicy(e.target.value as 'deny' | 'guardrail_p50')}
+                >
+                  <option value="deny">Workspace members only (Recommended)</option>
+                  <option value="guardrail_p50">Allow external senders with Extra Review</option>
+                </select>
+              </label>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setAddBridgeOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy || !bridgeBotId}>
+                  {busy ? 'Connecting…' : bridgeProvider === 'slack' ? 'Connect to Slack' : 'Connect to Teams'}
                 </button>
               </div>
             </form>

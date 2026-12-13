@@ -181,6 +181,24 @@ export function formatSecretLabel(name: string, allowTargets: string[]): { title
       scope: target ? `Used only by ${target}` : 'MCP server',
     };
   }
+  if (name.startsWith('BRIDGE_SLACK_')) {
+    const kind = name.includes('_SIGNING_')
+      ? 'Slack Signing Secret'
+      : name.includes('_APP_')
+        ? 'Slack Socket Mode App Token'
+        : 'Slack Bot Token';
+    return {
+      title: kind,
+      scope: target ? `Used only by Slack bridge (${target.replace(/^bridge:/, '')})` : 'Slack messaging bridge',
+    };
+  }
+  if (name.startsWith('BRIDGE_TEAMS_')) {
+    const kind = name.includes('_SIGNING_') ? 'Teams Webhook Secret' : 'Microsoft Teams Bot Secret';
+    return {
+      title: kind,
+      scope: target ? `Used only by Teams bridge (${target.replace(/^bridge:/, '')})` : 'Microsoft Teams bridge',
+    };
+  }
   return {
     title: name.replace(/_/g, ' '),
     scope: allowTargets.length > 0 ? `Restricted to ${allowTargets.join(', ')}` : 'Workspace secret',

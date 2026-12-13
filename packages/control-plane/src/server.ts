@@ -168,6 +168,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           usage: engine.modelRouter.circuitBreaker.snapshot(),
           pushSubscribersCount: pushSubscriptions.size,
           activeRuns: engine.listActiveRuns(),
+          bridges: engine.bridges.listSnapshots(),
         });
       }
 
@@ -444,6 +445,102 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { resumedCount: bots.length });
       }
 
+      // Enterprise Messaging Bridges (Slack Socket Mode + Events API & Microsoft Teams Bot Framework)
+      if (pathname === `${orgPrefix}/bridges` && method === 'GET') {
+        return sendJson(res, 200, { bridges: engine.bridges.listSnapshots() });
+      }
+      if (pathname === `${orgPrefix}/bridges` && method === 'POST') {
+        const body = await readJson(req);
+        const provider = body.provider === 'teams' ? 'teams' : 'slack';
+        const botId = String(body.botId ?? '').trim();
+        if (!botId) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'botId is required.' });
+        }
+        const allowlist = Array.isArray(body.externalChannelAllowlist)
+          ? (body.externalChannelAllowlist as string[])
+          : typeof body.externalChannelAllowlist === 'string'
+            ? body.externalChannelAllowlist.split(',').map((s) => s.trim()).filter(Boolean)
+            : [];
+        const bridge = engine.bridges.configureBridge({
+          id: body.id ? String(body.id) : undefined,
+          provider,
+          name: body.name ? String(body.name) : undefined,
+          botId,
+          targetChannelId: body.targetChannelId ? String(body.targetChannelId) : undefined,
+          mode: body.mode ? (String(body.mode) as 'socket_mode' | 'events_api' | 'bot_framework') : undefined,
+          enabled: body.enabled !== false,
+          externalSenderPolicy: body.externalSenderPolicy === 'guardrail_p50' ? 'guardrail_p50' : 'deny',
+          externalChannelAllowlist: allowlist,
+          appId: body.appId ? String(body.appId) : undefined,
+          tenantId: body.tenantId ? String(body.tenantId) : undefined,
+          botToken: body.botToken ? String(body.botToken) : undefined,
+          signingSecret: body.signingSecret ? String(body.signingSecret) : undefined,
+          appToken: body.appToken ? String(body.appToken) : undefined,
+        });
+        if (bridge.provider === 'slack' && bridge.mode === 'socket_mode' && bridge.enabled && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+          void engine.bridges.startSocketMode(bridge.id);
+        }
+        return sendJson(res, 201, { bridge });
+      }
+      const bridgePatchMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/([^/]+)$`));
+      if (bridgePatchMatch && method === 'PATCH') {
+        const bid = decodeURIComponent(bridgePatchMatch[1]!);
+        const body = await readJson(req);
+        const bridge = engine.bridges.updateBridge(bid, {
+          enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+          botId: body.botId ? String(body.botId) : undefined,
+          name: body.name ? String(body.name) : undefined,
+          externalSenderPolicy:
+            body.externalSenderPolicy === 'guardrail_p50' || body.externalSenderPolicy === 'deny'
+              ? body.externalSenderPolicy
+              : undefined,
+          externalChannelAllowlist: Array.isArray(body.externalChannelAllowlist)
+            ? (body.externalChannelAllowlist as string[])
+            : undefined,
+        });
+        if (bridge.provider === 'slack' && bridge.mode === 'socket_mode' && bridge.enabled && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+          void engine.bridges.startSocketMode(bridge.id);
+        }
+        return sendJson(res, 200, { bridge });
+      }
+      if (bridgePatchMatch && method === 'DELETE') {
+        const removed = engine.bridges.deleteBridge(decodeURIComponent(bridgePatchMatch[1]!));
+        return sendJson(res, 200, { removed });
+      }
+
+      const slackEventsMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/slack/([^/]+)/events$`));
+      if (slackEventsMatch && method === 'POST') {
+        const rawBody = await readRawBody(req);
+        const result = await engine.bridges.handleSlackEventsWebhook(
+          decodeURIComponent(slackEventsMatch[1]!),
+          rawBody,
+          req.headers,
+        );
+        return sendJson(res, result.status, result.body);
+      }
+
+      const slackInteractMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/slack/([^/]+)/interactions$`));
+      if (slackInteractMatch && method === 'POST') {
+        const rawBody = await readRawBody(req);
+        const result = await engine.bridges.handleSlackInteractionWebhook(
+          decodeURIComponent(slackInteractMatch[1]!),
+          rawBody,
+          req.headers,
+        );
+        return sendJson(res, result.status, result.body);
+      }
+
+      const teamsMsgMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/teams/([^/]+)/messages$`));
+      if (teamsMsgMatch && method === 'POST') {
+        const rawBody = await readRawBody(req);
+        const result = await engine.bridges.handleTeamsActivityWebhook(
+          decodeURIComponent(teamsMsgMatch[1]!),
+          rawBody,
+          req.headers,
+        );
+        return sendJson(res, result.status, result.body);
+      }
+
       // Typed Multi-Bot Handoff
       if (pathname === `${orgPrefix}/handoff` && method === 'POST') {
         const body = await readJson(req);
@@ -709,11 +806,15 @@ function sendProblem(res: ServerResponse, status: number, title: string, detail:
   res.end(JSON.stringify({ status, title, detail }));
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req)).trim();
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }

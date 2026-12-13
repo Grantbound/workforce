@@ -186,3 +186,56 @@ export interface WorkforceEvent {
   payload: Record<string, unknown>;
   at: string;
 }
+
+export type MessagingBridgeProvider = 'slack' | 'teams';
+export type MessagingBridgeMode = 'socket_mode' | 'events_api' | 'bot_framework';
+export type ExternalSenderPolicy = 'deny' | 'guardrail_p50';
+
+export interface MessagingBridgeConfig {
+  id: string;
+  orgId: string;
+  provider: MessagingBridgeProvider;
+  name: string;
+  botId: string;
+  targetChannelId?: string;
+  mode: MessagingBridgeMode;
+  enabled: boolean;
+  externalSenderPolicy: ExternalSenderPolicy;
+  externalChannelAllowlist?: string[];
+  appId?: string;
+  tenantId?: string;
+  botTokenSecretName?: string;
+  signingSecretName?: string;
+  appTokenSecretName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessagingBridgeSnapshot {
+  id: string;
+  orgId: string;
+  provider: MessagingBridgeProvider;
+  name: string;
+  botId: string;
+  botName?: string;
+  botSlug?: string;
+  targetChannelId?: string;
+  mode: MessagingBridgeMode;
+  enabled: boolean;
+  externalSenderPolicy: ExternalSenderPolicy;
+  externalChannelAllowlist: string[];
+  appId?: string;
+  tenantId?: string;
+  hasBotToken: boolean;
+  hasSigningSecret: boolean;
+  hasAppToken: boolean;
+  connected: boolean;
+  eventsProcessed: number;
+  lastEventAt?: string;
+  lastError?: string;
+  webhookPath: string;
+  interactivePath?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+

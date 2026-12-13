@@ -409,6 +409,57 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
       properties: { botId: { type: 'string' }, scopeKey: { type: 'string' }, userId: { type: 'string' } },
     },
   },
+  {
+    name: 'workforce_list_bridges',
+    description: 'List Slack and Microsoft Teams messaging bridges configured for coworkers.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'workforce_configure_bridge',
+    description: 'Connect a coworker to Slack (Socket Mode or Events API) or Microsoft Teams (Bot Framework) with encrypted credential storage.',
+    inputSchema: {
+      type: 'object',
+      required: ['provider', 'botId'],
+      properties: {
+        id: { type: 'string' },
+        provider: { type: 'string', enum: ['slack', 'teams'] },
+        name: { type: 'string' },
+        botId: { type: 'string' },
+        mode: { type: 'string', enum: ['socket_mode', 'events_api', 'bot_framework'] },
+        externalSenderPolicy: { type: 'string', enum: ['deny', 'guardrail_p50'] },
+        externalChannelAllowlist: { type: 'array', items: { type: 'string' } },
+        appId: { type: 'string' },
+        tenantId: { type: 'string' },
+        botToken: { type: 'string' },
+        signingSecret: { type: 'string' },
+        appToken: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'workforce_update_bridge',
+    description: 'Enable, pause, or update a Slack or Microsoft Teams messaging bridge.',
+    inputSchema: {
+      type: 'object',
+      required: ['bridgeId'],
+      properties: {
+        bridgeId: { type: 'string' },
+        enabled: { type: 'boolean' },
+        botId: { type: 'string' },
+        name: { type: 'string' },
+        externalSenderPolicy: { type: 'string', enum: ['deny', 'guardrail_p50'] },
+      },
+    },
+  },
+  {
+    name: 'workforce_remove_bridge',
+    description: 'Disconnect and remove a Slack or Microsoft Teams messaging bridge.',
+    inputSchema: {
+      type: 'object',
+      required: ['bridgeId'],
+      properties: { bridgeId: { type: 'string' } },
+    },
+  },
 ];
 
 function resolveDefaultUserId(engine: WorkforceEngine, provided?: unknown): string {
@@ -759,6 +810,45 @@ export async function executeWorkforceMcpTool(
       const uid = resolveDefaultUserId(engine, args.userId);
       return { computer: engine.releaseComputerControl(String(args.botId), String(args.scopeKey), uid) };
     }
+
+    case 'workforce_list_bridges':
+      return { bridges: engine.bridges.listSnapshots() };
+
+    case 'workforce_configure_bridge': {
+      const bridge = engine.bridges.configureBridge({
+        id: typeof args.id === 'string' ? args.id : undefined,
+        provider: args.provider === 'teams' ? 'teams' : 'slack',
+        name: typeof args.name === 'string' ? args.name : undefined,
+        botId: String(args.botId),
+        mode: typeof args.mode === 'string' ? (args.mode as 'socket_mode' | 'events_api' | 'bot_framework') : undefined,
+        externalSenderPolicy: args.externalSenderPolicy === 'guardrail_p50' ? 'guardrail_p50' : 'deny',
+        externalChannelAllowlist: Array.isArray(args.externalChannelAllowlist)
+          ? (args.externalChannelAllowlist as string[])
+          : undefined,
+        appId: typeof args.appId === 'string' ? args.appId : undefined,
+        tenantId: typeof args.tenantId === 'string' ? args.tenantId : undefined,
+        botToken: typeof args.botToken === 'string' ? args.botToken : undefined,
+        signingSecret: typeof args.signingSecret === 'string' ? args.signingSecret : undefined,
+        appToken: typeof args.appToken === 'string' ? args.appToken : undefined,
+      });
+      return { bridge };
+    }
+
+    case 'workforce_update_bridge': {
+      const bridge = engine.bridges.updateBridge(String(args.bridgeId), {
+        enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+        botId: typeof args.botId === 'string' ? args.botId : undefined,
+        name: typeof args.name === 'string' ? args.name : undefined,
+        externalSenderPolicy:
+          args.externalSenderPolicy === 'guardrail_p50' || args.externalSenderPolicy === 'deny'
+            ? args.externalSenderPolicy
+            : undefined,
+      });
+      return { bridge };
+    }
+
+    case 'workforce_remove_bridge':
+      return { removed: engine.bridges.deleteBridge(String(args.bridgeId)) };
 
     default:
       throw new Error(`UNKNOWN_MCP_TOOL: ${name}`);
