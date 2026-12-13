@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforce-computer-supervisor';
+import { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
+import { EnterpriseIdentityManager } from '@grantbound/workforce-identity';
 import { ModelRouter, type RouterMessage, type RouterToolSpec } from '@grantbound/workforce-model-router';
 import {
   decryptBackupPayload,
@@ -11,12 +14,14 @@ import {
 import { GrantboundKernel } from './kernel.js';
 import { KillSwitchController, type KillResult } from './kill-switch.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
+import { RoutineScheduler } from './routines.js';
 import { BotWorkspaceSandbox } from './sandbox.js';
 import { WorkforceStore, type WorkforceBackupSnapshot } from './store.js';
 import type {
   BotProfile,
   BotShare,
   Channel,
+  ChannelGuardrailState,
   ChannelMessage,
   CredentialKind,
   InitiatorKind,
@@ -32,6 +37,9 @@ export interface WorkforceEngineOptions {
   orgId?: string;
   confirmationKey?: string;
   assertionSigningKey?: string;
+  masterKey?: string;
+  scimBearerToken?: string;
+  sandboxDriver?: SandboxDriverKind;
   modelRouter?: ModelRouter;
   realtime?: RealtimeBus;
 }
@@ -47,21 +55,25 @@ export interface SendMessageResult {
  * Main Grantbound Workforce Engine orchestrating:
  * - @grantbound/core security kernel & Priority-50 external-input guardrails
  * - Embedded SQLite store (16GB Mac mini M4 single-node ready)
+ * - Per-bot isolated ComputerSupervisor + egress proxy & Take Control lock
+ * - Enterprise Connectors, KMS/Vault secret broker & OIDC/SAML/SCIM 2.0 Identity
+ * - Proactive RoutineScheduler & typed multi-bot handoffs
  * - Multiplayer shared bots, 1:1 shared chats, and multi-bot group channels
- * - Hard out-of-band Kill Switch & cost/loop circuit breakers
- * - Memory hygiene (review queue + TTL) & encrypted backup/restore
+ * - Hard out-of-band Kill Switch, durable checkpoints & encrypted backup/restore
  */
 export class WorkforceEngine {
   readonly orgId: string;
   readonly store: WorkforceStore;
   readonly sandbox: BotWorkspaceSandbox;
+  readonly supervisor: ComputerSupervisor;
+  readonly connectors: ConnectorRegistry;
+  readonly vault: KmsSecretBroker;
+  readonly identity: EnterpriseIdentityManager;
   readonly kernel: GrantboundKernel;
   readonly modelRouter: ModelRouter;
   readonly killSwitch: KillSwitchController;
   readonly realtime: RealtimeBus;
-
-  /** Tracks whether a channel's active session has been exposed to untrusted external content. */
-  private readonly channelGuardrailState = new Map<string, { armed: boolean; triggerUri?: string }>();
+  readonly routines: RoutineScheduler;
 
   constructor(options: WorkforceEngineOptions) {
     this.orgId = options.orgId ?? 'default';
@@ -69,18 +81,66 @@ export class WorkforceEngine {
     const wsDbPath = isMemory ? ':memory:' : join(options.dataDir, 'workspace.db');
     const gbDbPath = isMemory ? ':memory:' : join(options.dataDir, 'grantbound.db');
     const sandboxDir = isMemory ? `/tmp/gb-ws-sandbox-${randomUUID()}` : join(options.dataDir, 'sandboxes');
+    const masterKey = options.masterKey ?? options.assertionSigningKey ?? 'grantbound-workforce-local-master-key';
 
     this.store = new WorkforceStore(wsDbPath);
-    this.sandbox = new BotWorkspaceSandbox(sandboxDir);
+    this.sandbox = new BotWorkspaceSandbox(sandboxDir, {
+      onSave: (cp) =>
+        this.store.saveCheckpoint({
+          id: cp.id,
+          orgId: this.orgId,
+          botId: cp.botId,
+          scopeKey: cp.scopeKey,
+          relPath: cp.relPath,
+          existedBefore: cp.existedBefore,
+          previousContent: cp.previousContent,
+          trashedPath: cp.trashedPath,
+          revertedAt: cp.revertedAt,
+          createdAt: cp.createdAt,
+        }),
+      onLoad: (checkpointId) => {
+        const saved = this.store.getCheckpoint(checkpointId);
+        if (!saved) return undefined;
+        return {
+          id: saved.id,
+          sandboxKey: `${saved.botId}:${saved.scopeKey}`,
+          botId: saved.botId,
+          scopeKey: saved.scopeKey,
+          relPath: saved.relPath,
+          existedBefore: saved.existedBefore,
+          previousContent: saved.previousContent,
+          trashedPath: saved.trashedPath,
+          revertedAt: saved.revertedAt,
+          createdAt: saved.createdAt,
+        };
+      },
+      onReverted: (checkpointId, revertedAt) => this.store.markCheckpointReverted(checkpointId, revertedAt),
+    });
+
+    this.supervisor = new ComputerSupervisor({
+      masterKey,
+      driver: options.sandboxDriver ?? (process.platform === 'darwin' ? 'apple-virt-arm64' : 'gvisor-docker'),
+    });
+    this.connectors = new ConnectorRegistry();
+    this.vault = new KmsSecretBroker({ provider: 'local-aes256', keyId: 'workforce-local-cmek-v1', masterKey });
+    this.identity = new EnterpriseIdentityManager({
+      masterKey,
+      scimBearerToken: options.scimBearerToken ?? process.env.GRANTBOUND_SCIM_TOKEN ?? 'gb-scim-dev-token',
+    });
+
     this.kernel = new GrantboundKernel({
       grantboundDbPath: gbDbPath,
       confirmationKey: options.confirmationKey,
       assertionSigningKey: options.assertionSigningKey,
       sandbox: this.sandbox,
+      supervisor: this.supervisor,
+      connectors: this.connectors,
+      vault: this.vault,
     });
     this.modelRouter = options.modelRouter ?? new ModelRouter();
     this.killSwitch = new KillSwitchController();
     this.realtime = options.realtime ?? new InProcessRealtimeBus();
+    this.routines = new RoutineScheduler(this);
 
     // Re-install Grantbound policies for any persisted bots on boot
     for (const bot of this.store.listBots(this.orgId)) {
@@ -92,8 +152,26 @@ export class WorkforceEngine {
   }
 
   close(): void {
+    this.routines.stop();
     this.kernel.close();
     this.store.close();
+  }
+
+  getChannelGuardrail(channelId: string): ChannelGuardrailState | undefined {
+    return this.store.getChannelGuardrail(channelId);
+  }
+
+  armChannelGuardrail(channelId: string, triggerUri: string): ChannelGuardrailState {
+    const state: ChannelGuardrailState = {
+      channelId,
+      orgId: this.orgId,
+      armed: true,
+      triggerUri,
+      armedAt: new Date().toISOString(),
+    };
+    this.store.setChannelGuardrail(state);
+    this.realtime.publish(channelId, 'guardrail_armed', { channelId, triggerUri });
+    return state;
   }
 
   // --- Users ---
@@ -121,6 +199,7 @@ export class WorkforceEngine {
     ownerUserId: string;
     rolePrompt: string;
     egressPolicy?: BotProfile['egressPolicy'];
+    egressAllowlist?: string[];
     allowedCapabilities?: string[];
     dailyBudgetUsd?: number;
     dailyBudgetTokens?: number;
@@ -136,7 +215,18 @@ export class WorkforceEngine {
       rolePrompt: input.rolePrompt,
       modelEndpointId: input.modelEndpointId,
       egressPolicy: input.egressPolicy ?? 'allowlist_only',
-      allowedCapabilities: input.allowedCapabilities ?? ['workspace_read', 'workspace_write', 'workspace_delete', 'external_inbox_read', 'mail_send'],
+      egressAllowlist: input.egressAllowlist ?? ['*.salesforce.com', 'api.github.com', 'docs.grantbound.com'],
+      allowedCapabilities: input.allowedCapabilities ?? [
+        'workspace_read',
+        'workspace_write',
+        'workspace_delete',
+        'external_inbox_read',
+        'mail_send',
+        'computer_navigate',
+        'computer_shell',
+        'connector_search_tools',
+        'connector_invoke',
+      ],
       dailyBudgetUsd: input.dailyBudgetUsd ?? 5.0,
       dailyBudgetTokens: input.dailyBudgetTokens ?? 500_000,
       frozen: false,
@@ -296,7 +386,7 @@ export class WorkforceEngine {
       if (runResult.pendingApproval) pendingApprovals.push(runResult.pendingApproval);
     }
 
-    const guardrailArmed = this.channelGuardrailState.get(channel.id)?.armed ?? false;
+    const guardrailArmed = this.store.getChannelGuardrail(channel.id)?.armed ?? false;
     return { userMessage, botReplies, pendingApprovals, guardrailArmed };
   }
 
@@ -339,7 +429,7 @@ export class WorkforceEngine {
     try {
       this.realtime.publish(channel.id, 'run_started', { runId, botId: bot.id, actorUserId: actor.id });
 
-      const currentGuard = this.channelGuardrailState.get(channel.id);
+      const currentGuard = this.store.getChannelGuardrail(channel.id);
       let assertion: SignedRunAssertion = this.kernel.signRunAssertion({
         runId,
         orgId: this.orgId,
@@ -403,6 +493,15 @@ export class WorkforceEngine {
 
       // Per-(User, Bot) sandbox scope prevents shared personal browser/file leakage across users
       const sandboxScope = channel.kind === 'direct' ? `user_${actor.id}` : `channel_${channel.id}`;
+      this.supervisor.ensure({
+        orgId: this.orgId,
+        botId: bot.id,
+        scopeKey: sandboxScope,
+        egressPolicy: {
+          mode: bot.egressPolicy,
+          allowlistHosts: bot.egressAllowlist ?? [],
+        },
+      });
 
       if (turn.toolCalls.length > 0) {
         const tc = turn.toolCalls[0]!;
@@ -507,18 +606,26 @@ export class WorkforceEngine {
               signal: controller.signal,
             });
 
-            // Check if reading untrusted external content -> arm Priority-50 External-Input Guardrail
+            // Check if reading untrusted external content -> arm Priority-50 External-Input Guardrail (persisted!)
             const capMeta = this.kernel.gb.getResource(tc.name)?.metadata;
             if (capMeta?.trust === 'untrusted') {
-              const triggerUri = `external://${tc.name}/${String(tc.arguments.messageId ?? 'unknown')}`;
-              this.channelGuardrailState.set(channel.id, { armed: true, triggerUri });
+              const triggerUri =
+                tc.name === 'computer_navigate'
+                  ? String(tc.arguments.url ?? 'external://browser')
+                  : `external://${tc.name}/${String(tc.arguments.messageId ?? 'unknown')}`;
+              this.armChannelGuardrail(channel.id, triggerUri);
               assertion = this.kernel.signRunAssertion({
                 ...assertion,
                 externalInputGuardrail: true,
                 guardrailTriggerUri: triggerUri,
               });
-              this.realtime.publish(channel.id, 'guardrail_armed', { channelId: channel.id, triggerUri });
             }
+
+            const resultObj =
+              receipt.resultSummary && typeof receipt.resultSummary === 'object'
+                ? (receipt.resultSummary as Record<string, unknown>)
+                : undefined;
+            const checkpointId = typeof resultObj?.checkpointId === 'string' ? resultObj.checkpointId : undefined;
 
             this.store.appendAuditEvent({
               orgId: this.orgId,
@@ -531,8 +638,13 @@ export class WorkforceEngine {
               capability: tc.name,
               decision: 'allowed',
               receiptId: receipt.id,
+              checkpointId,
               summary: `Executed ${tc.name} (receipt ${receipt.id})`,
             });
+
+            if (tc.name.startsWith('computer_')) {
+              this.realtime.publish(channel.id, 'computer_updated', { botId: bot.id, scopeKey: sandboxScope });
+            }
 
             const followUp = await this.modelRouter.complete({
               scopeKey: `${this.orgId}:${bot.id}`,
@@ -631,14 +743,23 @@ export class WorkforceEngine {
     if (!bot || !channel || !requester) throw new Error('APPROVAL_CONTEXT_MISSING');
 
     const sandboxScope = channel.kind === 'direct' ? `user_${requester.id}` : `channel_${channel.id}`;
+    this.supervisor.ensure({
+      orgId: this.orgId,
+      botId: bot.id,
+      scopeKey: sandboxScope,
+      egressPolicy: { mode: bot.egressPolicy, allowlistHosts: bot.egressAllowlist ?? [] },
+    });
+
     const receipt = await this.kernel.gb.execute({
       subject: this.kernel.botSubject(bot, requester),
       capability: ap.capability,
       input: ap.input,
       purpose: 'human_confirmed_action',
       context: {
+        orgId: this.orgId,
         channel: channel.id,
         botId: bot.id,
+        actorUserId: requester.id,
         sandboxScope,
         externalInputGuardrail: ap.guardrailTriggered,
       },
@@ -654,6 +775,12 @@ export class WorkforceEngine {
     ap.resolvedAt = new Date().toISOString();
     this.store.savePendingApproval(ap);
 
+    const resultObj =
+      receipt.resultSummary && typeof receipt.resultSummary === 'object'
+        ? (receipt.resultSummary as Record<string, unknown>)
+        : undefined;
+    const checkpointId = typeof resultObj?.checkpointId === 'string' ? resultObj.checkpointId : undefined;
+
     this.store.appendAuditEvent({
       orgId: this.orgId,
       channelId: ap.channelId,
@@ -665,6 +792,7 @@ export class WorkforceEngine {
       capability: ap.capability,
       decision: 'approved',
       receiptId: receipt.id,
+      checkpointId,
       summary: `Human (${approver.displayName}) confirmed & executed ${ap.capability}`,
     });
     this.realtime.publish(ap.channelId, 'approval_resolved', {
@@ -673,6 +801,70 @@ export class WorkforceEngine {
       receiptId: receipt.id,
     });
     return { status: 'approved', receiptId: receipt.id, result: receipt.resultSummary };
+  }
+
+  // --- Durable Checkpoint Revert ---
+  revertCheckpoint(checkpointId: string, actorUserId: string): { restored: boolean; relPath: string; botId: string } {
+    const saved = this.store.getCheckpoint(checkpointId);
+    if (!saved) throw new Error(`CHECKPOINT_NOT_FOUND: ${checkpointId}`);
+    const res = this.sandbox.revertCheckpoint(saved.botId, saved.scopeKey, checkpointId);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: saved.botId,
+      actorId: actorUserId,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'checkpoint.revert',
+      decision: 'reversed',
+      checkpointId,
+      summary: `Reverted checkpoint ${checkpointId} (${res.relPath})`,
+    });
+    this.realtime.publish('*', 'checkpoint_reverted', { checkpointId, relPath: res.relPath, botId: saved.botId });
+    return { ...res, botId: saved.botId };
+  }
+
+  // --- Isolated Computer Handover ("Take Control") ---
+  takeComputerControl(botId: string, scopeKey: string, userId: string) {
+    const bot = this.store.getBot(botId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+    this.supervisor.ensure({
+      orgId: this.orgId,
+      botId,
+      scopeKey,
+      egressPolicy: { mode: bot.egressPolicy, allowlistHosts: bot.egressAllowlist ?? [] },
+    });
+    const record = this.supervisor.takeControl(this.orgId, botId, scopeKey, userId);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId,
+      actorId: userId,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'computer.control_taken',
+      decision: 'allowed',
+      summary: `Human (${userId}) took live control of isolated computer ${record.computerId}`,
+    });
+    this.realtime.publish('*', 'computer_updated', { computer: record });
+    return record;
+  }
+
+  releaseComputerControl(botId: string, scopeKey: string, userId: string) {
+    const record = this.supervisor.releaseControl(this.orgId, botId, scopeKey, userId);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId,
+      actorId: userId,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'computer.control_released',
+      decision: 'allowed',
+      summary: `Human (${userId}) released control of isolated computer ${record.computerId}`,
+    });
+    this.realtime.publish('*', 'computer_updated', { computer: record });
+    return record;
   }
 
   // --- Memory Hygiene (Review Queue + TTL) ---
@@ -718,10 +910,14 @@ export class WorkforceEngine {
     return mem;
   }
 
-  // --- Hard Out-of-Band Kill Switch ---
+  // --- Hard Out-of-Band Kill Switch (Bot & Org) ---
   async killBot(botId: string, actorUserId: string): Promise<KillResult> {
     this.store.setBotFrozen(botId, true);
     const result = await this.killSwitch.killBot(botId, (gid) => this.kernel.revokeGrant(gid));
+    const stoppedComputers = this.supervisor.stopAllForBot(this.orgId, botId);
+    for (const r of this.routines.listRoutines()) {
+      if (r.botId === botId) this.routines.setEnabled(r.id, false);
+    }
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId,
@@ -731,9 +927,9 @@ export class WorkforceEngine {
       guardrailTriggered: false,
       capability: 'system.kill_switch',
       decision: 'killed',
-      summary: `Out-of-band Kill Switch froze bot ${botId} (${result.abortedRunIds.length} active runs aborted)`,
+      summary: `Out-of-band Kill Switch froze bot ${botId} (${result.abortedRunIds.length} runs aborted, ${stoppedComputers.length} computers stopped)`,
     });
-    this.realtime.publish('*', 'run_killed', { ...result });
+    this.realtime.publish('*', 'run_killed', { ...result, stoppedComputers });
     return result;
   }
 
@@ -751,6 +947,62 @@ export class WorkforceEngine {
       decision: 'allowed',
       summary: `Resumed bot ${botId}`,
     });
+  }
+
+  async killOrg(actorUserId: string): Promise<KillResult> {
+    const result = await this.killSwitch.killOrg(this.orgId, (gid) => this.kernel.revokeGrant(gid));
+    for (const bot of this.store.listBots(this.orgId)) {
+      this.store.setBotFrozen(bot.id, true);
+      this.supervisor.stopAllForBot(this.orgId, bot.id);
+    }
+    for (const r of this.routines.listRoutines()) {
+      this.routines.setEnabled(r.id, false);
+    }
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      actorId: actorUserId,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'system.kill_switch.org',
+      decision: 'killed',
+      summary: `Org-wide Kill Switch froze all bots in ${this.orgId} (${result.abortedRunIds.length} runs aborted)`,
+    });
+    this.realtime.publish('*', 'run_killed', { ...result });
+    return result;
+  }
+
+  // --- SCIM 2.0 Instant Offboarding ---
+  async deactivateUserScim(bearerToken: string, userId: string): Promise<{ deactivated: boolean; userId: string }> {
+    const res = await this.identity.deactivateScimUser(bearerToken, userId, {
+      onRevokeSessions: () => {
+        const u = this.store.getUser(userId);
+        if (u) this.store.upsertUser({ ...u, active: false });
+      },
+      onRevokeConnectorTokens: (uid) => {
+        this.connectors.revokeAllUserConnections(uid);
+      },
+      onStopUserBotComputers: (uid) => {
+        this.supervisor.stopAllForScope(this.orgId, `user_${uid}`);
+        for (const bot of this.store.listBots(this.orgId)) {
+          if (bot.ownerUserId === uid && bot.kind === 'personal') {
+            this.store.setBotFrozen(bot.id, true);
+            this.supervisor.stopAllForBot(this.orgId, bot.id);
+          }
+        }
+      },
+    });
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      actorId: 'scim_directory',
+      initiatorKind: 'directory_scim',
+      credentialKind: 'scim',
+      guardrailTriggered: false,
+      capability: 'identity.scim.deprovision',
+      decision: 'killed',
+      summary: `SCIM 2.0 instant offboarding deactivated ${userId}, revoked OAuth tokens, and stopped personal bot computers`,
+    });
+    return res;
   }
 
   // --- Encrypted Backup & Portable `.gb-bot.yaml` ---

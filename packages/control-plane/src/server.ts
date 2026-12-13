@@ -1,8 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
+import { executeTypedBotHandoff } from './handoff.js';
 import type { WorkforceEngine } from './runtime.js';
-import { exportAuditCsv, toOcsfEvent } from './siem.js';
+import { exportAuditCsv, toCefLine, toOcsfEvent } from './siem.js';
+import type { InitiatorKind } from './types.js';
 
 export interface WorkforceServerOptions {
   engine: WorkforceEngine;
@@ -16,6 +18,7 @@ const MIME_TYPES: Record<string, string> = {
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -24,6 +27,7 @@ const MIME_TYPES: Record<string, string> = {
 export function createWorkforceServer(options: WorkforceServerOptions): Server {
   const { engine } = options;
   const staticRoot = options.staticDir ? resolve(options.staticDir) : undefined;
+  const pushSubscriptions = new Map<string, Record<string, unknown>>();
 
   return createServer(async (req, res) => {
     try {
@@ -33,7 +37,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
       // Localhost / private CORS for dev Vite UI
       res.setHeader('Access-Control-Allow-Origin', req.headers.origin ?? '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Actor-User-Id, Idempotency-Key');
       if (method === 'OPTIONS') {
         res.writeHead(204);
@@ -45,10 +49,38 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, {
           ok: true,
           orgId: engine.orgId,
-          profile: 'single-node-sqlite',
+          profile: process.env.DATABASE_URL ? 'postgres-enterprise' : 'single-node-sqlite',
           telemetry: 'disabled',
           auditChain: engine.store.verifyAuditChain(engine.orgId),
         });
+      }
+
+      // SCIM 2.0 Directory Provisioning & Instant Offboarding
+      if (pathname === '/scim/v2/Users' && method === 'POST') {
+        const bearer = extractBearer(req);
+        const body = await readJson(req);
+        const scimUser = engine.identity.provisionScimUser(bearer, {
+          id: String(body.id ?? `usr_${Date.now()}`),
+          externalId: body.externalId ? String(body.externalId) : undefined,
+          userName: String(body.userName),
+          displayName: String(body.displayName ?? body.userName),
+          active: body.active !== false,
+          groups: Array.isArray(body.groups) ? (body.groups as string[]) : ['all-employees'],
+        });
+        engine.createUser({
+          id: scimUser.id,
+          email: scimUser.userName,
+          displayName: scimUser.displayName,
+          groups: scimUser.groups,
+        });
+        return sendJson(res, 201, scimUser);
+      }
+
+      const scimUserMatch = pathname.match(/^\/scim\/v2\/Users\/([^/]+)$/);
+      if (scimUserMatch && (method === 'DELETE' || method === 'PATCH')) {
+        const bearer = extractBearer(req);
+        const result = await engine.deactivateUserScim(bearer, scimUserMatch[1]!);
+        return sendJson(res, 200, result);
       }
 
       const orgPrefix = `/api/v1/orgs/${engine.orgId}`;
@@ -72,7 +104,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
 
-      // Aggregated workspace state for UI bootstrap
+      // Aggregated workspace & governance state for UI bootstrap
       if (pathname === `${orgPrefix}/state` && method === 'GET') {
         const actorUserId = String(req.headers['x-actor-user-id'] ?? url.searchParams.get('userId') ?? '');
         const users = engine.store.listUsers(engine.orgId);
@@ -80,9 +112,20 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const bots = engine.store.listBots(engine.orgId);
         const channels = activeUser ? engine.store.listChannelsForUser(engine.orgId, activeUser.id) : [];
         const approvals = engine.store.listPendingApprovals(engine.orgId);
-        const auditEvents = engine.store.listAuditEvents(engine.orgId, 60);
+        const auditEvents = engine.store.listAuditEvents(engine.orgId, 100);
         const memories = engine.store.listMemories(engine.orgId);
         const shares = engine.store.listBotShares(engine.orgId);
+        const computers = engine.supervisor.listSnapshots(engine.orgId);
+        const routines = engine.routines.listRoutines();
+        const checkpoints = engine.store.listCheckpoints(engine.orgId, 50);
+        const channelGuardrails = engine.store.listChannelGuardrails(engine.orgId);
+        const policyMatrix = engine.kernel.getPolicyMatrix(bots);
+        const connectors = engine.connectors.listConnectors().map((c) => ({
+          ...c,
+          accessByBot: Object.fromEntries(
+            bots.map((b) => [b.id, activeUser ? engine.connectors.resolveAccessState(activeUser.id, b.id, c.id) : 'not_granted']),
+          ),
+        }));
         return sendJson(res, 200, {
           orgId: engine.orgId,
           activeUser,
@@ -94,8 +137,19 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           memories,
           auditEvents,
           auditChain: engine.store.verifyAuditChain(engine.orgId),
+          computers,
+          routines,
+          checkpoints,
+          channelGuardrails,
+          policyMatrix,
+          connectors,
+          accessRequests: engine.connectors.listAccessRequests(engine.orgId),
+          secrets: engine.vault.listMetadata(engine.orgId),
+          idpProviders: engine.identity.listProviders(engine.orgId),
           modelEndpoints: engine.modelRouter.listEndpoints(),
+          dlpStats: engine.modelRouter.getDlpStats(),
           usage: engine.modelRouter.circuitBreaker.snapshot(),
+          pushSubscribersCount: pushSubscriptions.size,
         });
       }
 
@@ -108,9 +162,24 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           ownerUserId: String(body.ownerUserId),
           rolePrompt: String(body.rolePrompt ?? 'You are a helpful enterprise AI coworker.'),
           egressPolicy: (body.egressPolicy as 'deny_all' | 'allowlist_only' | 'internal_only') ?? 'allowlist_only',
+          egressAllowlist: Array.isArray(body.egressAllowlist) ? (body.egressAllowlist as string[]) : undefined,
           allowedCapabilities: Array.isArray(body.allowedCapabilities) ? (body.allowedCapabilities as string[]) : undefined,
           dailyBudgetUsd: body.dailyBudgetUsd ? Number(body.dailyBudgetUsd) : undefined,
         });
+        return sendJson(res, 201, { bot });
+      }
+
+      // Portable .gb-bot.yaml Export & Import
+      const yamlMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/yaml$`));
+      if (yamlMatch && method === 'GET') {
+        const yaml = engine.exportBotYaml(yamlMatch[1]!);
+        res.writeHead(200, { 'Content-Type': 'application/x-yaml; charset=utf-8' });
+        res.end(yaml);
+        return;
+      }
+      if (pathname === `${orgPrefix}/bots/import-yaml` && method === 'POST') {
+        const body = await readJson(req);
+        const bot = engine.importBotYaml(String(body.yaml), String(body.ownerUserId));
         return sendJson(res, 201, { bot });
       }
 
@@ -127,7 +196,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 201, { share });
       }
 
-      // Kill Switch & Resume
+      // Kill Switch & Resume (Bot & Org)
       const killMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/kill$`));
       if (killMatch && method === 'POST') {
         const body = await readJson(req);
@@ -139,6 +208,146 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const body = await readJson(req);
         engine.unfreezeBot(resumeMatch[1]!, String(body.actorUserId ?? 'admin'));
         return sendJson(res, 200, { resumed: true, botId: resumeMatch[1] });
+      }
+      if (pathname === `${orgPrefix}/kill-org` && method === 'POST') {
+        const body = await readJson(req);
+        const result = await engine.killOrg(String(body.actorUserId ?? 'admin'));
+        return sendJson(res, 200, result);
+      }
+
+      // Isolated Bot Computer Controls ("Take Control", Navigate, Shell)
+      const takeCtrlMatch = pathname.match(new RegExp(`^${orgPrefix}/computers/([^/]+)/take-control$`));
+      if (takeCtrlMatch && method === 'POST') {
+        const body = await readJson(req);
+        const computer = engine.takeComputerControl(
+          takeCtrlMatch[1]!,
+          String(body.scopeKey),
+          String(body.userId),
+        );
+        return sendJson(res, 200, { computer });
+      }
+      const relCtrlMatch = pathname.match(new RegExp(`^${orgPrefix}/computers/([^/]+)/release-control$`));
+      if (relCtrlMatch && method === 'POST') {
+        const body = await readJson(req);
+        const computer = engine.releaseComputerControl(
+          relCtrlMatch[1]!,
+          String(body.scopeKey),
+          String(body.userId),
+        );
+        return sendJson(res, 200, { computer });
+      }
+
+      // Dry-Run Policy Simulator
+      if (pathname === `${orgPrefix}/policies/simulate` && method === 'POST') {
+        const body = await readJson(req);
+        const bot = engine.store.getBot(String(body.botId));
+        const user = engine.store.getUser(String(body.actorUserId ?? 'usr_alice'));
+        if (!bot || !user) return sendProblem(res, 404, 'NOT_FOUND', 'Bot or user not found');
+        const simulation = await engine.kernel.simulatePolicy({
+          bot,
+          actorUser: user,
+          capability: String(body.capability),
+          initiatorKind: (body.initiatorKind as InitiatorKind) ?? 'person',
+          externalInputGuardrail: Boolean(body.externalInputGuardrail),
+        });
+        return sendJson(res, 200, { simulation });
+      }
+
+      // One-Click Checkpoint Revert
+      const revertMatch = pathname.match(new RegExp(`^${orgPrefix}/checkpoints/([^/]+)/revert$`));
+      if (revertMatch && method === 'POST') {
+        const body = await readJson(req);
+        const result = engine.revertCheckpoint(revertMatch[1]!, String(body.actorUserId ?? 'usr_alice'));
+        return sendJson(res, 200, result);
+      }
+
+      // Proactive Routines
+      if (pathname === `${orgPrefix}/routines` && method === 'POST') {
+        const body = await readJson(req);
+        const routine = engine.routines.registerRoutine({
+          name: String(body.name),
+          botId: String(body.botId),
+          channelId: String(body.channelId),
+          ownerUserId: String(body.ownerUserId),
+          triggerKind: (body.triggerKind as 'interval' | 'webhook') ?? 'interval',
+          intervalMs: body.intervalMs ? Number(body.intervalMs) : 3600_000,
+          prompt: String(body.prompt),
+          maxDailyUsd: body.maxDailyUsd ? Number(body.maxDailyUsd) : 2.0,
+        });
+        return sendJson(res, 201, { routine });
+      }
+      const runRoutineMatch = pathname.match(new RegExp(`^${orgPrefix}/routines/([^/]+)/run$`));
+      if (runRoutineMatch && method === 'POST') {
+        const body = await readJson(req);
+        const result = await engine.routines.fireRoutine(
+          runRoutineMatch[1]!,
+          body.webhookPayload ? String(body.webhookPayload) : undefined,
+        );
+        return sendJson(res, 200, result);
+      }
+      const toggleRoutineMatch = pathname.match(new RegExp(`^${orgPrefix}/routines/([^/]+)/toggle$`));
+      if (toggleRoutineMatch && method === 'POST') {
+        const body = await readJson(req);
+        engine.routines.setEnabled(toggleRoutineMatch[1]!, Boolean(body.enabled));
+        return sendJson(res, 200, { id: toggleRoutineMatch[1], enabled: Boolean(body.enabled) });
+      }
+
+      // Enterprise Connectors, MCP Gateway & Access Requests
+      if (pathname === `${orgPrefix}/connectors/access-requests` && method === 'POST') {
+        const body = await readJson(req);
+        const request = engine.connectors.fileAccessRequest(
+          engine.orgId,
+          String(body.userId),
+          String(body.botId),
+          String(body.connectorId),
+          String(body.reason ?? 'Workspace operational need'),
+        );
+        return sendJson(res, 201, { request });
+      }
+      const approveAccMatch = pathname.match(new RegExp(`^${orgPrefix}/connectors/access-requests/([^/]+)/approve$`));
+      if (approveAccMatch && method === 'POST') {
+        const request = engine.connectors.approveAccessRequest(approveAccMatch[1]!);
+        return sendJson(res, 200, { request });
+      }
+      if (pathname === `${orgPrefix}/connectors/connect` && method === 'POST') {
+        const body = await readJson(req);
+        engine.connectors.connectUserOAuth(String(body.userId), String(body.connectorId));
+        return sendJson(res, 200, { connected: true });
+      }
+      if (pathname === `${orgPrefix}/connectors/mcp` && method === 'POST') {
+        const body = await readJson(req);
+        const connector = engine.connectors.registerCustomMcpServer({
+          id: String(body.id),
+          name: String(body.name),
+          url: String(body.url),
+          tools: Array.isArray(body.tools) ? (body.tools as Array<{ name: string; description: string; effect: 'read' | 'write' }>) : [],
+        });
+        return sendJson(res, 201, { connector });
+      }
+
+      // Typed Multi-Bot Handoff
+      if (pathname === `${orgPrefix}/handoff` && method === 'POST') {
+        const body = await readJson(req);
+        const result = await executeTypedBotHandoff(engine, {
+          channelId: String(body.channelId),
+          fromBotId: String(body.fromBotId),
+          targetBotId: String(body.targetBotId),
+          actorUserId: String(body.actorUserId),
+          objective: String(body.objective),
+          constraints: Array.isArray(body.constraints) ? (body.constraints as string[]) : [],
+          expectedOutput: String(body.expectedOutput ?? 'Summary'),
+          currentDepth: body.currentDepth ? Number(body.currentDepth) : 0,
+          externalInputGuardrail: Boolean(body.externalInputGuardrail),
+        });
+        return sendJson(res, 200, result);
+      }
+
+      // Mobile PWA Web Push Subscription
+      if (pathname === `${orgPrefix}/push/subscribe` && method === 'POST') {
+        const body = await readJson(req);
+        const uid = String(body.userId ?? 'default');
+        pushSubscriptions.set(uid, body);
+        return sendJson(res, 201, { subscribed: true, userId: uid });
       }
 
       // Channels
@@ -193,7 +402,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { memory });
       }
 
-      // SIEM & Audit Export (Formula-safe CSV & OCSF JSONL)
+      // SIEM & Audit Export (Formula-safe CSV, OCSF JSONL, CEF)
       if (pathname === `${orgPrefix}/audit/export.csv` && method === 'GET') {
         const events = engine.store.listAuditEvents(engine.orgId, 5000);
         res.writeHead(200, {
@@ -208,6 +417,13 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const ndjson = events.map((e) => JSON.stringify(toOcsfEvent(e))).join('\n') + '\n';
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
         res.end(ndjson);
+        return;
+      }
+      if (pathname === `${orgPrefix}/audit/export.cef` && method === 'GET') {
+        const events = engine.store.listAuditEvents(engine.orgId, 5000);
+        const cef = events.map((e) => toCefLine(e)).join('\n') + '\n';
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(cef);
         return;
       }
 
@@ -236,6 +452,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       sendProblem(res, status, 'REQUEST_ERROR', msg);
     }
   });
+}
+
+function extractBearer(req: IncomingMessage): string {
+  const auth = req.headers.authorization ?? '';
+  return auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

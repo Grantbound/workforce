@@ -307,7 +307,7 @@ test('SIEM OCSF/CEF exporters and CSV formula-injection sanitizer protect audit 
     assert.equal(ocsf.severity_id, 3);
 
     const cef = toCefLine(ev);
-    assert.match(cef, /^CEF:0\|Grantbound\|Workspace\|1\.0\|mail_send\|denied\|6\|/);
+    assert.match(cef, /^CEF:0\|Grantbound\|Workforce\|1\.0\|mail_send\|denied\|6\|/);
 
     const csv = exportAuditCsv([ev]);
     assert.match(csv, /'=HYPERLINK/);

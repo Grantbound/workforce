@@ -157,6 +157,18 @@ export class ComputerSupervisor {
     return stopped;
   }
 
+  stopAllForScope(orgId: string, scopeKey: string): string[] {
+    const stopped: string[] = [];
+    for (const entry of this.computers.values()) {
+      if (entry.record.orgId === orgId && entry.record.scopeKey === scopeKey) {
+        entry.record.status = 'stopped';
+        entry.record.controlledByUserId = undefined;
+        stopped.push(entry.record.computerId);
+      }
+    }
+    return stopped;
+  }
+
   /**
    * Auto-suspends idle computers (crucial for 16GB Mac mini M4 unified memory budget).
    */
@@ -179,5 +191,26 @@ export class ComputerSupervisor {
     return [...this.computers.values()]
       .map((e) => e.record)
       .filter((r) => !orgId || r.orgId === orgId);
+  }
+
+  listSnapshots(orgId?: string): Array<
+    BotComputerRecord & {
+      page: ReturnType<ComputerAgentRuntime['getPageState']>;
+      terminal: ReturnType<ComputerAgentRuntime['getTerminalHistory']>;
+      activity: ReturnType<ComputerAgentRuntime['getActivityLog']>;
+    }
+  > {
+    const out = [];
+    for (const entry of this.computers.values()) {
+      if (orgId && entry.record.orgId !== orgId) continue;
+      const token = this.tokenFor(entry.record.orgId, entry.record.botId, entry.record.scopeKey);
+      out.push({
+        ...entry.record,
+        page: entry.runtime.getPageState(token),
+        terminal: entry.runtime.getTerminalHistory(token),
+        activity: entry.runtime.getActivityLog(token),
+      });
+    }
+    return out;
   }
 }

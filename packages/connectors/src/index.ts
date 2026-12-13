@@ -214,6 +214,17 @@ export class ConnectorRegistry {
     return req;
   }
 
+  denyAccessRequest(requestId: string): AccessRequest {
+    const req = this.accessRequests.get(requestId);
+    if (!req) throw new Error(`ACCESS_REQUEST_NOT_FOUND: ${requestId}`);
+    req.status = 'denied';
+    return req;
+  }
+
+  listAccessRequests(orgId?: string): AccessRequest[] {
+    return [...this.accessRequests.values()].filter((r) => !orgId || r.orgId === orgId);
+  }
+
   /**
    * Dynamic Tool Narrowing (`search_tools`):
    * Ranks ONLY tools from connectors actually granted to `botId` so bots connected to 500+

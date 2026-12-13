@@ -32,6 +32,7 @@ export interface BotProfile {
   rolePrompt: string;
   modelEndpointId?: string;
   egressPolicy: 'deny_all' | 'allowlist_only' | 'internal_only';
+  egressAllowlist?: string[];
   allowedCapabilities: string[];
   dailyBudgetUsd: number;
   dailyBudgetTokens: number;
@@ -59,6 +60,14 @@ export interface Channel {
   memberUserIds: string[];
   botIds: string[];
   createdAt: string;
+}
+
+export interface ChannelGuardrailState {
+  channelId: string;
+  orgId: string;
+  armed: boolean;
+  triggerUri?: string;
+  armedAt: string;
 }
 
 export interface ChannelMessage {
@@ -138,9 +147,23 @@ export interface AuditEvent {
   capability: string;
   decision: 'allowed' | 'denied' | 'pending_approval' | 'approved' | 'killed' | 'reversed';
   receiptId?: string;
+  checkpointId?: string;
   summary: string;
   prevHash: string;
   eventHash: string;
+  createdAt: string;
+}
+
+export interface PersistedCheckpoint {
+  id: string;
+  orgId: string;
+  botId: string;
+  scopeKey: string;
+  relPath: string;
+  existedBefore: boolean;
+  previousContent?: string;
+  trashedPath?: string;
+  revertedAt?: string;
   createdAt: string;
 }
 
@@ -156,6 +179,8 @@ export interface WorkforceEvent {
     | 'approval_resolved'
     | 'guardrail_armed'
     | 'memory_proposed'
+    | 'computer_updated'
+    | 'checkpoint_reverted'
     | 'audit_logged';
   payload: Record<string, unknown>;
   at: string;

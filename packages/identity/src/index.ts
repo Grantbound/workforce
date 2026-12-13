@@ -117,6 +117,16 @@ export class EnterpriseIdentityManager {
     return timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(this.scimBearerToken, 'utf8'));
   }
 
+  listProviders(orgId?: string): Array<Omit<IdentityProviderRecord, 'encryptedSecret'> & { hasSecret: boolean }> {
+    return [...this.providers.values()]
+      .filter((p) => !orgId || p.orgId === orgId)
+      .map(({ encryptedSecret, ...rest }) => ({ ...rest, hasSecret: Boolean(encryptedSecret) }));
+  }
+
+  listScimUsers(): ScimUserResource[] {
+    return [...this.scimUsers.values()];
+  }
+
   provisionScimUser(bearerToken: string, user: ScimUserResource): ScimUserResource {
     if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
     this.deniedEmails.delete(user.userName.toLowerCase());

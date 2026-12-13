@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+  <defs>
+    <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1120" height="420" rx="16" fill="url(#bg2)"/>
+
+  <text x="36" y="42" fill="#f8fafc" font-size="19" font-weight="700">One Codebase: 16GB Mac mini M4 to Zero-Public-Internet Enterprise VPC</text>
+  <text x="36" y="62" fill="#94a3b8" font-size="12">Same @grantbound/core policy kernel, Priority-50 guardrails, and portable .gb-bot.yaml templates across both topologies</text>
+
+  <!-- Left Card: Single-Node Mac mini M4 -->
+  <rect x="36" y="84" width="508" height="304" rx="12" fill="#111c33" stroke="#38bdf8" stroke-width="1.5"/>
+  <rect x="56" y="102" width="178" height="24" rx="12" fill="#0c4a6e"/>
+  <text x="145" y="118" fill="#7dd3fc" font-size="11" font-weight="700" text-anchor="middle">HOME / TEAM SINGLE-NODE</text>
+  <text x="56" y="152" fill="#f8fafc" font-size="17" font-weight="700">16GB Mac mini M4 / Linux Box</text>
+  <text x="56" y="172" fill="#94a3b8" font-size="12">~350 MB Control Plane RAM · Zero cloud bills · Zero telemetry</text>
+
+  <rect x="56" y="190" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="70" y="213" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#38bdf8">Storage:</tspan> Embedded node:sqlite (WAL) + AES-256-GCM encrypted backups</text>
+
+  <rect x="56" y="236" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="70" y="259" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#38bdf8">Sandboxes:</tspan> Apple Virt arm64 microVMs + 10m idle auto-suspend</text>
+
+  <rect x="56" y="282" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="70" y="305" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#38bdf8">Inference:</tspan> Local Apple Silicon MLX / Ollama (Qwen2.5 / Llama 3.3)</text>
+
+  <rect x="56" y="328" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="70" y="351" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#38bdf8">Access:</tspan> launchd / systemd daemon + Tailscale Serve (.ts.net)</text>
+
+  <!-- Right Card: Enterprise VPC -->
+  <rect x="576" y="84" width="508" height="304" rx="12" fill="#111c33" stroke="#10b981" stroke-width="1.5"/>
+  <rect x="596" y="102" width="198" height="24" rx="12" fill="#064e3b"/>
+  <text x="695" y="118" fill="#6ee7b7" font-size="11" font-weight="700" text-anchor="middle">MULTI-TENANT ENTERPRISE VPC</text>
+  <text x="596" y="152" fill="#f8fafc" font-size="17" font-weight="700">AWS / GCP / Azure / Air-Gapped On-Prem</text>
+  <text x="596" y="172" fill="#94a3b8" font-size="12">Zero public IPs · Terraform + Helm · SOC 2 / ISO 27001 / HIPAA</text>
+
+  <rect x="596" y="190" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="610" y="213" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#34d399">Storage:</tspan> Aurora / Cloud SQL PG 16 + pgvector + S3 Object Lock WORM</text>
+
+  <rect x="596" y="236" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="610" y="259" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#34d399">Sandboxes:</tspan> Firecracker / Kata or GKE gVisor + default-deny NetworkPolicy</text>
+
+  <rect x="596" y="282" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="610" y="305" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#34d399">Inference:</tspan> Bedrock PrivateLink · Vertex PSC · AI Foundry · VPC vLLM</text>
+
+  <rect x="596" y="328" width="468" height="38" rx="7" fill="#1e293b"/>
+  <text x="610" y="351" fill="#e2e8f0" font-size="12"><tspan font-weight="700" fill="#34d399">IAM &amp; SIEM:</tspan> Okta/Entra OIDC/SAML + SCIM 2.0 + KMS CMEK + OCSF/CEF</text>
+</svg>
