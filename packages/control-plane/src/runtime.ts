@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforce-computer-supervisor';
@@ -151,10 +151,17 @@ export class WorkforceEngine {
       scimBearerToken: options.scimBearerToken ?? process.env.GRANTBOUND_SCIM_TOKEN ?? 'gb-scim-dev-token',
     });
 
+    const derivedConfirmationKey =
+      options.confirmationKey ??
+      createHmac('sha256', masterKey).update('grantbound:confirmation-key:v1').digest('hex');
+    const derivedAssertionSigningKey =
+      options.assertionSigningKey ??
+      createHmac('sha256', masterKey).update('grantbound:assertion-signing-key:v1').digest('hex');
+
     this.kernel = new GrantboundKernel({
       grantboundDbPath: gbDbPath,
-      confirmationKey: options.confirmationKey,
-      assertionSigningKey: options.assertionSigningKey,
+      confirmationKey: derivedConfirmationKey,
+      assertionSigningKey: derivedAssertionSigningKey,
       sandbox: this.sandbox,
       supervisor: this.supervisor,
       connectors: this.connectors,
@@ -276,6 +283,14 @@ export class WorkforceEngine {
       this.kernel.installBotPolicies(bot);
       if (bot.frozen) {
         void this.killSwitch.killBot(bot.id, (gid) => this.kernel.revokeGrant(gid));
+      }
+    }
+
+    // Migrate any pre-upgrade pending approvals whose actionToken was signed with an ephemeral key
+    for (const ap of this.store.listPendingApprovals(this.orgId, 'pending')) {
+      if (!this.kernel.verifyActionToken(ap.actionToken, ap.actorUserId, ap.requestId, ap.inputHash)) {
+        ap.actionToken = this.kernel.mintActionToken(ap.actorUserId, ap.requestId, ap.inputHash);
+        this.store.savePendingApproval(ap);
       }
     }
   }
