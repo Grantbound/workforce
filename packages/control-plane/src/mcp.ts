@@ -121,22 +121,103 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: { type: 'object', properties: { actorUserId: { type: 'string' } } },
   },
   {
+    name: 'workforce_update_bot',
+    description: 'Update a coworker name, instructions, type (personal/specialist), model, budget, web access, or allowed actions.',
+    inputSchema: {
+      type: 'object',
+      required: ['botId'],
+      properties: {
+        botId: { type: 'string' },
+        actorUserId: { type: 'string' },
+        name: { type: 'string' },
+        rolePrompt: { type: 'string' },
+        kind: { type: 'string', enum: ['personal', 'specialist'] },
+        modelEndpointId: { type: 'string' },
+        egressPolicy: { type: 'string', enum: ['allowlist_only', 'internal_only', 'deny_all'] },
+        egressAllowlist: { type: 'array', items: { type: 'string' } },
+        allowedCapabilities: { type: 'array', items: { type: 'string' } },
+        dailyBudgetUsd: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'workforce_delete_bot',
+    description: 'Delete a coworker and stop its sandboxes.',
+    inputSchema: {
+      type: 'object',
+      required: ['botId'],
+      properties: { botId: { type: 'string' }, actorUserId: { type: 'string' } },
+    },
+  },
+  {
+    name: 'workforce_share_bot',
+    description: 'Share a coworker with a specific teammate, group, or the entire workspace (org).',
+    inputSchema: {
+      type: 'object',
+      required: ['botId', 'targetType', 'targetId'],
+      properties: {
+        botId: { type: 'string' },
+        grantedByUserId: { type: 'string' },
+        targetType: { type: 'string', enum: ['user', 'group', 'org'] },
+        targetId: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'workforce_revoke_bot_share',
+    description: 'Revoke a coworker share grant.',
+    inputSchema: {
+      type: 'object',
+      required: ['shareId'],
+      properties: { shareId: { type: 'string' }, actorUserId: { type: 'string' } },
+    },
+  },
+  {
     name: 'workforce_list_channels',
     description: 'List direct and team channels.',
     inputSchema: { type: 'object', properties: { userId: { type: 'string' } } },
   },
   {
     name: 'workforce_create_channel',
-    description: 'Create a new team channel or direct channel.',
+    description: 'Create a new team channel or direct channel with chosen members, coworkers, and channel permissions.',
     inputSchema: {
       type: 'object',
       required: ['name'],
       properties: {
         name: { type: 'string' },
+        description: { type: 'string' },
         kind: { type: 'string', enum: ['group_multi_bot', 'direct'] },
         createdByUserId: { type: 'string' },
+        memberUserIds: { type: 'array', items: { type: 'string' } },
         botIds: { type: 'array', items: { type: 'string' } },
+        permissions: { type: 'object' },
       },
+    },
+  },
+  {
+    name: 'workforce_update_channel',
+    description: 'Edit a channel name, description, team members, coworkers, or channel permissions.',
+    inputSchema: {
+      type: 'object',
+      required: ['channelId'],
+      properties: {
+        channelId: { type: 'string' },
+        actorUserId: { type: 'string' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        memberUserIds: { type: 'array', items: { type: 'string' } },
+        botIds: { type: 'array', items: { type: 'string' } },
+        permissions: { type: 'object' },
+      },
+    },
+  },
+  {
+    name: 'workforce_delete_channel',
+    description: 'Delete a team channel.',
+    inputSchema: {
+      type: 'object',
+      required: ['channelId'],
+      properties: { channelId: { type: 'string' }, actorUserId: { type: 'string' } },
     },
   },
   {
@@ -583,6 +664,50 @@ export async function executeWorkforceMcpTool(
       return { resumedCount: bots.length };
     }
 
+    case 'workforce_update_bot': {
+      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const bot = engine.updateBot(String(args.botId), actorUserId, {
+        name: typeof args.name === 'string' ? args.name : undefined,
+        rolePrompt: typeof args.rolePrompt === 'string' ? args.rolePrompt : undefined,
+        kind: args.kind === 'personal' || args.kind === 'specialist' ? args.kind : undefined,
+        modelEndpointId:
+          args.modelEndpointId === null
+            ? null
+            : typeof args.modelEndpointId === 'string'
+              ? args.modelEndpointId
+              : undefined,
+        egressPolicy:
+          args.egressPolicy === 'allowlist_only' || args.egressPolicy === 'internal_only' || args.egressPolicy === 'deny_all'
+            ? args.egressPolicy
+            : undefined,
+        egressAllowlist: Array.isArray(args.egressAllowlist) ? (args.egressAllowlist as string[]) : undefined,
+        allowedCapabilities: Array.isArray(args.allowedCapabilities) ? (args.allowedCapabilities as string[]) : undefined,
+        dailyBudgetUsd: typeof args.dailyBudgetUsd === 'number' ? args.dailyBudgetUsd : undefined,
+      });
+      return { bot };
+    }
+
+    case 'workforce_delete_bot': {
+      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      return { removed: engine.deleteBot(String(args.botId), actorUserId) };
+    }
+
+    case 'workforce_share_bot': {
+      const grantedByUserId = resolveDefaultUserId(engine, args.grantedByUserId);
+      const share = engine.shareBot({
+        botId: String(args.botId),
+        grantedByUserId,
+        targetType: (args.targetType as 'user' | 'group' | 'org') ?? 'org',
+        targetId: String(args.targetId),
+      });
+      return { share };
+    }
+
+    case 'workforce_revoke_bot_share': {
+      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      return { removed: engine.revokeBotShare(String(args.shareId), actorUserId) };
+    }
+
     case 'workforce_list_channels': {
       const uid = resolveDefaultUserId(engine, args.userId);
       return { channels: engine.store.listChannelsForUser(engine.orgId, uid) };
@@ -590,18 +715,46 @@ export async function executeWorkforceMcpTool(
 
     case 'workforce_create_channel': {
       const createdByUserId = resolveDefaultUserId(engine, args.createdByUserId);
-      const users = engine.store.listUsers(engine.orgId).map((u) => u.id);
+      const memberUserIds = Array.isArray(args.memberUserIds)
+        ? (args.memberUserIds as string[])
+        : engine.store.listUsers(engine.orgId).map((u) => u.id);
       const bots = Array.isArray(args.botIds)
         ? (args.botIds as string[])
         : engine.store.listBots(engine.orgId).map((b) => b.id);
       const channel = engine.createChannel({
         name: String(args.name),
+        description: typeof args.description === 'string' ? args.description : undefined,
         kind: (args.kind as 'group_multi_bot' | 'direct') ?? 'group_multi_bot',
         createdByUserId,
-        memberUserIds: users.length > 0 ? users : [createdByUserId],
+        memberUserIds: memberUserIds.length > 0 ? memberUserIds : [createdByUserId],
         botIds: bots,
+        permissions:
+          args.permissions && typeof args.permissions === 'object'
+            ? (args.permissions as Record<string, unknown>)
+            : undefined,
       });
       return { channel };
+    }
+
+    case 'workforce_update_channel': {
+      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const channel = engine.updateChannel(String(args.channelId), actorUserId, {
+        name: typeof args.name === 'string' ? args.name : undefined,
+        description:
+          args.description === null ? null : typeof args.description === 'string' ? args.description : undefined,
+        memberUserIds: Array.isArray(args.memberUserIds) ? (args.memberUserIds as string[]) : undefined,
+        botIds: Array.isArray(args.botIds) ? (args.botIds as string[]) : undefined,
+        permissions:
+          args.permissions && typeof args.permissions === 'object'
+            ? (args.permissions as Record<string, unknown>)
+            : undefined,
+      });
+      return { channel };
+    }
+
+    case 'workforce_delete_channel': {
+      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      return { removed: engine.deleteChannel(String(args.channelId), actorUserId) };
     }
 
     case 'workforce_send_message': {

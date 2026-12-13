@@ -56,6 +56,23 @@ export async function executeTypedBotHandoff(
     return { allowed: false, reason: 'HANDOFF_MAX_DEPTH_EXCEEDED', inheritedGuardrail };
   }
 
+  const channel = engine.store.getChannel(req.channelId);
+  if (channel?.permissions && channel.permissions.allowBotHandoffs === false) {
+    engine.store.appendAuditEvent({
+      orgId: engine.orgId,
+      channelId: req.channelId,
+      botId: req.fromBotId,
+      actorId: req.actorUserId,
+      initiatorKind: 'handoff',
+      credentialKind: 'system',
+      guardrailTriggered: inheritedGuardrail,
+      capability: 'bot.handoff',
+      decision: 'denied',
+      summary: `Refused bot.handoff in "${channel.name}": coworker-to-coworker handoffs are disabled by channel permissions`,
+    });
+    return { allowed: false, reason: 'HANDOFF_DISABLED_IN_CHANNEL', inheritedGuardrail };
+  }
+
   const actor = engine.store.getUser(req.actorUserId);
   const fromBot = engine.store.getBot(req.fromBotId);
   const targetBot = engine.store.getBot(req.targetBotId);

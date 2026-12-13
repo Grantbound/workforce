@@ -6,7 +6,7 @@ import { executeTypedBotHandoff } from './handoff.js';
 import { handleMcpJsonRpc, type JsonRpcRequest } from './mcp.js';
 import type { WorkforceEngine } from './runtime.js';
 import { exportAuditCsv, toCefLine, toOcsfEvent } from './siem.js';
-import type { InitiatorKind } from './types.js';
+import type { ChannelPermissions, InitiatorKind } from './types.js';
 
 export interface WorkforceServerOptions {
   engine: WorkforceEngine;
@@ -258,7 +258,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 201, { bot });
       }
 
-      // Share Bot
+      // Share Bot & Revoke Share
       const shareMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/share$`));
       if (shareMatch && method === 'POST') {
         const body = await readJson(req);
@@ -269,6 +269,46 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           targetId: String(body.targetId),
         });
         return sendJson(res, 201, { share });
+      }
+      const shareRevokeMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/shares/([^/]+)$`));
+      if (shareRevokeMatch && method === 'DELETE') {
+        const actorUserId = String(url.searchParams.get('actorUserId') ?? engine.store.listUsers(engine.orgId)[0]?.id ?? '');
+        const removed = engine.revokeBotShare(decodeURIComponent(shareRevokeMatch[2]!), actorUserId);
+        return sendJson(res, 200, { removed });
+      }
+
+      // Update / Delete Bot (Coworker Settings & Permissions)
+      const botSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)$`));
+      if (botSingleMatch && method === 'PATCH') {
+        const botId = decodeURIComponent(botSingleMatch[1]!);
+        const body = await readJson(req);
+        const actorUserId = String(body.actorUserId ?? engine.store.listUsers(engine.orgId)[0]?.id ?? '');
+        const bot = engine.updateBot(botId, actorUserId, {
+          name: body.name !== undefined ? String(body.name) : undefined,
+          rolePrompt: body.rolePrompt !== undefined ? String(body.rolePrompt) : undefined,
+          kind: body.kind === 'personal' || body.kind === 'specialist' ? body.kind : undefined,
+          modelEndpointId:
+            body.modelEndpointId === null
+              ? null
+              : body.modelEndpointId !== undefined
+                ? String(body.modelEndpointId)
+                : undefined,
+          egressPolicy:
+            body.egressPolicy === 'deny_all' || body.egressPolicy === 'allowlist_only' || body.egressPolicy === 'internal_only'
+              ? body.egressPolicy
+              : undefined,
+          egressAllowlist: Array.isArray(body.egressAllowlist) ? (body.egressAllowlist as string[]) : undefined,
+          allowedCapabilities: Array.isArray(body.allowedCapabilities) ? (body.allowedCapabilities as string[]) : undefined,
+          dailyBudgetUsd: body.dailyBudgetUsd !== undefined ? Number(body.dailyBudgetUsd) : undefined,
+          dailyBudgetTokens: body.dailyBudgetTokens !== undefined ? Number(body.dailyBudgetTokens) : undefined,
+        });
+        return sendJson(res, 200, { bot });
+      }
+      if (botSingleMatch && method === 'DELETE') {
+        const botId = decodeURIComponent(botSingleMatch[1]!);
+        const actorUserId = String(url.searchParams.get('actorUserId') ?? engine.store.listUsers(engine.orgId)[0]?.id ?? '');
+        const removed = engine.deleteBot(botId, actorUserId);
+        return sendJson(res, 200, { removed });
       }
 
       // Kill Switch & Resume (Bot & Org)
@@ -625,17 +665,91 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 201, { subscribed: true, userId: uid });
       }
 
-      // Channels
+      // Enterprise SSO Identity Providers (OIDC / SAML)
+      if (pathname === `${orgPrefix}/idp` && method === 'POST') {
+        const body = await readJson(req);
+        const actorUserId = String(body.actorUserId ?? engine.store.listUsers(engine.orgId)[0]?.id ?? '');
+        const actor = engine.store.getUser(actorUserId);
+        const domains = Array.isArray(body.emailDomains)
+          ? (body.emailDomains as string[])
+          : String(body.emailDomains ?? '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+        const name = String(body.name ?? '').trim();
+        const issuerUrl = String(body.issuerUrl ?? '').trim();
+        if (!name || !issuerUrl || domains.length === 0) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'name, issuerUrl, and emailDomains are required.' });
+        }
+        const id = String(body.id ?? `idp_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`);
+        const provider = engine.identity.registerProvider({
+          id,
+          orgId: engine.orgId,
+          name,
+          protocol: body.protocol === 'saml' || body.protocol === 'saml2' ? 'saml2' : 'oidc',
+          emailDomains: domains,
+          issuerUrl,
+          clientId: body.clientId ? String(body.clientId).trim() : undefined,
+          clientSecretOrCert: body.clientSecretOrCert ? String(body.clientSecretOrCert).trim() : undefined,
+          actorIsAdmin: Boolean(actor?.roles.includes('admin')),
+        });
+        return sendJson(res, 201, { provider });
+      }
+
+      // Encrypted AES-256-GCM Workspace Backup Export
+      if (pathname === `${orgPrefix}/backup/export` && method === 'POST') {
+        const body = await readJson(req);
+        const passphrase = String(body.passphrase ?? '').trim();
+        if (passphrase.length < 8) {
+          return sendJson(res, 400, {
+            error: 'validation_error',
+            detail: 'Provide a backup passphrase of at least 8 characters.',
+          });
+        }
+        const backup = engine.createEncryptedBackup(passphrase);
+        return sendJson(res, 200, { backup });
+      }
+
+      // Channels (Create, Edit Members/Coworkers/Permissions, Delete)
       if (pathname === `${orgPrefix}/channels` && method === 'POST') {
         const body = await readJson(req);
         const channel = engine.createChannel({
           name: String(body.name),
+          description: body.description ? String(body.description) : undefined,
           kind: (body.kind as 'direct' | 'shared_bot' | 'group_multi_bot') ?? 'direct',
           createdByUserId: String(body.createdByUserId),
           memberUserIds: Array.isArray(body.memberUserIds) ? (body.memberUserIds as string[]) : [],
           botIds: Array.isArray(body.botIds) ? (body.botIds as string[]) : [],
+          permissions:
+            body.permissions && typeof body.permissions === 'object'
+              ? (body.permissions as Partial<ChannelPermissions>)
+              : undefined,
         });
         return sendJson(res, 201, { channel });
+      }
+      const channelSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)$`));
+      if (channelSingleMatch && method === 'PATCH') {
+        const chId = decodeURIComponent(channelSingleMatch[1]!);
+        const body = await readJson(req);
+        const actorUserId = String(body.actorUserId ?? engine.store.listUsers(engine.orgId)[0]?.id ?? '');
+        const channel = engine.updateChannel(chId, actorUserId, {
+          name: body.name !== undefined ? String(body.name) : undefined,
+          description:
+            body.description === null ? null : body.description !== undefined ? String(body.description) : undefined,
+          memberUserIds: Array.isArray(body.memberUserIds) ? (body.memberUserIds as string[]) : undefined,
+          botIds: Array.isArray(body.botIds) ? (body.botIds as string[]) : undefined,
+          permissions:
+            body.permissions && typeof body.permissions === 'object'
+              ? (body.permissions as Partial<ChannelPermissions>)
+              : undefined,
+        });
+        return sendJson(res, 200, { channel });
+      }
+      if (channelSingleMatch && method === 'DELETE') {
+        const chId = decodeURIComponent(channelSingleMatch[1]!);
+        const actorUserId = String(url.searchParams.get('actorUserId') ?? engine.store.listUsers(engine.orgId)[0]?.id ?? '');
+        const removed = engine.deleteChannel(chId, actorUserId);
+        return sendJson(res, 200, { removed });
       }
 
       // Channel Messages

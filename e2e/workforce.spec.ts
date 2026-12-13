@@ -201,6 +201,40 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await page.getByRole('button', { name: 'Send' }).click();
     await expect(page.locator('.message-feed')).toContainText('Hello workspace');
 
+    // 1a. Coworker Settings & Sharing Modal (update budget/permissions, share & revoke)
+    await page.getByRole('button', { name: 'Coworker Settings' }).click();
+    const cwModal = page.locator('.modal-sheet');
+    await expect(cwModal.getByRole('heading', { name: 'Coworker Settings' })).toBeVisible();
+    await cwModal.getByRole('button', { name: '+ Share' }).click();
+    await expect(cwModal.locator('strong', { hasText: 'Everyone in Workspace' })).toBeVisible();
+    await cwModal.getByRole('button', { name: 'Revoke' }).click();
+    await cwModal.getByRole('button', { name: 'Save Coworker' }).click();
+    await expect(page.locator('.modal-sheet')).toHaveCount(0);
+
+    // 1b. Create Team Channel with explicit members, coworkers, description, and permissions, then edit it!
+    await page.getByRole('button', { name: '+ New Channel' }).click();
+    const chModal = page.locator('.modal-sheet');
+    await expect(chModal.getByRole('heading', { name: 'New Team Channel' })).toBeVisible();
+    await chModal.getByPlaceholder('e.g. #ops-war-room').fill('#deal-desk');
+    await chModal.getByPlaceholder('e.g. Incident triage & deal desk').fill('Q4 deal reviews');
+    await chModal.locator('label', { hasText: 'Who Can Approve Actions' }).locator('select').selectOption('admins_only');
+    await chModal.getByRole('button', { name: 'Create Channel' }).click();
+
+    await expect(page.getByRole('heading', { name: '#deal-desk' })).toBeVisible();
+    await expect(page.getByText(/Admin approvals only/i)).toBeVisible();
+    await expect(page.getByRole('button', { name: '@ops-helper' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Channel Settings' }).click();
+    await expect(chModal.getByRole('heading', { name: 'Channel Settings' })).toBeVisible();
+    await chModal.getByPlaceholder('e.g. #ops-war-room').fill('#revenue-war-room');
+    await chModal.getByRole('button', { name: 'Save Channel Settings' }).click();
+    await expect(page.getByRole('heading', { name: '#revenue-war-room' })).toBeVisible();
+    await expect(page.locator('.sidebar .channel-btn', { hasText: '#revenue-war-room' })).toBeVisible();
+
+    // Switch back to Ops Helper direct chat for Computer verification
+    await page.locator('.sidebar .coworker-select-btn', { hasText: 'Ops Helper' }).click();
+    await expect(page.getByRole('heading', { name: 'Ops Helper' })).toBeVisible();
+
     // 1. Collapsible Coworker Computer + Screen / Terminal / Network Activity + Take Over Screen
     await page.getByRole('button', { name: 'Show Computer' }).click();
     await expect(page.locator('.computer-pane')).toBeVisible();
@@ -296,12 +330,21 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await jordanRow.getByRole('button', { name: 'Deactivate' }).click();
     await expect(jordanRow.getByText('Deactivated')).toBeVisible();
 
-    // Workspace & Security: verify encrypted keys & Emergency Controls (Pause All / Resume All)
+    // Workspace & Security: verify encrypted keys, SSO configuration, encrypted backup & Emergency Controls
     await page.getByRole('button', { name: 'Workspace & Security' }).click();
     await expect(page.getByText(/Activity Log Verified/i)).toBeVisible();
     await expect(page.getByText(/MCP Key \(linear\)/i)).toBeVisible();
     await expect(page.getByText(/Slack Bot Token/i)).toBeVisible();
     await expect(page.getByText(/Microsoft Teams Bot Secret/i)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Download Encrypted Backup' })).toBeVisible();
+
+    await page.getByRole('button', { name: '+ Configure SSO' }).click();
+    const ssoModal = page.locator('.modal-sheet');
+    await ssoModal.getByPlaceholder('e.g. Okta Workforce').fill('Okta Workforce');
+    await ssoModal.getByPlaceholder('acme.com, acme.io').fill('acme.test');
+    await ssoModal.getByPlaceholder('https://acme.okta.com/oauth2/default').fill('https://acme.okta.com/oauth2/default');
+    await ssoModal.getByRole('button', { name: 'Save SSO Provider' }).click();
+    await expect(page.getByText('Okta Workforce', { exact: true })).toBeVisible();
 
     page.once('dialog', (dialog) => dialog.accept());
     await page.getByRole('button', { name: 'Pause All Coworkers' }).click();

@@ -51,14 +51,32 @@ export interface BotShare {
   createdAt: string;
 }
 
+export type ChannelApprovalPolicy = 'any_member' | 'admins_only' | 'actor_only';
+export type ChannelMemoryPolicy = 'channel' | 'none';
+
+export interface ChannelPermissions {
+  /** Who is authorized to approve coworker actions in this channel */
+  approvalPolicy: ChannelApprovalPolicy;
+  /** Optional channel-scoped capability ceiling; empty/omitted inherits each coworker's allowed capabilities */
+  allowedCapabilities?: string[];
+  /** Whether coworkers may hand off work to other coworkers (@mentions / bot.handoff) in this channel */
+  allowBotHandoffs: boolean;
+  /** Memory isolation policy for this channel (zero personal-memory bleed) */
+  memoryScope: ChannelMemoryPolicy;
+  /** Require human approval for every mutating/write action inside this channel */
+  requireApprovalForAllWrites: boolean;
+}
+
 export interface Channel {
   id: string;
   orgId: string;
   name: string;
+  description?: string;
   kind: ChannelKind;
   createdByUserId: string;
   memberUserIds: string[];
   botIds: string[];
+  permissions?: ChannelPermissions;
   createdAt: string;
 }
 
