@@ -339,3 +339,46 @@ test('SIEM HTTP exports (CSV, OCSF, CEF) and PostgresNotifyRealtimeBus cross-rep
     engine.close();
   }
 });
+
+test('Installable Desktop & Mobile PWA manifest, Service Worker headers, offline page, and icons are served cleanly', async () => {
+  const engine = new WorkforceEngine({ dataDir: ':memory:', orgId: 'acme' });
+  const staticDir = join(process.cwd(), '../../apps/web/dist');
+  const server = createWorkforceServer({ engine, staticDir });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
+    assert.equal(manifestRes.status, 200);
+    assert.match(manifestRes.headers.get('content-type') ?? '', /application\/manifest\+json/);
+    const manifest = (await manifestRes.json()) as {
+      display: string;
+      icons: Array<{ sizes: string; purpose?: string; src: string }>;
+      shortcuts: Array<{ name: string; url: string }>;
+    };
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(manifest.icons.some((i) => i.sizes === '192x192'));
+    assert.ok(manifest.icons.some((i) => i.sizes === '512x512' && i.purpose === 'maskable'));
+    assert.ok(manifest.shortcuts.length >= 3);
+
+    const swRes = await fetch(`${baseUrl}/sw.js`);
+    assert.equal(swRes.status, 200);
+    assert.equal(swRes.headers.get('service-worker-allowed'), '/');
+    assert.match(swRes.headers.get('cache-control') ?? '', /no-cache/);
+
+    for (const asset of [
+      '/offline.html',
+      '/icons/icon.svg',
+      '/icons/icon-192.png',
+      '/icons/icon-512.png',
+      '/icons/icon-maskable-512.png',
+      '/icons/apple-touch-icon.png',
+    ]) {
+      const r = await fetch(`${baseUrl}${asset}`);
+      assert.equal(r.status, 200, `Expected 200 for ${asset}`);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    engine.close();
+  }
+});

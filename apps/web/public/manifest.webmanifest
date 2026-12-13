@@ -1,9 +1,63 @@
 {
+  "id": "/",
   "name": "Grantbound Workforce",
-  "short_name": "Grantbound",
-  "description": "Sovereign enterprise AI coworker workspace with mobile push approvals and out-of-band kill switch.",
-  "start_url": "/",
+  "short_name": "Workforce",
+  "description": "Sovereign enterprise AI coworker workspace with Priority-50 guardrails, mobile push approvals, and out-of-band kill switch.",
+  "start_url": "/?source=pwa",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#0b1120",
-  "theme_color": "#0f172a"
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "categories": ["business", "productivity", "security"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Pending Approvals",
+      "short_name": "Approvals",
+      "description": "Review HMAC-bound Priority-50 approvals and Kill Switch",
+      "url": "/?tab=mobile",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Coworker Workspace",
+      "short_name": "Workspace",
+      "description": "Open AI coworker chat and live isolated computer",
+      "url": "/?tab=workspace",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Security Control Plane",
+      "short_name": "Control Plane",
+      "description": "Inspect Policy Matrix, Dry-Run Simulator, and Audit Ledger",
+      "url": "/?tab=control-plane",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
 }

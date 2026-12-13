@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <!-- Full-bleed safe-zone maskable background -->
+  <rect width="512" height="512" fill="url(#bg)"/>
+  <path d="M256 108 L374 155 V252 C374 328 323 386 256 408 C189 386 138 328 138 252 V155 Z" fill="url(#accent)"/>
+  <text x="256" y="294" text-anchor="middle" fill="#ffffff" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="118" font-weight="800" letter-spacing="-6">GB</text>
+</svg>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import './styles.css';
+import { usePwa } from './usePwa';
 
 interface User { id: string; displayName: string; email: string; roles: string[]; groups: string[]; active: boolean; }
 interface Bot {
@@ -92,14 +93,27 @@ interface WorkspaceState {
 
 type NavTab = 'workspace' | 'control-plane' | 'routines' | 'connectors' | 'mobile';
 
+function readInitialTab(): NavTab {
+  if (typeof window === 'undefined') return 'workspace';
+  const q = new URLSearchParams(window.location.search).get('tab');
+  if (q === 'control-plane' || q === 'routines' || q === 'connectors' || q === 'mobile' || q === 'workspace') {
+    return q;
+  }
+  return 'workspace';
+}
+
 export function App() {
+  const pwa = usePwa();
   const [state, setState] = useState<WorkspaceState | null>(null);
   const [userId, setUserId] = useState<string>('usr_alice');
   const [activeChannelId, setActiveChannelId] = useState<string>('');
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState('');
-  const [tab, setTab] = useState<NavTab>('workspace');
+  const [tab, setTab] = useState<NavTab>(() => readInitialTab());
   const [computerTab, setComputerTab] = useState<'screen' | 'terminal' | 'egress'>('screen');
+  const [mobilePane, setMobilePane] = useState<'chat' | 'computer'>('chat');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [installModalOpen, setInstallModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -118,21 +132,47 @@ export function App() {
     setTimeout(() => setToast((cur) => (cur === text ? null : cur)), 3600);
   }
 
+  function selectTab(next: NavTab) {
+    setTab(next);
+    setDrawerOpen(false);
+  }
+
+  async function handleInstallClick() {
+    if (pwa.canPromptInstall) {
+      const outcome = await pwa.triggerInstall();
+      if (outcome === 'accepted') {
+        notify('Grantbound Workforce installed as an app.');
+      }
+      return;
+    }
+    setInstallModalOpen(true);
+  }
+
   async function refreshState(uid = userId) {
-    const res = await fetch(`/api/v1/orgs/default/state?userId=${encodeURIComponent(uid)}`);
-    const data = (await res.json()) as WorkspaceState;
-    setState(data);
-    setActiveChannelId((prev) => {
-      if (prev && data.channels.some((c) => c.id === prev)) return prev;
-      return data.channels[0]?.id ?? '';
-    });
+    try {
+      const res = await fetch(`/api/v1/orgs/default/state?userId=${encodeURIComponent(uid)}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as WorkspaceState;
+      setState(data);
+      setActiveChannelId((prev) => {
+        if (prev && data.channels.some((c) => c.id === prev)) return prev;
+        return data.channels[0]?.id ?? '';
+      });
+    } catch {
+      // Offline — banner will inform the user
+    }
   }
 
   async function refreshMessages(cid: string) {
     if (!cid) return;
-    const res = await fetch(`/api/v1/orgs/default/channels/${cid}/messages`);
-    const data = (await res.json()) as { messages: Message[] };
-    setMessages(data.messages);
+    try {
+      const res = await fetch(`/api/v1/orgs/default/channels/${cid}/messages`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { messages: Message[] };
+      setMessages(data.messages);
+    } catch {
+      // Offline
+    }
   }
 
   useEffect(() => {
@@ -143,8 +183,16 @@ export function App() {
     if (activeChannelId) void refreshMessages(activeChannelId);
   }, [activeChannelId]);
 
+  // Sync OS Dock / Home Screen app badge count with pending guarded approvals
+  useEffect(() => {
+    if (!state) return;
+    const count = state.approvals.filter((a) => a.status === 'pending').length;
+    pwa.syncAppBadge(count);
+  }, [state, pwa]);
+
   // Live SSE realtime stream with Last-Event-ID replay
   useEffect(() => {
+    if (!pwa.isOnline) return;
     const es = new EventSource('/api/v1/orgs/default/events?channelId=*');
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
@@ -167,7 +215,7 @@ export function App() {
       es.close();
       setSseConnected(false);
     };
-  }, [userId, activeChannelId]);
+  }, [userId, activeChannelId, pwa.isOnline]);
 
   async function send(overrideText?: string) {
     const text = (overrideText ?? draft).trim();
@@ -314,12 +362,19 @@ export function App() {
   }
 
   async function registerPush() {
+    if ('Notification' in window && Notification.permission === 'default') {
+      await Notification.requestPermission().catch(() => {});
+    }
     await fetch('/api/v1/orgs/default/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, device: 'Mobile PWA', subscribedAt: new Date().toISOString() }),
+      body: JSON.stringify({
+        userId,
+        device: pwa.isInstalled ? 'Installed PWA' : 'Web Browser',
+        subscribedAt: new Date().toISOString(),
+      }),
     });
-    notify('Mobile PWA push approval alerts enabled.');
+    notify('Push approval alerts registered for this device.');
     await refreshState(userId);
   }
 
@@ -356,16 +411,65 @@ export function App() {
 
   const checkpointById = new Map(state.checkpoints.map((c) => [c.id, c]));
 
+  const mobileBarTitle =
+    tab === 'workspace'
+      ? activeChannel?.name ?? 'Workspace'
+      : tab === 'control-plane'
+        ? 'Security Control Plane'
+        : tab === 'routines'
+          ? 'Routines & Memory'
+          : tab === 'connectors'
+            ? 'Connectors & BYOM'
+            : 'Approvals Inbox';
+
   return (
     <div className="app-shell">
-      {/* Left Navigation Sidebar */}
-      <aside className="sidebar">
+      {/* Mobile Top App Bar (visible <= 860px) */}
+      <header className="mobile-top-bar">
+        <button
+          className="mobile-menu-btn"
+          aria-label="Open Workspace Menu"
+          onClick={() => setDrawerOpen(true)}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+            <line x1="3" y1="6" x2="21" y2="6" />
+            <line x1="3" y1="12" x2="21" y2="12" />
+            <line x1="3" y1="18" x2="21" y2="18" />
+          </svg>
+        </button>
+
+        <div className="mobile-top-title">
+          <strong>{mobileBarTitle}</strong>
+          <span>{state.activeUser?.displayName} · {sseConnected ? 'Live' : 'Reconnecting'}</span>
+        </div>
+
+        {!pwa.isInstalled ? (
+          <button className="mobile-install-pill" onClick={() => void handleInstallClick()}>
+            + Install
+          </button>
+        ) : (
+          <span className="pill pill-green" style={{ fontSize: 10.5 }}>App</span>
+        )}
+      </header>
+
+      {/* Mobile Drawer Backdrop */}
+      {drawerOpen && <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} />}
+
+      {/* Left Navigation Sidebar (Desktop permanent / Mobile slide-over drawer) */}
+      <aside className={`sidebar ${drawerOpen ? 'drawer-open' : ''}`}>
         <div className="brand-row">
           <div className="brand-mark">GB</div>
           <div>
             <div className="brand-title">Grantbound Workforce</div>
             <div className="brand-sub">Sovereign · Zero Telemetry</div>
           </div>
+          <button
+            className="sidebar-close-btn"
+            aria-label="Close Menu"
+            onClick={() => setDrawerOpen(false)}
+          >
+            ✕
+          </button>
         </div>
 
         <div>
@@ -374,7 +478,7 @@ export function App() {
             aria-label="Active Principal"
             className="principal-select"
             value={userId}
-            onChange={(e) => { setUserId(e.target.value); setActiveChannelId(''); }}
+            onChange={(e) => { setUserId(e.target.value); setActiveChannelId(''); setDrawerOpen(false); }}
           >
             {state.users.map((u) => (
               <option key={u.id} value={u.id}>
@@ -386,22 +490,23 @@ export function App() {
 
         <nav className="nav-stack" aria-label="Primary Navigation">
           <div className="sidebar-label">Platform</div>
-          <button className={`nav-item ${tab === 'workspace' ? 'active' : ''}`} onClick={() => setTab('workspace')}>
+          <button className={`nav-item ${tab === 'workspace' ? 'active' : ''}`} onClick={() => selectTab('workspace')}>
             <span>Coworker Workspace</span>
             {pendingApprovals.length > 0 && <span className="nav-badge">{pendingApprovals.length}</span>}
           </button>
-          <button className={`nav-item ${tab === 'control-plane' ? 'active' : ''}`} onClick={() => setTab('control-plane')}>
+          <button className={`nav-item ${tab === 'control-plane' ? 'active' : ''}`} onClick={() => selectTab('control-plane')}>
             <span>Security Control Plane</span>
           </button>
-          <button className={`nav-item ${tab === 'routines' ? 'active' : ''}`} onClick={() => setTab('routines')}>
+          <button className={`nav-item ${tab === 'routines' ? 'active' : ''}`} onClick={() => selectTab('routines')}>
             <span>Routines &amp; Memory</span>
             {pendingMemories.length > 0 && <span className="nav-badge">{pendingMemories.length}</span>}
           </button>
-          <button className={`nav-item ${tab === 'connectors' ? 'active' : ''}`} onClick={() => setTab('connectors')}>
+          <button className={`nav-item ${tab === 'connectors' ? 'active' : ''}`} onClick={() => selectTab('connectors')}>
             <span>Connectors &amp; BYOM</span>
           </button>
-          <button className={`nav-item ${tab === 'mobile' ? 'active' : ''}`} onClick={() => setTab('mobile')}>
-            <span>Mobile PWA Inbox</span>
+          <button className={`nav-item ${tab === 'mobile' ? 'active' : ''}`} onClick={() => selectTab('mobile')}>
+            <span>Approvals Inbox (PWA)</span>
+            {pendingApprovals.length > 0 && <span className="nav-badge">{pendingApprovals.length}</span>}
           </button>
         </nav>
 
@@ -413,7 +518,7 @@ export function App() {
               <button
                 key={ch.id}
                 className={`channel-btn ${ch.id === activeChannelId && tab === 'workspace' ? 'active' : ''}`}
-                onClick={() => { setActiveChannelId(ch.id); setTab('workspace'); }}
+                onClick={() => { setActiveChannelId(ch.id); setTab('workspace'); setMobilePane('chat'); setDrawerOpen(false); }}
               >
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name}</span>
                 {guarded && <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }}>P50</span>}
@@ -441,6 +546,15 @@ export function App() {
         </div>
 
         <div className="sidebar-footer">
+          {pwa.isInstalled ? (
+            <div className="pwa-installed-badge">
+              <span>✓ Installed Standalone App</span>
+            </div>
+          ) : (
+            <button className="pwa-install-btn" onClick={() => void handleInstallClick()}>
+              <span>⬇ Install Desktop / Mobile App</span>
+            </button>
+          )}
           <button className="org-kill-btn" onClick={() => void killOrgAll()}>
             ORG EMERGENCY STOP
           </button>
@@ -453,6 +567,17 @@ export function App() {
 
       {/* Main Content */}
       <main className="main-area">
+        {!pwa.isOnline && (
+          <div className="pwa-banner offline" role="status">
+            <span>Offline — Control Plane unreachable. Guarded approvals are fail-closed until reconnected.</span>
+          </div>
+        )}
+        {pwa.updateAvailable && (
+          <div className="pwa-banner update" role="status">
+            <span>A newer version of Grantbound Workforce is ready.</span>
+            <button className="btn btn-primary btn-sm" onClick={() => pwa.applyUpdate()}>Reload App</button>
+          </div>
+        )}
         {toast && (
           <div style={{ background: '#0f172a', color: '#f8fafc', padding: '9px 18px', fontSize: 12.5, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>{toast}</span>
@@ -463,13 +588,23 @@ export function App() {
         {/* TAB 1: WORKSPACE + LIVE ISOLATED COMPUTER */}
         {tab === 'workspace' && (
           <div className="workspace-split">
-            <section className="chat-pane">
+            {/* Mobile-only switcher between Chat and Live Isolated Computer */}
+            <div className="mobile-pane-toggle">
+              <button className={mobilePane === 'chat' ? 'active' : ''} onClick={() => setMobilePane('chat')}>
+                Conversation ({messages.length})
+              </button>
+              <button className={mobilePane === 'computer' ? 'active' : ''} onClick={() => setMobilePane('computer')}>
+                Live Computer {activeComputer?.controlledByUserId ? '· Lock' : ''}
+              </button>
+            </div>
+
+            <section className={`chat-pane ${mobilePane === 'computer' ? 'mobile-hidden' : ''}`}>
               <header className="pane-header">
                 <div>
                   <h1 className="pane-title">{activeChannel?.name ?? 'Select a Channel'}</h1>
                   <div className="pane-subtitle">
                     {activeChannel?.kind === 'group_multi_bot'
-                      ? `Multiplayer Room · ${activeChannel.memberUserIds.length} humans, ${activeChannel.botIds.length} bots · Channel-Scoped Memory (Zero Personal Bleed)`
+                      ? `Multiplayer Room · ${activeChannel.memberUserIds.length} humans, ${activeChannel.botIds.length} bots · Channel-Scoped Memory`
                       : 'Direct 1:1 Sandbox · Dedicated Per-(User, Bot) Credentials & Filesystem'}
                   </div>
                 </div>
@@ -521,7 +656,7 @@ export function App() {
                           </div>
                         ))}
                       </div>
-                      <div style={{ display: 'flex', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <button className="btn btn-primary" onClick={() => void resolveApproval(ap, 'approve')}>
                           Approve Action (HMAC-Bound)
                         </button>
@@ -549,7 +684,7 @@ export function App() {
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') void send(); }}
-                    placeholder='Message coworker or @mention in multiplayer rooms…'
+                    placeholder='Message coworker or @mention…'
                   />
                   <button className="btn btn-primary" disabled={busy} onClick={() => void send()}>
                     {busy ? 'Running…' : 'Send'}
@@ -559,7 +694,7 @@ export function App() {
             </section>
 
             {/* Right Pane: Live Isolated Bot Computer */}
-            <aside className="computer-pane">
+            <aside className={`computer-pane ${mobilePane === 'chat' ? 'mobile-hidden' : ''}`}>
               <header className="pane-header">
                 <div>
                   <div className="pane-title">Live Isolated Computer</div>
@@ -609,7 +744,7 @@ export function App() {
                           <div className="browser-url">{activeComputer.page.url}</div>
                         </div>
                         <div className="browser-viewport">
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 6 }}>
                             <strong style={{ fontSize: 13 }}>{activeComputer.page.title}</strong>
                             <span className={`pill ${activeComputer.page.trust === 'untrusted' ? 'pill-amber' : 'pill-green'}`}>
                               {activeComputer.page.trust === 'untrusted' ? 'UNTRUSTED → P50' : 'INTERNAL'}
@@ -617,7 +752,7 @@ export function App() {
                           </div>
                           <div style={{ fontSize: 12, color: '#334155', display: 'flex', flexDirection: 'column', gap: 6 }}>
                             {(activeComputer.page.previewLines ?? []).map((line, i) => (
-                              <div key={i} style={{ padding: '6px 8px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
+                              <div key={i} style={{ padding: '6px 8px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0', wordBreak: 'break-word' }}>
                                 {line}
                               </div>
                             ))}
@@ -667,7 +802,7 @@ export function App() {
                             <div style={{ fontWeight: 700, fontSize: 11, color: a.kind === 'egress_blocked' ? '#b91c1c' : '#334155' }}>
                               {a.kind.toUpperCase()}
                             </div>
-                            <div style={{ marginTop: 2 }}>{a.summary}</div>
+                            <div style={{ marginTop: 2, wordBreak: 'break-word' }}>{a.summary}</div>
                           </div>
                         ))}
                       </div>
@@ -784,37 +919,39 @@ export function App() {
                   <h2 className="panel-title">Grantbound Capability Policy Matrix</h2>
                   <input
                     className="field-input"
-                    style={{ width: 190 }}
-                    placeholder="Filter bot or capability…"
+                    style={{ width: 170 }}
+                    placeholder="Filter bot or cap…"
                     value={policySearch}
                     onChange={(e) => setPolicySearch(e.target.value)}
                   />
                 </div>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Bot Principal</th>
-                      <th>Resource</th>
-                      <th>Capability</th>
-                      <th>Rule Mode</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredMatrix.slice(0, 14).map((r) => (
-                      <tr key={`${r.botId}:${r.capability}`}>
-                        <td><strong>{r.botName}</strong></td>
-                        <td>{r.resource}</td>
-                        <td><code>{r.capability}</code></td>
-                        <td>
-                          {r.mode === 'allow' && <span className="pill pill-green">Allow</span>}
-                          {r.mode === 'prepare_confirm' && <span className="pill pill-amber">Prepare+Confirm</span>}
-                          {r.mode === 'guardrail_escalated' && <span className="pill pill-blue">P50 Escalated</span>}
-                          {r.mode === 'denied' && <span className="pill pill-red">Denied</span>}
-                        </td>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Bot Principal</th>
+                        <th>Resource</th>
+                        <th>Capability</th>
+                        <th>Rule Mode</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {filteredMatrix.slice(0, 14).map((r) => (
+                        <tr key={`${r.botId}:${r.capability}`}>
+                          <td><strong>{r.botName}</strong></td>
+                          <td>{r.resource}</td>
+                          <td><code>{r.capability}</code></td>
+                          <td>
+                            {r.mode === 'allow' && <span className="pill pill-green">Allow</span>}
+                            {r.mode === 'prepare_confirm' && <span className="pill pill-amber">Prepare+Confirm</span>}
+                            {r.mode === 'guardrail_escalated' && <span className="pill pill-blue">P50 Escalated</span>}
+                            {r.mode === 'denied' && <span className="pill pill-red">Denied</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </section>
 
               {/* Immutable Audit & Receipts Timeline */}
@@ -830,48 +967,50 @@ export function App() {
                     &quot;Nobody Watching&quot; only
                   </label>
                 </div>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Seq</th>
-                      <th>Initiator</th>
-                      <th>Capability</th>
-                      <th>Decision</th>
-                      <th>Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredAudit.slice(0, 14).map((e) => {
-                      const cp = e.checkpointId ? checkpointById.get(e.checkpointId) : undefined;
-                      return (
-                        <tr key={e.seq}>
-                          <td><code>#{e.seq}</code></td>
-                          <td><span className="pill pill-slate">{e.initiatorKind}</span></td>
-                          <td>
-                            <code>{e.capability}</code>
-                            <div style={{ fontSize: 11, color: '#64748b' }}>{e.summary}</div>
-                          </td>
-                          <td>
-                            <span className={`pill ${e.decision === 'denied' || e.decision === 'killed' ? 'pill-red' : e.decision === 'pending_approval' ? 'pill-amber' : e.decision === 'reversed' ? 'pill-blue' : 'pill-green'}`}>
-                              {e.guardrailTriggered ? 'P50 · ' : ''}{e.decision}
-                            </span>
-                          </td>
-                          <td>
-                            {cp && !cp.revertedAt ? (
-                              <button className="btn btn-secondary btn-sm" onClick={() => void revertCheckpoint(cp.id)}>
-                                Revert
-                              </button>
-                            ) : cp?.revertedAt ? (
-                              <span style={{ fontSize: 11, color: '#059669', fontWeight: 600 }}>Reverted</span>
-                            ) : (
-                              <span style={{ fontSize: 11, color: '#94a3b8' }}>—</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Seq</th>
+                        <th>Initiator</th>
+                        <th>Capability</th>
+                        <th>Decision</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredAudit.slice(0, 14).map((e) => {
+                        const cp = e.checkpointId ? checkpointById.get(e.checkpointId) : undefined;
+                        return (
+                          <tr key={e.seq}>
+                            <td><code>#{e.seq}</code></td>
+                            <td><span className="pill pill-slate">{e.initiatorKind}</span></td>
+                            <td>
+                              <code>{e.capability}</code>
+                              <div style={{ fontSize: 11, color: '#64748b' }}>{e.summary}</div>
+                            </td>
+                            <td>
+                              <span className={`pill ${e.decision === 'denied' || e.decision === 'killed' ? 'pill-red' : e.decision === 'pending_approval' ? 'pill-amber' : e.decision === 'reversed' ? 'pill-blue' : 'pill-green'}`}>
+                                {e.guardrailTriggered ? 'P50 · ' : ''}{e.decision}
+                              </span>
+                            </td>
+                            <td>
+                              {cp && !cp.revertedAt ? (
+                                <button className="btn btn-secondary btn-sm" onClick={() => void revertCheckpoint(cp.id)}>
+                                  Revert
+                                </button>
+                              ) : cp?.revertedAt ? (
+                                <span style={{ fontSize: 11, color: '#059669', fontWeight: 600 }}>Reverted</span>
+                              ) : (
+                                <span style={{ fontSize: 11, color: '#94a3b8' }}>—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </section>
             </div>
           </div>
@@ -890,35 +1029,39 @@ export function App() {
             <section className="panel">
               <div className="panel-head">
                 <h2 className="panel-title">Scheduled Routines &amp; Webhooks</h2>
-                <span className="pill pill-slate">Runs with initiatorKind=&quot;routine&quot; | &quot;webhook&quot;</span>
+                <span className="pill pill-slate">initiatorKind=&quot;routine&quot; | &quot;webhook&quot;</span>
               </div>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Routine</th>
-                    <th>Trigger</th>
-                    <th>Prompt</th>
-                    <th>Daily Cap</th>
-                    <th>Status</th>
-                    <th>Controls</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {state.routines.map((r) => (
-                    <tr key={r.id}>
-                      <td><strong>{r.name}</strong></td>
-                      <td><span className="pill pill-blue">{r.triggerKind}</span></td>
-                      <td style={{ maxWidth: 280 }}>{r.prompt}</td>
-                      <td><code>${r.maxDailyUsd.toFixed(2)}</code></td>
-                      <td><span className={`pill ${r.enabled ? 'pill-green' : 'pill-red'}`}>{r.enabled ? 'Enabled' : 'Paused'}</span></td>
-                      <td style={{ display: 'flex', gap: 6 }}>
-                        <button className="btn btn-primary btn-sm" onClick={() => void runRoutineNow(r.id)}>Run Now</button>
-                        <button className="btn btn-secondary btn-sm" onClick={() => void toggleRoutine(r)}>{r.enabled ? 'Pause' : 'Enable'}</button>
-                      </td>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Routine</th>
+                      <th>Trigger</th>
+                      <th>Prompt</th>
+                      <th>Daily Cap</th>
+                      <th>Status</th>
+                      <th>Controls</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {state.routines.map((r) => (
+                      <tr key={r.id}>
+                        <td><strong>{r.name}</strong></td>
+                        <td><span className="pill pill-blue">{r.triggerKind}</span></td>
+                        <td style={{ maxWidth: 280 }}>{r.prompt}</td>
+                        <td><code>${r.maxDailyUsd.toFixed(2)}</code></td>
+                        <td><span className={`pill ${r.enabled ? 'pill-green' : 'pill-red'}`}>{r.enabled ? 'Enabled' : 'Paused'}</span></td>
+                        <td>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button className="btn btn-primary btn-sm" onClick={() => void runRoutineNow(r.id)}>Run Now</button>
+                            <button className="btn btn-secondary btn-sm" onClick={() => void toggleRoutine(r)}>{r.enabled ? 'Pause' : 'Enable'}</button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </section>
 
             <section className="panel">
@@ -926,46 +1069,48 @@ export function App() {
                 <h2 className="panel-title">Memory Hygiene Review Queue</h2>
                 <span className="pill pill-amber">{pendingMemories.length} awaiting human review</span>
               </div>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Scope</th>
-                    <th>Memory Content &amp; Provenance</th>
-                    <th>Expiration TTL</th>
-                    <th>Status</th>
-                    <th>Review</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {state.memories.map((m) => (
-                    <tr key={m.id}>
-                      <td><span className="pill pill-slate">{m.scope}</span></td>
-                      <td>
-                        <div>{m.content}</div>
-                        <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
-                          Provenance: <code>{m.provenanceSource ?? 'manual'}</code>
-                        </div>
-                      </td>
-                      <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleDateString() : 'No TTL'}</td>
-                      <td>
-                        <span className={`pill ${m.status === 'approved' ? 'pill-green' : m.status === 'pending_review' ? 'pill-amber' : 'pill-slate'}`}>
-                          {m.status}
-                        </span>
-                      </td>
-                      <td>
-                        {m.status === 'pending_review' ? (
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            <button className="btn btn-primary btn-sm" onClick={() => void reviewMemory(m.id, 'approved')}>Approve</button>
-                            <button className="btn btn-secondary btn-sm" onClick={() => void reviewMemory(m.id, 'paused')}>Pause</button>
-                          </div>
-                        ) : (
-                          <span style={{ fontSize: 11.5, color: '#64748b' }}>Reviewed</span>
-                        )}
-                      </td>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Scope</th>
+                      <th>Memory Content &amp; Provenance</th>
+                      <th>Expiration TTL</th>
+                      <th>Status</th>
+                      <th>Review</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {state.memories.map((m) => (
+                      <tr key={m.id}>
+                        <td><span className="pill pill-slate">{m.scope}</span></td>
+                        <td>
+                          <div>{m.content}</div>
+                          <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                            Provenance: <code>{m.provenanceSource ?? 'manual'}</code>
+                          </div>
+                        </td>
+                        <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleDateString() : 'No TTL'}</td>
+                        <td>
+                          <span className={`pill ${m.status === 'approved' ? 'pill-green' : m.status === 'pending_review' ? 'pill-amber' : 'pill-slate'}`}>
+                            {m.status}
+                          </span>
+                        </td>
+                        <td>
+                          {m.status === 'pending_review' ? (
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button className="btn btn-primary btn-sm" onClick={() => void reviewMemory(m.id, 'approved')}>Approve</button>
+                              <button className="btn btn-secondary btn-sm" onClick={() => void reviewMemory(m.id, 'paused')}>Pause</button>
+                            </div>
+                          ) : (
+                            <span style={{ fontSize: 11.5, color: '#64748b' }}>Reviewed</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </section>
           </div>
         )}
@@ -985,39 +1130,41 @@ export function App() {
                 <div className="panel-head">
                   <h2 className="panel-title">Enterprise Connectors &amp; MCP Gateway</h2>
                 </div>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Connector</th>
-                      <th>Auth Mode</th>
-                      <th>Tools</th>
-                      <th>Deal Desk State</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {state.connectors.map((c) => {
-                      const st = c.accessByBot['bot_deal_desk'] ?? 'not_granted';
-                      return (
-                        <tr key={c.id}>
-                          <td><strong>{c.name}</strong></td>
-                          <td><code>{c.authMode}</code></td>
-                          <td>{c.tools.length}</td>
-                          <td>
-                            <span className={`pill ${st === 'ready' ? 'pill-green' : st === 'disabled' ? 'pill-red' : 'pill-amber'}`}>
-                              {st}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Connector</th>
+                        <th>Auth Mode</th>
+                        <th>Tools</th>
+                        <th>Deal Desk State</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {state.connectors.map((c) => {
+                        const st = c.accessByBot['bot_deal_desk'] ?? 'not_granted';
+                        return (
+                          <tr key={c.id}>
+                            <td><strong>{c.name}</strong></td>
+                            <td><code>{c.authMode}</code></td>
+                            <td>{c.tools.length}</td>
+                            <td>
+                              <span className={`pill ${st === 'ready' ? 'pill-green' : st === 'disabled' ? 'pill-red' : 'pill-amber'}`}>
+                                {st}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
 
                 {state.accessRequests.length > 0 && (
                   <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
                     <strong style={{ fontSize: 12.5 }}>Pending Self-Service Access Requests</strong>
                     {state.accessRequests.map((req) => (
-                      <div key={req.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12 }}>
+                      <div key={req.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12 }}>
                         <div>
                           <strong>{req.connectorId}</strong> requested by <code>{req.userId}</code> — {req.reason}
                         </div>
@@ -1038,28 +1185,30 @@ export function App() {
                     <h2 className="panel-title">BYOM Model Router &amp; Spend Circuit Breakers</h2>
                     <span className="pill pill-green">Inline DLP: {state.dlpStats.rulesCount} rules</span>
                   </div>
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Endpoint</th>
-                        <th>Model</th>
-                        <th>Sovereignty</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {state.modelEndpoints.map((ep) => (
-                        <tr key={ep.id}>
-                          <td><strong>{ep.label}</strong></td>
-                          <td><code>{ep.model}</code></td>
-                          <td>
-                            <span className={`pill ${ep.sovereignVpcOnly ? 'pill-green' : 'pill-amber'}`}>
-                              {ep.sovereignVpcOnly ? 'Sovereign / VPC-Only' : 'External ZDR'}
-                            </span>
-                          </td>
+                  <div className="table-scroll">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Endpoint</th>
+                          <th>Model</th>
+                          <th>Sovereignty</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {state.modelEndpoints.map((ep) => (
+                          <tr key={ep.id}>
+                            <td><strong>{ep.label}</strong></td>
+                            <td><code>{ep.model}</code></td>
+                            <td>
+                              <span className={`pill ${ep.sovereignVpcOnly ? 'pill-green' : 'pill-amber'}`}>
+                                {ep.sovereignVpcOnly ? 'Sovereign / VPC-Only' : 'External ZDR'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </section>
 
                 <section className="panel">
@@ -1069,13 +1218,13 @@ export function App() {
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
                     {state.secrets.map((s) => (
-                      <div key={s.name} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
+                      <div key={s.name} style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, padding: '7px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
                         <span><code>{s.name}</code> ({s.provider})</span>
                         <span className="pill pill-blue">--allow {s.allowTargets.join(', ')}</span>
                       </div>
                     ))}
                     {state.idpProviders.map((idp) => (
-                      <div key={idp.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 10px', background: '#eff6ff', borderRadius: 6, border: '1px solid #bfdbfe' }}>
+                      <div key={idp.id} style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, padding: '7px 10px', background: '#eff6ff', borderRadius: 6, border: '1px solid #bfdbfe' }}>
                         <span><strong>{idp.name}</strong> ({idp.protocol.toUpperCase()})</span>
                         <span>{idp.emailDomains.join(', ')}</span>
                       </div>
@@ -1092,12 +1241,19 @@ export function App() {
           <div className="page-scroll">
             <div className="page-header">
               <div>
-                <h1>Mobile PWA Push Approval Inbox</h1>
+                <h1>Mobile &amp; Desktop PWA Approval Inbox</h1>
                 <div className="pane-subtitle">Inspect canonical HMAC diffs and tap Approve, Deny, or Kill Switch in 2 seconds</div>
               </div>
-              <button className="btn btn-primary" onClick={() => void registerPush()}>
-                Enable Web Push Alerts ({state.pushSubscribersCount} active)
-              </button>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {!pwa.isInstalled && (
+                  <button className="btn btn-secondary" onClick={() => void handleInstallClick()}>
+                    Install as App
+                  </button>
+                )}
+                <button className="btn btn-primary" onClick={() => void registerPush()}>
+                  Enable Push Alerts ({state.pushSubscribersCount} active)
+                </button>
+              </div>
             </div>
 
             <div className="mobile-frame-wrap">
@@ -1105,7 +1261,7 @@ export function App() {
                 <div className="mobile-pwa-bar">
                   <div>
                     <div style={{ fontWeight: 700, fontSize: 14 }}>Grantbound Workforce</div>
-                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Mobile Approvals · {state.activeUser?.displayName}</div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Approvals · {state.activeUser?.displayName}</div>
                   </div>
                   <span className="pill pill-amber">{pendingApprovals.length} pending</span>
                 </div>
@@ -1115,20 +1271,34 @@ export function App() {
                       All caught up. No pending guarded approvals.
                     </div>
                   ) : (
-                    pendingApprovals.map((ap) => (
-                      <div key={ap.requestId} className="approval-card">
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                          <span className="pill pill-amber">{ap.guardrailTriggered ? 'GUARDRAIL P50' : 'CONFIRM'}</span>
-                          <code style={{ fontSize: 11 }}>{ap.inputHash.slice(0, 10)}…</code>
+                    pendingApprovals.map((ap) => {
+                      const flatPayload =
+                        ap.input.payload && typeof ap.input.payload === 'object'
+                          ? { connectorId: ap.input.connectorId, toolName: ap.input.toolName, ...(ap.input.payload as Record<string, unknown>) }
+                          : ap.input;
+                      return (
+                        <div key={ap.requestId} className="approval-card">
+                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                            <span className="pill pill-amber">{ap.guardrailTriggered ? 'GUARDRAIL P50' : 'CONFIRM'}</span>
+                            <code style={{ fontSize: 11 }}>{ap.inputHash.slice(0, 10)}…</code>
+                          </div>
+                          <div style={{ fontWeight: 700, fontSize: 13.5, color: '#78350f', marginBottom: 4 }}>{ap.capability}</div>
+                          <div style={{ fontSize: 12, color: '#92400e', marginBottom: 8 }}>{ap.reason}</div>
+                          <div className="approval-kv">
+                            {Object.entries(flatPayload).map(([k, v]) => (
+                              <div key={k} className="approval-kv-row">
+                                <span className="approval-kv-key">{k}</span>
+                                <span className="approval-kv-val">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>
+                              </div>
+                            ))}
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                            <button className="btn btn-primary" onClick={() => void resolveApproval(ap, 'approve')}>Approve</button>
+                            <button className="btn btn-danger-outline" onClick={() => void resolveApproval(ap, 'deny')}>Deny</button>
+                          </div>
                         </div>
-                        <div style={{ fontWeight: 700, fontSize: 13.5, color: '#78350f', marginBottom: 4 }}>{ap.capability}</div>
-                        <div style={{ fontSize: 12, color: '#92400e', marginBottom: 10 }}>{ap.reason}</div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                          <button className="btn btn-primary" onClick={() => void resolveApproval(ap, 'approve')}>Approve</button>
-                          <button className="btn btn-danger-outline" onClick={() => void resolveApproval(ap, 'deny')}>Deny</button>
-                        </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                   <button className="org-kill-btn" onClick={() => void killOrgAll()}>
                     BIG RED STOP — FREEZE ALL BOTS
@@ -1139,6 +1309,80 @@ export function App() {
           </div>
         )}
       </main>
+
+      {/* Mobile Bottom Tab Navigation Bar (visible <= 860px) */}
+      <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
+        <button className={`mobile-tab-btn ${tab === 'workspace' ? 'active' : ''}`} onClick={() => selectTab('workspace')}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>Chat</span>
+        </button>
+        <button className={`mobile-tab-btn ${tab === 'mobile' ? 'active' : ''}`} onClick={() => selectTab('mobile')}>
+          {pendingApprovals.length > 0 && <span className="mobile-tab-badge">{pendingApprovals.length}</span>}
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          </svg>
+          <span>Approvals</span>
+        </button>
+        <button className={`mobile-tab-btn ${tab === 'control-plane' ? 'active' : ''}`} onClick={() => selectTab('control-plane')}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="3" width="7" height="7" /><rect x="14" y="3" width="7" height="7" /><rect x="14" y="14" width="7" height="7" /><rect x="3" y="14" width="7" height="7" />
+          </svg>
+          <span>Control</span>
+        </button>
+        <button className={`mobile-tab-btn ${tab === 'routines' ? 'active' : ''}`} onClick={() => selectTab('routines')}>
+          {pendingMemories.length > 0 && <span className="mobile-tab-badge">{pendingMemories.length}</span>}
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />
+          </svg>
+          <span>Routines</span>
+        </button>
+        <button className={`mobile-tab-btn ${tab === 'connectors' ? 'active' : ''}`} onClick={() => selectTab('connectors')}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span>BYOM</span>
+        </button>
+      </nav>
+
+      {/* Install Desktop / Mobile PWA Guide Modal */}
+      {installModalOpen && (
+        <div className="modal-backdrop" onClick={() => setInstallModalOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Install Grantbound Workforce" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+              <div className="brand-mark">GB</div>
+              <div>
+                <h2>Install Grantbound Workforce</h2>
+                <div style={{ fontSize: 12, color: '#64748b' }}>Native-feeling standalone app for Desktop &amp; Mobile</div>
+              </div>
+            </div>
+
+            {pwa.isIosInstallable ? (
+              <ol className="modal-steps">
+                <li>Tap the <strong>Share</strong> button in Safari&apos;s toolbar.</li>
+                <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+                <li>Tap <strong>Add</strong> — Workforce opens full-screen with safe-area support, bottom navigation, and instant HMAC approval cards.</li>
+              </ol>
+            ) : (
+              <ol className="modal-steps">
+                <li><strong>Desktop (Chrome / Edge / Brave / Safari):</strong> Click the <strong>Install App</strong> icon in the address bar (or <em>File → Add to Dock</em> on macOS Safari).</li>
+                <li><strong>iPhone / iPad (Safari):</strong> Tap <strong>Share → Add to Home Screen</strong>.</li>
+                <li><strong>Android (Chrome):</strong> Tap the <strong>⋮ menu → Install app</strong>.</li>
+              </ol>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              {pwa.canPromptInstall && (
+                <button className="btn btn-primary" onClick={() => { setInstallModalOpen(false); void handleInstallClick(); }}>
+                  Install Now
+                </button>
+              )}
+              <button className="btn btn-secondary" onClick={() => setInstallModalOpen(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
