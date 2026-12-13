@@ -459,16 +459,35 @@ export function App() {
 
   async function send(overrideText?: string) {
     const text = (overrideText ?? draft).trim();
-    if (!text || !activeChannelId) return;
+    if (!text || !activeChannelId || busy) return;
+    if (!overrideText) setDraft('');
     setBusy(true);
+    const optimisticId = `opt_${Date.now()}`;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: optimisticId,
+        authorId: userId,
+        authorName: state?.activeUser?.displayName ?? 'You',
+        authorType: 'human',
+        content: text,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
     try {
-      await fetch(`/api/v1/orgs/default/channels/${activeChannelId}/messages`, {
+      const res = await fetch(`/api/v1/orgs/default/channels/${activeChannelId}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ actorUserId: userId, content: text }),
       });
-      if (!overrideText) setDraft('');
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+        notify(`Error: ${err.detail ?? err.error ?? `HTTP ${res.status}`}`);
+      }
       await Promise.all([refreshMessages(activeChannelId), refreshState(userId)]);
+    } catch (err) {
+      notify(`Send failed: ${err instanceof Error ? err.message : 'Network error'}`);
+      await refreshMessages(activeChannelId);
     } finally {
       setBusy(false);
     }
