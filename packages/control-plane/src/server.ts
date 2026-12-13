@@ -22,6 +22,8 @@ const MIME_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
 };
 
 export function createWorkforceServer(options: WorkforceServerOptions): Server {
@@ -427,19 +429,28 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
 
-      // Static Web UI fallback
+      // Static Web UI & PWA fallback
       if (staticRoot && existsSync(staticRoot) && method === 'GET') {
         const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         const candidate = resolve(staticRoot, rel);
         if (candidate.startsWith(staticRoot) && existsSync(candidate) && statSync(candidate).isFile()) {
           const mime = MIME_TYPES[extname(candidate)] ?? 'application/octet-stream';
-          res.writeHead(200, { 'Content-Type': mime });
+          const headers: Record<string, string> = { 'Content-Type': mime };
+          if (rel === 'sw.js') {
+            headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+            headers['Service-Worker-Allowed'] = '/';
+          } else if (rel === 'manifest.webmanifest' || rel === 'index.html') {
+            headers['Cache-Control'] = 'no-cache';
+          } else if (rel.startsWith('assets/')) {
+            headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+          }
+          res.writeHead(200, headers);
           res.end(readFileSync(candidate));
           return;
         }
         const indexHtml = join(staticRoot, 'index.html');
         if (existsSync(indexHtml)) {
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
           res.end(readFileSync(indexHtml));
           return;
         }

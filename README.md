@@ -72,10 +72,14 @@ Manage OAuth/OBO vs. Shared Service Account connectors, self-service `AccessRequ
 
 ![Grantbound Workforce Connectors and BYOM Router](docs/images/05-connectors-and-byom.png)
 
-### 6. Mobile PWA Push Approval Inbox
-Installable PWA (`manifest.webmanifest` + `sw.js`) for 2-second **Approve**, **Deny**, or **Big Red Stop** decisions from mobile.
+### 6. Installable Desktop & Mobile Home-Screen PWA
+Install **Grantbound Workforce** directly as a standalone desktop app (Chrome, Edge, Brave, or macOS Safari *Add to Dock*) or onto your iPhone/Android home screen (*Add to Home Screen*). Features app-shell precaching, fail-closed offline fallback (`/offline.html` — never caches `/api/*` or approvals), OS app badging (`navigator.setAppBadge`), right-click/long-press app shortcuts, slide-over drawer, Chat/Live Computer toggle, and a 5-tab thumb-friendly bottom navigation bar.
 
-![Grantbound Workforce Mobile PWA Approval Inbox](docs/images/06-mobile-pwa-approvals.png)
+<p align="center">
+  <img src="docs/images/07-mobile-pwa-chat.png" alt="Grantbound Workforce Mobile PWA Chat" width="320" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/images/08-mobile-pwa-approvals.png" alt="Grantbound Workforce Mobile PWA Approvals" width="320" />
+</p>
 
 ---
 
