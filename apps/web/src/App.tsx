@@ -2,73 +2,212 @@ import { useEffect, useMemo, useState } from 'react';
 import './styles.css';
 import { ModelProviderForm, SetupWizard, type ProviderDraft } from './SetupWizard';
 import { usePwa } from './usePwa';
+import {
+  cleanDirectChannelName,
+  formatApprovalFields,
+  formatApprovalTitle,
+  formatDecision,
+  formatInitiator,
+  formatModelLocation,
+  formatNetworkEventKind,
+  formatPolicyMode,
+  formatSecretLabel,
+  formatWebAccess,
+  getCapabilityMeta,
+} from './friendly';
 
-interface User { id: string; displayName: string; email: string; roles: string[]; groups: string[]; active: boolean; }
-interface Bot {
-  id: string; name: string; slug: string; kind: string; egressPolicy: string;
-  egressAllowlist?: string[]; allowedCapabilities: string[]; frozen: boolean;
-  dailyBudgetUsd: number; dailyBudgetTokens: number;
+interface User {
+  id: string;
+  displayName: string;
+  email: string;
+  roles: string[];
+  groups: string[];
+  active: boolean;
 }
-interface Channel { id: string; name: string; kind: string; memberUserIds: string[]; botIds: string[]; }
-interface Message { id: string; authorId: string; authorName: string; authorType: string; content: string; createdAt: string; }
+interface Bot {
+  id: string;
+  name: string;
+  slug: string;
+  kind: string;
+  egressPolicy: string;
+  egressAllowlist?: string[];
+  allowedCapabilities: string[];
+  frozen: boolean;
+  dailyBudgetUsd: number;
+  dailyBudgetTokens: number;
+}
+interface Channel {
+  id: string;
+  name: string;
+  kind: string;
+  memberUserIds: string[];
+  botIds: string[];
+}
+interface Message {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorType: string;
+  content: string;
+  createdAt: string;
+}
 interface Approval {
-  requestId: string; channelId: string; botId: string; actorUserId: string; capability: string;
-  input: Record<string, unknown>; inputHash: string; actionToken: string;
-  reason: string; guardrailTriggered: boolean; status: string; createdAt: string;
+  requestId: string;
+  channelId: string;
+  botId: string;
+  actorUserId: string;
+  capability: string;
+  input: Record<string, unknown>;
+  inputHash: string;
+  actionToken: string;
+  reason: string;
+  guardrailTriggered: boolean;
+  status: string;
+  createdAt: string;
 }
 interface Memory {
-  id: string; scope: string; botId: string; content: string; status: string;
-  provenanceSource?: string; expiresAt?: string; createdAt: string;
+  id: string;
+  scope: string;
+  botId: string;
+  content: string;
+  status: string;
+  provenanceSource?: string;
+  expiresAt?: string;
+  createdAt: string;
 }
 interface AuditEvent {
-  seq: number; id: string; botId?: string; capability: string; actorId: string;
-  initiatorKind: string; credentialKind: string; decision: string;
-  guardrailTriggered: boolean; receiptId?: string; checkpointId?: string;
-  summary: string; eventHash: string; createdAt: string;
+  seq: number;
+  id: string;
+  botId?: string;
+  capability: string;
+  actorId: string;
+  initiatorKind: string;
+  credentialKind: string;
+  decision: string;
+  guardrailTriggered: boolean;
+  receiptId?: string;
+  checkpointId?: string;
+  summary: string;
+  eventHash: string;
+  createdAt: string;
 }
 interface ComputerSnapshot {
-  computerId: string; botId: string; scopeKey: string; driver: string; status: string;
+  computerId: string;
+  botId: string;
+  scopeKey: string;
+  driver: string;
+  status: string;
   egressPolicy: { mode: string; allowlistHosts: string[] };
-  controlledByUserId?: string; lastActivityAt: string;
+  controlledByUserId?: string;
+  lastActivityAt: string;
   page: { url: string; title: string; trust: string; previewLines?: string[]; lastUpdatedAt: string };
-  terminal: Array<{ id: string; command: string; output: string; exitCode: number; scrubbedEnvKeys: string[]; at: string }>;
+  terminal: Array<{
+    id: string;
+    command: string;
+    output: string;
+    exitCode: number;
+    scrubbedEnvKeys: string[];
+    at: string;
+  }>;
   activity: Array<{ at: string; kind: string; summary: string }>;
 }
 interface Routine {
-  id: string; name: string; botId: string; channelId: string; triggerKind: string;
-  intervalMs?: number; prompt: string; enabled: boolean; maxDailyUsd: number;
-  lastRunAt?: string; nextRunAt?: string;
+  id: string;
+  name: string;
+  botId: string;
+  channelId: string;
+  triggerKind: string;
+  intervalMs?: number;
+  prompt: string;
+  enabled: boolean;
+  maxDailyUsd: number;
+  lastRunAt?: string;
+  nextRunAt?: string;
 }
 interface Checkpoint {
-  id: string; botId: string; scopeKey: string; relPath: string;
-  existedBefore: boolean; trashedPath?: string; revertedAt?: string; createdAt: string;
+  id: string;
+  botId: string;
+  scopeKey: string;
+  relPath: string;
+  existedBefore: boolean;
+  trashedPath?: string;
+  revertedAt?: string;
+  createdAt: string;
 }
 interface PolicyRow {
-  botId: string; botName: string; capability: string; resource: string;
-  risk: string; mode: 'allow' | 'prepare_confirm' | 'guardrail_escalated' | 'denied';
+  botId: string;
+  botName: string;
+  capability: string;
+  resource: string;
+  risk: string;
+  mode: 'allow' | 'prepare_confirm' | 'guardrail_escalated' | 'denied';
   guardrailProtected: boolean;
 }
 interface PolicySimulation {
-  botId: string; capability: string; initiatorKind: string; externalInputGuardrail: boolean;
-  effect: 'allow' | 'deny'; requiresHumanApproval: boolean; unattendedHalted: boolean;
-  reasonCode: string; matchedObligations: string[];
+  botId: string;
+  capability: string;
+  initiatorKind: string;
+  externalInputGuardrail: boolean;
+  effect: 'allow' | 'deny';
+  requiresHumanApproval: boolean;
+  unattendedHalted: boolean;
+  reasonCode: string;
+  matchedObligations: string[];
 }
 interface ConnectorItem {
-  id: string; name: string; category: string; authMode: string; enabled: boolean;
+  id: string;
+  name: string;
+  category: string;
+  authMode: string;
+  enabled: boolean;
+  userConnected?: boolean;
   tools: Array<{ name: string; description: string; effect: string }>;
   accessByBot: Record<string, string>;
 }
 interface AccessRequest {
-  id: string; userId: string; botId: string; connectorId: string; reason: string; status: string; createdAt: string;
+  id: string;
+  userId: string;
+  botId: string;
+  connectorId: string;
+  reason: string;
+  status: string;
+  createdAt: string;
 }
-interface SecretMeta { name: string; allowTargets: string[]; provider: string; createdAt: string; }
-interface IdpMeta { id: string; name: string; protocol: string; emailDomains: string[]; issuerUrl: string; hasSecret: boolean; }
+interface SecretMeta {
+  name: string;
+  allowTargets: string[];
+  provider: string;
+  createdAt: string;
+}
+interface IdpMeta {
+  id: string;
+  name: string;
+  protocol: string;
+  emailDomains: string[];
+  issuerUrl: string;
+  hasSecret: boolean;
+}
 interface ModelEndpoint {
-  id: string; label: string; provider: string; model: string; sovereignVpcOnly: boolean;
-  hasApiKey?: boolean; isDefault?: boolean;
+  id: string;
+  label: string;
+  provider: string;
+  model: string;
+  sovereignVpcOnly: boolean;
+  hasApiKey?: boolean;
+  isDefault?: boolean;
 }
-interface UsageRec { dateKey: string; inputTokens: number; outputTokens: number; estimatedUsd: number; }
-interface ChannelGuardrail { channelId: string; armed: boolean; triggerUri?: string; armedAt: string; }
+interface UsageRec {
+  dateKey: string;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedUsd: number;
+}
+interface ChannelGuardrail {
+  channelId: string;
+  armed: boolean;
+  triggerUri?: string;
+  armedAt: string;
+}
 
 interface WorkspaceState {
   orgId: string;
@@ -95,15 +234,96 @@ interface WorkspaceState {
   pushSubscribersCount: number;
 }
 
-type NavTab = 'workspace' | 'control-plane' | 'routines' | 'connectors' | 'mobile';
+type NavTab = 'workspace' | 'approvals' | 'apps' | 'automations' | 'activity' | 'settings';
+type SettingsSubTab = 'preferences' | 'team' | 'workspace';
+
+const PREF_SHOW_COMPUTER_KEY = 'gb_show_computer_default';
 
 function readInitialTab(): NavTab {
   if (typeof window === 'undefined') return 'workspace';
   const q = new URLSearchParams(window.location.search).get('tab');
-  if (q === 'control-plane' || q === 'routines' || q === 'connectors' || q === 'mobile' || q === 'workspace') {
+  if (q === 'workspace' || q === 'approvals' || q === 'apps' || q === 'automations' || q === 'activity' || q === 'settings') {
     return q;
   }
+  // Backward-compatible aliases for old tab links
+  if (q === 'control-plane') return 'activity';
+  if (q === 'routines') return 'automations';
+  if (q === 'connectors') return 'apps';
+  if (q === 'mobile') return 'approvals';
   return 'workspace';
+}
+
+function readComputerDefaultPref(): boolean {
+  try {
+    return localStorage.getItem(PREF_SHOW_COMPUTER_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function ApprovalCard(props: {
+  approval: Approval;
+  botName?: string;
+  channelName?: string;
+  busy: boolean;
+  onResolve: (decision: 'approve' | 'deny') => void;
+}) {
+  const { approval, botName, channelName, busy, onResolve } = props;
+  const title = formatApprovalTitle(approval.capability, approval.input);
+  const fields = formatApprovalFields(approval.input);
+  const meta = getCapabilityMeta(approval.capability);
+
+  return (
+    <div className="approval-card">
+      <div className="approval-head">
+        <div>
+          <div style={{ display: 'flex', gap: 6, marginBottom: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <span className={`pill ${approval.guardrailTriggered ? 'pill-amber' : 'pill-blue'}`}>
+              {approval.guardrailTriggered ? 'Extra Review Required' : 'Approval Needed'}
+            </span>
+            {botName && <span className="pill pill-slate">{botName}</span>}
+            {channelName && <span className="pill pill-slate">{channelName}</span>}
+          </div>
+          <div className="approval-title">{title}</div>
+        </div>
+      </div>
+
+      <div className="approval-reason">
+        {approval.guardrailTriggered
+          ? 'External content was read in this conversation, so this action needs your approval before running.'
+          : meta.description}
+      </div>
+
+      {fields.length > 0 && (
+        <div className="approval-kv">
+          {fields.map((row) => (
+            <div key={row.label} className="approval-kv-row">
+              <span className="approval-kv-key">{row.label}</span>
+              <span className="approval-kv-val">{row.value}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <button className="btn btn-danger-outline" disabled={busy} onClick={() => onResolve('deny')}>
+          Deny
+        </button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => onResolve('approve')}>
+          {busy ? 'Applying…' : 'Approve'}
+        </button>
+      </div>
+
+      <details className="approval-details">
+        <summary>Technical details</summary>
+        <div className="approval-details-body">
+          <div>Action ID: {approval.capability}</div>
+          <div>Verification hash: {approval.inputHash.slice(0, 16)}…</div>
+          <div>Request ID: {approval.requestId}</div>
+        </div>
+      </details>
+    </div>
+  );
 }
 
 export function App() {
@@ -114,27 +334,35 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState('');
   const [tab, setTab] = useState<NavTab>(() => readInitialTab());
-  const [computerTab, setComputerTab] = useState<'screen' | 'terminal' | 'egress'>('screen');
+  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>('preferences');
+  const [computerTab, setComputerTab] = useState<'screen' | 'terminal' | 'network'>('screen');
+  const [showComputerDefault, setShowComputerDefault] = useState<boolean>(() => readComputerDefaultPref());
+  const [showComputerPane, setShowComputerPane] = useState<boolean>(() => readComputerDefaultPref());
   const [mobilePane, setMobilePane] = useState<'chat' | 'computer'>('chat');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [installModalOpen, setInstallModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  // In-App Creation Modals
+  // Creation Modals
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [newBotName, setNewBotName] = useState('');
-  const [newBotPrompt, setNewBotPrompt] = useState('You are a helpful AI coworker operating under strict Grantbound deny-by-default policies.');
+  const [newBotPrompt, setNewBotPrompt] = useState(
+    'You are a helpful AI coworker that asks for approval before sensitive actions.',
+  );
   const [newBotEgress, setNewBotEgress] = useState<'allowlist_only' | 'internal_only' | 'deny_all'>('allowlist_only');
   const [newBotAllowlist, setNewBotAllowlist] = useState('');
+
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
   const [newChanName, setNewChanName] = useState('');
-  const [newChanKind, setNewChanKind] = useState<'direct' | 'group_multi_bot'>('group_multi_bot');
+
   const [createUserOpen, setCreateUserOpen] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserRole, setNewUserRole] = useState<'member' | 'admin'>('member');
+
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [modelDraft, setModelDraft] = useState<ProviderDraft>({
     provider: 'openai-compat',
@@ -145,10 +373,28 @@ export function App() {
     sovereignVpcOnly: false,
   });
 
-  // Control Plane filters & Dry-Run Policy Simulator
+  const [addMcpOpen, setAddMcpOpen] = useState(false);
+  const [mcpName, setMcpName] = useState('');
+  const [mcpUrl, setMcpUrl] = useState('');
+  const [mcpApiKey, setMcpApiKey] = useState('');
+  const [mcpGrantAll, setMcpGrantAll] = useState(true);
+
+  const [addRoutineOpen, setAddRoutineOpen] = useState(false);
+  const [routineName, setRoutineName] = useState('');
+  const [routineBotId, setRoutineBotId] = useState('');
+  const [routineChannelId, setRoutineChannelId] = useState('');
+  const [routineIntervalMin, setRoutineIntervalMin] = useState('60');
+  const [routinePrompt, setRoutinePrompt] = useState('');
+  const [routineBudget, setRoutineBudget] = useState('2.00');
+
+  // My Preferences form state
+  const [prefName, setPrefName] = useState('');
+  const [prefEmail, setPrefEmail] = useState('');
+
+  // Activity & Safety filters & Simulator
   const [policySearch, setPolicySearch] = useState('');
   const [sidebarSearch, setSidebarSearch] = useState('');
-  const [nobodyWatchingOnly, setNobodyWatchingOnly] = useState(false);
+  const [automaticOnly, setAutomaticOnly] = useState(false);
   const [simBotId, setSimBotId] = useState('');
   const [simCapability, setSimCapability] = useState('workspace_write');
   const [simInitiator, setSimInitiator] = useState<'person' | 'routine' | 'handoff'>('routine');
@@ -157,7 +403,7 @@ export function App() {
 
   function notify(text: string) {
     setToast(text);
-    setTimeout(() => setToast((cur) => (cur === text ? null : cur)), 3600);
+    setTimeout(() => setToast((cur) => (cur === text ? null : cur)), 3800);
   }
 
   function selectTab(next: NavTab) {
@@ -174,6 +420,17 @@ export function App() {
     setTab('workspace');
     setMobilePane('chat');
     setDrawerOpen(false);
+  }
+
+  function updateComputerDefaultPref(next: boolean) {
+    setShowComputerDefault(next);
+    setShowComputerPane(next);
+    try {
+      localStorage.setItem(PREF_SHOW_COMPUTER_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+    notify(next ? 'Coworker Computer panel will stay open by default.' : 'Coworker Computer panel will stay hidden by default.');
   }
 
   function renderBotIcon(slug: string) {
@@ -228,18 +485,24 @@ export function App() {
       if (!res.ok) return;
       const data = (await res.json()) as WorkspaceState;
       setState(data);
-      if (data.activeUser && data.activeUser.id !== uid) {
-        setUserId(data.activeUser.id);
+      if (data.activeUser) {
+        if (data.activeUser.id !== uid) setUserId(data.activeUser.id);
+        setPrefName(data.activeUser.displayName);
+        setPrefEmail(data.activeUser.email);
       }
       if (data.bots.length > 0) {
         setSimBotId((prev) => (prev && data.bots.some((b) => b.id === prev) ? prev : data.bots[0]!.id));
+        setRoutineBotId((prev) => (prev && data.bots.some((b) => b.id === prev) ? prev : data.bots[0]!.id));
       }
       setActiveChannelId((prev) => {
         if (prev && data.channels.some((c) => c.id === prev)) return prev;
         return data.channels[0]?.id ?? '';
       });
+      if (data.channels.length > 0) {
+        setRoutineChannelId((prev) => (prev && data.channels.some((c) => c.id === prev) ? prev : data.channels[0]!.id));
+      }
     } catch {
-      // Offline — banner will inform the user
+      // Offline banner informs user
     }
   }
 
@@ -258,7 +521,7 @@ export function App() {
         setActiveChannelId(data.channel.id);
         setTab('workspace');
         setDrawerOpen(false);
-        notify('Setup Architect ready — propose coworkers, channels, or routines via chat.');
+        notify('Setup Architect is ready — describe what coworkers or channels you need.');
       }
     } finally {
       setBusy(false);
@@ -287,23 +550,23 @@ export function App() {
         setAddModelOpen(false);
         setModelDraft((prev) => ({ ...prev, apiKey: '' }));
         await refreshState(userId);
-        notify(`Saved encrypted model provider "${modelDraft.model}".`);
+        notify(`Saved AI model "${modelDraft.model}" and set as active.`);
       }
     } finally {
       setBusy(false);
     }
   }
 
-  async function setDefaultModel(id: string) {
-    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(id)}/default`, { method: 'POST' });
+  async function setDefaultModel(ep: ModelEndpoint) {
+    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(ep.id)}/default`, { method: 'POST' });
     await refreshState(userId);
-    notify(`Active model endpoint switched to ${id}.`);
+    notify(`Now using ${ep.label} (${ep.model}) as the active AI model.`);
   }
 
-  async function deleteModel(id: string) {
-    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  async function deleteModel(ep: ModelEndpoint) {
+    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(ep.id)}`, { method: 'DELETE' });
     await refreshState(userId);
-    notify(`Removed model endpoint ${id}.`);
+    notify(`Removed ${ep.label}.`);
   }
 
   async function handleCreateBot(e: React.FormEvent) {
@@ -338,7 +601,7 @@ export function App() {
           setActiveChannelId(data.channel.id);
           setTab('workspace');
         }
-        notify(`Provisioned AI coworker "${data.bot.name}".`);
+        notify(`Created coworker "${data.bot.name}".`);
       }
     } finally {
       setBusy(false);
@@ -350,12 +613,13 @@ export function App() {
     if (!newChanName.trim() || !userId || !state) return;
     setBusy(true);
     try {
+      const cleanName = newChanName.trim().startsWith('#') ? newChanName.trim() : `#${newChanName.trim()}`;
       const res = await fetch('/api/v1/orgs/default/channels', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: newChanName.trim(),
-          kind: newChanKind,
+          name: cleanName,
+          kind: 'group_multi_bot',
           createdByUserId: userId,
           memberUserIds: state.users.map((u) => u.id),
           botIds: state.bots.map((b) => b.id),
@@ -368,7 +632,7 @@ export function App() {
         await refreshState(userId);
         setActiveChannelId(channel.id);
         setTab('workspace');
-        notify(`Created channel "${channel.name}".`);
+        notify(`Created channel ${channel.name}.`);
       }
     } finally {
       setBusy(false);
@@ -387,7 +651,7 @@ export function App() {
           displayName: newUserName.trim(),
           email: newUserEmail.trim(),
           roles: newUserRole === 'admin' ? ['admin', 'member'] : ['member'],
-          groups: ['all-employees'],
+          groups: newUserRole === 'admin' ? ['all-employees', 'approvers'] : ['all-employees'],
         }),
       });
       if (res.ok) {
@@ -396,7 +660,145 @@ export function App() {
         setNewUserName('');
         setNewUserEmail('');
         await refreshState(userId);
-        notify(`Added user "${user.displayName}".`);
+        notify(`Added ${user.displayName} to your team.`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function updateUser(targetId: string, patch: { displayName?: string; email?: string; roles?: string[]; active?: boolean }, successMsg: string) {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/v1/orgs/default/users/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        await refreshState(userId);
+        notify(successMsg);
+      } else {
+        notify('Could not update team member.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSavePreferences(e: React.FormEvent) {
+    e.preventDefault();
+    if (!userId || !prefName.trim() || !prefEmail.trim()) return;
+    await updateUser(
+      userId,
+      { displayName: prefName.trim(), email: prefEmail.trim() },
+      'Saved your profile preferences.',
+    );
+  }
+
+  async function toggleConnectorConnection(c: ConnectorItem) {
+    if (!userId) return;
+    setBusy(true);
+    try {
+      if (c.userConnected) {
+        await fetch('/api/v1/orgs/default/connectors/disconnect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId, connectorId: c.id }),
+        });
+        notify(`Disconnected ${c.name}.`);
+      } else {
+        await fetch('/api/v1/orgs/default/connectors/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId, connectorId: c.id, grantAllBots: true }),
+        });
+        notify(`Connected ${c.name}.`);
+      }
+      await refreshState(userId);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleBotConnectorGrant(botId: string, connectorId: string, currentlyGranted: boolean) {
+    await fetch('/api/v1/orgs/default/connectors/grant', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ botId, connectorId, granted: !currentlyGranted }),
+    });
+    await refreshState(userId);
+  }
+
+  async function handleAddMcp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!mcpName.trim() || !mcpUrl.trim()) return;
+    setBusy(true);
+    try {
+      const slugId = mcpName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || `mcp-${Date.now()}`;
+      const res = await fetch('/api/v1/orgs/default/connectors/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: slugId,
+          name: mcpName.trim(),
+          url: mcpUrl.trim(),
+          apiKey: mcpApiKey.trim() || undefined,
+          grantAllBots: mcpGrantAll,
+          tools: [{ name: 'run_tool', description: `Run tools provided by ${mcpName.trim()}`, effect: 'write' }],
+        }),
+      });
+      if (res.ok) {
+        if (userId) {
+          await fetch('/api/v1/orgs/default/connectors/connect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ userId, connectorId: `mcp_${slugId}`, grantAllBots: mcpGrantAll }),
+          });
+        }
+        setAddMcpOpen(false);
+        setMcpName('');
+        setMcpUrl('');
+        setMcpApiKey('');
+        await refreshState(userId);
+        notify(`Connected MCP server "${mcpName.trim()}".`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateRoutine(e: React.FormEvent) {
+    e.preventDefault();
+    if (!routineName.trim() || !routineBotId || !routineChannelId || !routinePrompt.trim() || !userId) return;
+    setBusy(true);
+    try {
+      const intervalMs = Math.max(1, Number(routineIntervalMin) || 60) * 60_000;
+      const maxDailyUsd = Math.max(0.5, Number(routineBudget) || 2.0);
+      const res = await fetch('/api/v1/orgs/default/routines', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: routineName.trim(),
+          botId: routineBotId,
+          channelId: routineChannelId,
+          ownerUserId: userId,
+          triggerKind: 'interval',
+          intervalMs,
+          prompt: routinePrompt.trim(),
+          maxDailyUsd,
+        }),
+      });
+      if (res.ok) {
+        setAddRoutineOpen(false);
+        setRoutineName('');
+        setRoutinePrompt('');
+        await refreshState(userId);
+        notify(`Created automation "${routineName.trim()}".`);
       }
     } finally {
       setBusy(false);
@@ -423,14 +825,12 @@ export function App() {
     if (activeChannelId) void refreshMessages(activeChannelId);
   }, [activeChannelId]);
 
-  // Sync OS Dock / Home Screen app badge count with pending guarded approvals
   useEffect(() => {
     if (!state) return;
     const count = state.approvals.filter((a) => a.status === 'pending').length;
     pwa.syncAppBadge(count);
   }, [state, pwa]);
 
-  // Live SSE realtime stream with Last-Event-ID replay
   useEffect(() => {
     if (!pwa.isOnline) return;
     const es = new EventSource('/api/v1/orgs/default/events?channelId=*');
@@ -482,7 +882,7 @@ export function App() {
       });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
-        notify(`Error: ${err.detail ?? err.error ?? `HTTP ${res.status}`}`);
+        notify(`Could not send message: ${err.detail ?? err.error ?? `HTTP ${res.status}`}`);
       }
       await Promise.all([refreshMessages(activeChannelId), refreshState(userId)]);
     } catch (err) {
@@ -494,43 +894,65 @@ export function App() {
   }
 
   async function resolveApproval(ap: Approval, decision: 'approve' | 'deny') {
-    const res = await fetch(`/api/v1/orgs/default/approvals/${ap.requestId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        approverUserId: userId,
-        decision,
-        actionToken: ap.actionToken,
-        inputHash: ap.inputHash,
-      }),
-    });
-    if (res.ok) {
-      notify(decision === 'approve' ? `Approved & executed ${ap.capability} with HMAC receipt.` : `Denied ${ap.capability}.`);
-    } else {
-      const err = (await res.json()) as { detail?: string };
-      notify(`Blocked: ${err.detail ?? 'Authorization failed'}`);
+    setResolvingId(ap.requestId);
+    try {
+      const res = await fetch(`/api/v1/orgs/default/approvals/${ap.requestId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          approverUserId: userId,
+          decision,
+          actionToken: ap.actionToken,
+          inputHash: ap.inputHash,
+        }),
+      });
+      const label = formatApprovalTitle(ap.capability, ap.input);
+      if (res.ok) {
+        notify(decision === 'approve' ? `Approved: ${label}.` : `Denied: ${label}.`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not complete approval: ${err.detail ?? 'Authorization check failed'}`);
+      }
+      await Promise.all([
+        refreshState(userId),
+        activeChannelId ? refreshMessages(activeChannelId) : Promise.resolve(),
+      ]);
+    } finally {
+      setResolvingId(null);
     }
-    await Promise.all([refreshState(userId), refreshMessages(activeChannelId)]);
   }
 
-  async function toggleKill(bot: Bot) {
+  async function togglePauseBot(bot: Bot) {
     const action = bot.frozen ? 'resume' : 'kill';
     await fetch(`/api/v1/orgs/default/bots/${bot.id}/${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ actorUserId: userId }),
     });
-    notify(bot.frozen ? `Resumed ${bot.name}.` : `Kill Switch froze ${bot.name} & stopped sandboxes.`);
+    notify(bot.frozen ? `Resumed ${bot.name}.` : `Paused ${bot.name}.`);
     await refreshState(userId);
   }
 
-  async function killOrgAll() {
+  async function pauseAllCoworkers() {
+    if (!window.confirm('Pause all AI coworkers and stop their active computers? You can resume them anytime from Settings.')) {
+      return;
+    }
     await fetch('/api/v1/orgs/default/kill-org', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ actorUserId: userId }),
     });
-    notify('Org-wide Kill Switch triggered: all bots & computers stopped.');
+    notify('All coworkers have been paused.');
+    await refreshState(userId);
+  }
+
+  async function resumeAllCoworkers() {
+    await fetch('/api/v1/orgs/default/resume-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actorUserId: userId }),
+    });
+    notify('All coworkers are active again.');
     await refreshState(userId);
   }
 
@@ -543,10 +965,14 @@ export function App() {
       body: JSON.stringify({ scopeKey: comp.scopeKey, userId }),
     });
     if (res.ok) {
-      notify(taking ? `Took exclusive control of ${comp.computerId} (bot paused).` : `Released control of ${comp.computerId}.`);
+      notify(
+        taking
+          ? 'You are now in control of the coworker screen (coworker paused).'
+          : 'Handed control back to the coworker.',
+      );
     } else {
-      const err = (await res.json()) as { detail?: string };
-      notify(`Control error: ${err.detail ?? 'Locked'}`);
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not switch screen control: ${err.detail ?? 'Currently in use'}`);
     }
     await refreshState(userId);
   }
@@ -575,7 +1001,7 @@ export function App() {
     });
     if (res.ok) {
       const data = (await res.json()) as { relPath: string };
-      notify(`Reverted checkpoint ${checkpointId.slice(0, 12)} -> restored ${data.relPath}.`);
+      notify(`Restored ${data.relPath} to its previous state.`);
     }
     await refreshState(userId);
   }
@@ -586,7 +1012,7 @@ export function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
     });
-    notify(`Memory ${status}.`);
+    notify(status === 'approved' ? 'Saved knowledge approved.' : 'Saved knowledge paused.');
     await refreshState(userId);
   }
 
@@ -597,7 +1023,7 @@ export function App() {
       body: JSON.stringify({}),
     });
     const data = (await res.json()) as { fired: boolean; reason?: string };
-    notify(data.fired ? 'Routine executed (logged with initiatorKind=routine).' : `Routine skipped: ${data.reason}`);
+    notify(data.fired ? 'Automation ran successfully.' : `Automation skipped: ${data.reason ?? 'Budget or pause rule'}`);
     await Promise.all([refreshState(userId), refreshMessages(activeChannelId)]);
   }
 
@@ -616,7 +1042,7 @@ export function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
-    notify('Connector access request approved & granted to bot.');
+    notify('App access approved for coworker.');
     await refreshState(userId);
   }
 
@@ -629,11 +1055,11 @@ export function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         userId,
-        device: pwa.isInstalled ? 'Installed PWA' : 'Web Browser',
+        device: pwa.isInstalled ? 'Installed App' : 'Web Browser',
         subscribedAt: new Date().toISOString(),
       }),
     });
-    notify('Push approval alerts registered for this device.');
+    notify('Browser alerts enabled for approval requests.');
     await refreshState(userId);
   }
 
@@ -653,8 +1079,13 @@ export function App() {
     return state.computers.find((c) => c.botId === botId) ?? state.computers[0];
   }, [state, activeChannel]);
 
+  const activeDirectBot = useMemo(() => {
+    if (!state || !activeChannel || activeChannel.kind === 'group_multi_bot') return undefined;
+    return state.bots.find((b) => b.id === activeChannel.botIds[0]);
+  }, [state, activeChannel]);
+
   if (!state) {
-    return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Connecting to Grantbound Workforce Control Plane…</div>;
+    return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Loading Grantbound Workforce…</div>;
   }
 
   if (state.users.length === 0) {
@@ -674,39 +1105,52 @@ export function App() {
     );
   }
 
+  const isAdmin = Boolean(state.activeUser?.roles.includes('admin'));
+  const groupChannels = state.channels.filter((ch) => ch.kind === 'group_multi_bot');
+  const botById = new Map(state.bots.map((b) => [b.id, b]));
+  const channelById = new Map(state.channels.map((c) => [c.id, c]));
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
   const channelPendingApprovals = pendingApprovals.filter((a) => a.channelId === activeChannelId);
   const pendingMemories = state.memories.filter((m) => m.status === 'pending_review');
   const unattendedBlocked = state.auditEvents.filter((e) => e.initiatorKind !== 'person' && e.decision === 'denied').length;
-  const filteredMatrix = state.policyMatrix.filter((row) =>
-    `${row.botName} ${row.capability} ${row.resource} ${row.mode}`.toLowerCase().includes(policySearch.toLowerCase()),
-  );
-  const filteredAudit = nobodyWatchingOnly
+  const activeModel = state.modelEndpoints.find((e) => e.isDefault) ?? state.modelEndpoints[0];
+
+  const filteredMatrix = state.policyMatrix.filter((row) => {
+    const meta = getCapabilityMeta(row.capability);
+    return `${row.botName} ${meta.shortLabel} ${meta.category} ${row.capability}`
+      .toLowerCase()
+      .includes(policySearch.toLowerCase());
+  });
+  const filteredAudit = automaticOnly
     ? state.auditEvents.filter((e) => e.initiatorKind !== 'person')
     : state.auditEvents;
 
   const checkpointById = new Map(state.checkpoints.map((c) => [c.id, c]));
 
+  const activeChatTitle = activeChannel
+    ? activeChannel.kind === 'group_multi_bot'
+      ? activeChannel.name
+      : cleanDirectChannelName(activeChannel.name)
+    : 'Workspace';
+
   const mobileBarTitle =
     tab === 'workspace'
-      ? activeChannel?.name ?? 'Workspace'
-      : tab === 'control-plane'
-        ? 'Security Control Plane'
-        : tab === 'routines'
-          ? 'Routines & Memory'
-          : tab === 'connectors'
-            ? 'Connectors & BYOM'
-            : 'Approvals Inbox';
+      ? activeChatTitle
+      : tab === 'approvals'
+        ? 'Approvals'
+        : tab === 'apps'
+          ? 'Apps & AI Models'
+          : tab === 'automations'
+            ? 'Automations'
+            : tab === 'activity'
+              ? 'Activity & Safety'
+              : 'Settings';
 
   return (
     <div className="app-shell">
-      {/* Mobile Top App Bar (visible <= 860px) */}
+      {/* Mobile Top Bar */}
       <header className="mobile-top-bar">
-        <button
-          className="mobile-menu-btn"
-          aria-label="Open Workspace Menu"
-          onClick={() => setDrawerOpen(true)}
-        >
+        <button className="mobile-menu-btn" aria-label="Open Workspace Menu" onClick={() => setDrawerOpen(true)}>
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
             <line x1="3" y1="6" x2="21" y2="6" />
             <line x1="3" y1="12" x2="21" y2="12" />
@@ -716,22 +1160,15 @@ export function App() {
 
         <div className="mobile-top-title">
           <strong>{mobileBarTitle}</strong>
-          <span>{state.activeUser?.displayName} · {sseConnected ? 'Live' : 'Reconnecting'}</span>
+          <span>
+            {state.activeUser?.displayName} · {sseConnected ? 'Connected' : 'Reconnecting'}
+          </span>
         </div>
-
-        {!pwa.isInstalled ? (
-          <button className="mobile-install-pill" onClick={() => void handleInstallClick()}>
-            + Install
-          </button>
-        ) : (
-          <span className="pill pill-green" style={{ fontSize: 10.5 }}>App</span>
-        )}
       </header>
 
-      {/* Mobile Drawer Backdrop */}
       {drawerOpen && <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} />}
 
-      {/* Left Navigation Sidebar (Desktop permanent / Mobile slide-over drawer) */}
+      {/* Left Sidebar */}
       <aside className={`sidebar ${drawerOpen ? 'drawer-open' : ''}`}>
         <div className="brand-row">
           <div className="brand-mark" aria-hidden="true">
@@ -742,13 +1179,9 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Grantbound</div>
-            <div className="brand-sub">Workforce · Sovereign</div>
+            <div className="brand-sub">Workforce</div>
           </div>
-          <button
-            className="sidebar-close-btn"
-            aria-label="Close Menu"
-            onClick={() => setDrawerOpen(false)}
-          >
+          <button className="sidebar-close-btn" aria-label="Close Menu" onClick={() => setDrawerOpen(false)}>
             ✕
           </button>
         </div>
@@ -756,25 +1189,32 @@ export function App() {
         <div className="principal-pill">
           <span className="bot-status-dot online" />
           <select
-            aria-label="Active Principal"
+            aria-label="Current User"
             className="principal-select"
             value={userId}
-            onChange={(e) => { setUserId(e.target.value); setActiveChannelId(''); setDrawerOpen(false); }}
+            onChange={(e) => {
+              setUserId(e.target.value);
+              setActiveChannelId('');
+              setDrawerOpen(false);
+            }}
           >
             {state.users.map((u) => (
               <option key={u.id} value={u.id}>
-                {u.displayName} {u.active ? '' : '(Deactivated)'}
+                {u.displayName} {u.active ? '' : '(Inactive)'}
               </option>
             ))}
           </select>
           <button
             type="button"
-            className="kill-btn resume"
-            style={{ background: '#374151', color: '#e5e7eb' }}
-            onClick={() => setCreateUserOpen(true)}
-            title="Add teammate"
+            className="kill-btn"
+            style={{ opacity: 1, background: '#374151', color: '#e5e7eb', borderColor: '#4b5563' }}
+            onClick={() => {
+              setSettingsTab('preferences');
+              selectTab('settings');
+            }}
+            title="My Preferences"
           >
-            +
+            ⚙
           </button>
         </div>
 
@@ -782,38 +1222,39 @@ export function App() {
           <input
             type="text"
             className="sidebar-search"
-            placeholder="Search workspace..."
+            placeholder="Search coworkers & channels…"
             aria-label="Search coworkers and channels"
             value={sidebarSearch}
             onChange={(e) => setSidebarSearch(e.target.value)}
           />
-          <span className="sidebar-search-kbd">⌘K</span>
         </div>
 
+        {/* Coworkers (Direct 1-on-1 Chats) */}
         <div>
-          <div className="sidebar-label">AI Coworkers</div>
+          <div className="sidebar-label">Coworkers (Direct Chat)</div>
           {state.bots
             .filter((b) => b.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase()))
             .map((b) => {
-              const isSelected = tab === 'workspace' && activeChannel?.botIds[0] === b.id && activeChannel?.kind !== 'group_multi_bot';
+              const isSelected =
+                tab === 'workspace' &&
+                activeChannel?.kind !== 'group_multi_bot' &&
+                activeChannel?.botIds[0] === b.id;
               return (
                 <div key={b.id} className={`coworker-item ${isSelected ? 'active' : ''}`}>
-                  <button
-                    type="button"
-                    className="coworker-select-btn"
-                    onClick={() => selectCoworker(b)}
-                  >
+                  <button type="button" className="coworker-select-btn" onClick={() => selectCoworker(b)}>
                     <span className="coworker-ico">{renderBotIcon(b.slug)}</span>
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{b.name}</span>
-                    <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                      {b.name}
+                    </span>
+                    <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} title={b.frozen ? 'Paused' : 'Active'} />
                   </button>
                   <button
                     type="button"
                     className={`kill-btn ${b.frozen ? 'resume' : ''}`}
-                    onClick={() => void toggleKill(b)}
-                    title={b.frozen ? `Resume ${b.name}` : `Kill Switch: freeze ${b.name}`}
+                    onClick={() => void togglePauseBot(b)}
+                    title={b.frozen ? `Resume ${b.name}` : `Pause ${b.name}`}
                   >
-                    {b.frozen ? 'Resume' : 'Kill'}
+                    {b.frozen ? 'Resume' : 'Pause'}
                   </button>
                 </div>
               );
@@ -828,116 +1269,176 @@ export function App() {
           )}
         </div>
 
+        {/* Team Channels ONLY (never Direct channels) */}
         <div>
-          <div className="sidebar-label">Channels</div>
-          {state.channels
+          <div className="sidebar-label">Team Channels</div>
+          {groupChannels
             .filter((ch) => ch.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase()))
             .map((ch) => {
+              const isSelected = tab === 'workspace' && activeChannel?.kind === 'group_multi_bot' && ch.id === activeChannelId;
               const guarded = state.channelGuardrails.some((g) => g.channelId === ch.id && g.armed);
               return (
                 <button
                   key={ch.id}
-                  className={`channel-btn ${ch.id === activeChannelId && tab === 'workspace' ? 'active' : ''}`}
-                  onClick={() => { setActiveChannelId(ch.id); setTab('workspace'); setMobilePane('chat'); setDrawerOpen(false); }}
+                  className={`channel-btn ${isSelected ? 'active' : ''}`}
+                  onClick={() => {
+                    setActiveChannelId(ch.id);
+                    setTab('workspace');
+                    setMobilePane('chat');
+                    setDrawerOpen(false);
+                  }}
                 >
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name}</span>
-                  {guarded && <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }}>P50</span>}
+                  {guarded && (
+                    <span style={{ fontSize: 10, color: '#fbbf24', fontWeight: 700 }} title="Extra review active">
+                      Review
+                    </span>
+                  )}
                 </button>
               );
             })}
+          {groupChannels.length === 0 && (
+            <div style={{ fontSize: 11.5, color: '#6b7280', padding: '4px 8px' }}>No team channels yet</div>
+          )}
           <button type="button" className="sidebar-add-btn" onClick={() => setCreateChannelOpen(true)}>
             + New Channel
           </button>
         </div>
 
+        {/* Primary Workspace Navigation */}
         <nav className="nav-stack" aria-label="Primary Navigation">
-          <div className="sidebar-label">Navigation</div>
-          <button className={`nav-item ${tab === 'control-plane' ? 'active' : ''}`} onClick={() => selectTab('control-plane')}>
-            <span>Policies &amp; Control Plane</span>
+          <div className="sidebar-label">Workspace</div>
+          <button className={`nav-item ${tab === 'approvals' ? 'active' : ''}`} onClick={() => selectTab('approvals')}>
+            <span>Approvals</span>
+            {pendingApprovals.length > 0 && <span className="nav-badge">{pendingApprovals.length}</span>}
           </button>
-          <button className={`nav-item ${tab === 'routines' ? 'active' : ''}`} onClick={() => selectTab('routines')}>
-            <span>Routines &amp; Memory</span>
+          <button className={`nav-item ${tab === 'apps' ? 'active' : ''}`} onClick={() => selectTab('apps')}>
+            <span>Apps &amp; AI Models</span>
+          </button>
+          <button className={`nav-item ${tab === 'automations' ? 'active' : ''}`} onClick={() => selectTab('automations')}>
+            <span>Automations</span>
             {pendingMemories.length > 0 && <span className="nav-badge">{pendingMemories.length}</span>}
           </button>
-          <button className={`nav-item ${tab === 'connectors' ? 'active' : ''}`} onClick={() => selectTab('connectors')}>
-            <span>Connectors &amp; BYOM</span>
+          <button className={`nav-item ${tab === 'activity' ? 'active' : ''}`} onClick={() => selectTab('activity')}>
+            <span>Activity &amp; Safety</span>
           </button>
-          <button className={`nav-item ${tab === 'mobile' ? 'active' : ''}`} onClick={() => selectTab('mobile')}>
-            <span>Approvals Inbox (PWA)</span>
-            {pendingApprovals.length > 0 && <span className="nav-badge">{pendingApprovals.length}</span>}
+          <button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => selectTab('settings')}>
+            <span>Settings</span>
           </button>
         </nav>
 
         <div className="sidebar-footer">
-          {pwa.isInstalled ? (
-            <div className="pwa-installed-badge">
-              <span>✓ Installed Standalone App</span>
-            </div>
-          ) : (
-            <button className="pwa-install-btn" onClick={() => void handleInstallClick()}>
-              <span>⬇ Install Desktop / Mobile App</span>
-            </button>
-          )}
-          <button className="org-kill-btn" onClick={() => void killOrgAll()}>
-            ORG EMERGENCY STOP
-          </button>
           <div className="sse-status">
-            <span>{sseConnected ? '● SSE Live Stream' : '○ Connecting SSE'}</span>
-            <span>{state.auditChain.valid ? `Chain OK (${state.auditChain.checked})` : 'Chain Error'}</span>
+            <span>{sseConnected ? '● Connected' : '○ Reconnecting…'}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsTab('team');
+                selectTab('settings');
+              }}
+              style={{ background: 'none', border: 'none', color: '#9ca3af', fontSize: 11, cursor: 'pointer', padding: 0 }}
+            >
+              {state.users.length} {state.users.length === 1 ? 'member' : 'members'}
+            </button>
           </div>
         </div>
       </aside>
 
-      {/* Main Content */}
+      {/* Main Area */}
       <main className="main-area">
         {!pwa.isOnline && (
           <div className="pwa-banner offline" role="status">
-            <span>Offline — Control Plane unreachable. Guarded approvals are fail-closed until reconnected.</span>
+            <span>You&apos;re offline. Reconnect to chat with coworkers or approve actions.</span>
           </div>
         )}
         {pwa.updateAvailable && (
           <div className="pwa-banner update" role="status">
             <span>A newer version of Grantbound Workforce is ready.</span>
-            <button className="btn btn-primary btn-sm" onClick={() => pwa.applyUpdate()}>Reload App</button>
+            <button className="btn btn-primary btn-sm" onClick={() => pwa.applyUpdate()}>
+              Reload
+            </button>
           </div>
         )}
         {toast && (
-          <div style={{ background: '#0f172a', color: '#f8fafc', padding: '9px 18px', fontSize: 12.5, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div
+            style={{
+              background: '#0f172a',
+              color: '#f8fafc',
+              padding: '9px 18px',
+              fontSize: 12.5,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+            }}
+          >
             <span>{toast}</span>
-            <button onClick={() => setToast(null)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>✕</button>
+            <button onClick={() => setToast(null)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>
+              ✕
+            </button>
           </div>
         )}
 
-        {/* TAB 1: WORKSPACE + LIVE ISOLATED COMPUTER */}
+        {/* TAB 1: WORKSPACE CHAT + COLLAPSIBLE COWORKER COMPUTER */}
         {tab === 'workspace' && (
-          <div className="workspace-split">
-            {/* Mobile-only switcher between Chat and Live Isolated Computer */}
+          <div className={`workspace-split ${showComputerPane ? '' : 'computer-hidden'}`}>
+            {/* Mobile-only switcher between Chat and Computer */}
             <div className="mobile-pane-toggle">
               <button className={mobilePane === 'chat' ? 'active' : ''} onClick={() => setMobilePane('chat')}>
-                Conversation ({messages.length})
+                Chat ({messages.length})
               </button>
-              <button className={mobilePane === 'computer' ? 'active' : ''} onClick={() => setMobilePane('computer')}>
-                Live Computer {activeComputer?.controlledByUserId ? '· Lock' : ''}
+              <button
+                className={mobilePane === 'computer' ? 'active' : ''}
+                onClick={() => {
+                  setShowComputerPane(true);
+                  setMobilePane('computer');
+                }}
+              >
+                Computer {activeComputer?.controlledByUserId ? '· You Control' : ''}
               </button>
             </div>
 
             <section className={`chat-pane ${mobilePane === 'computer' ? 'mobile-hidden' : ''}`}>
               <header className="pane-header">
-                <div>
-                  <h1 className="pane-title">{activeChannel?.name ?? 'Select a Channel'}</h1>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <h1 className="pane-title">{activeChatTitle}</h1>
+                    {activeChannel && (
+                      <span className={`pill ${activeChannel.kind === 'group_multi_bot' ? 'pill-blue' : 'pill-slate'}`}>
+                        {activeChannel.kind === 'group_multi_bot' ? 'Team Channel' : 'Direct Message'}
+                      </span>
+                    )}
+                    {activeDirectBot?.frozen && <span className="pill pill-red">Paused</span>}
+                  </div>
                   <div className="pane-subtitle">
-                    {activeChannel?.kind === 'group_multi_bot'
-                      ? `Multiplayer Room · ${activeChannel.memberUserIds.length} humans, ${activeChannel.botIds.length} bots · Channel-Scoped Memory`
-                      : 'Direct 1:1 Sandbox · Dedicated Per-(User, Bot) Credentials & Filesystem'}
+                    {!activeChannel
+                      ? 'Choose a coworker or team channel from the sidebar'
+                      : activeChannel.kind === 'group_multi_bot'
+                        ? `${activeChannel.memberUserIds.length} ${activeChannel.memberUserIds.length === 1 ? 'person' : 'people'} · ${activeChannel.botIds.length} ${activeChannel.botIds.length === 1 ? 'coworker' : 'coworkers'}`
+                        : `Private 1-on-1 chat with ${cleanDirectChannelName(activeChannel.name)}`}
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   {activeChannelGuardrail ? (
-                    <span className="pill pill-amber" title={activeChannelGuardrail.triggerUri}>
-                      GUARDRAIL P50 ARMED
+                    <span
+                      className="pill pill-amber"
+                      title="External content was read in this chat. Sensitive actions will ask for your approval first."
+                    >
+                      Extra Review Active
                     </span>
                   ) : (
-                    <span className="pill pill-green">Policy: Deny-by-Default</span>
+                    <span className="pill pill-green" title="Sensitive actions always ask for your approval before running.">
+                      Protected
+                    </span>
+                  )}
+                  {activeChannel && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setShowComputerPane((v) => !v)}
+                      title="View this coworker's browser, terminal, and network activity"
+                    >
+                      {showComputerPane ? 'Hide Computer' : 'Show Computer'}
+                    </button>
                   )}
                 </div>
               </header>
@@ -945,9 +1446,9 @@ export function App() {
               <div className="message-feed">
                 {!activeChannel && (
                   <div className="empty-state-card">
-                    <strong style={{ fontSize: 15 }}>Your workspace is ready</strong>
+                    <strong style={{ fontSize: 15 }}>Welcome to your workspace</strong>
                     <div style={{ fontSize: 13, color: '#6b7280' }}>
-                      Launch the Grantbound-governed Setup Architect to configure coworkers, channels, and routines via chat (with HMAC approval cards), or create them manually.
+                      Use the Setup Architect to create coworkers and channels through chat, or add your first coworker manually.
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                       <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void launchSetupArchitect()}>
@@ -957,7 +1458,7 @@ export function App() {
                         + New Coworker
                       </button>
                       <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(true)}>
-                        Configure Model Provider
+                        Set Up AI Model
                       </button>
                     </div>
                   </div>
@@ -967,69 +1468,50 @@ export function App() {
                   <div key={m.id} className={`msg-card ${m.authorType}`}>
                     <div className="msg-meta">
                       <span className="msg-author">{m.authorName}</span>
-                      <span>{m.authorType} · {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                      <span>
+                        {m.authorType === 'bot' ? 'Coworker' : m.authorType === 'human' ? 'You' : 'System'} ·{' '}
+                        {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </span>
                     </div>
                     <div className="msg-body">{m.content}</div>
                   </div>
                 ))}
 
-                {channelPendingApprovals.map((ap) => {
-                  const flatPayload =
-                    ap.input.payload && typeof ap.input.payload === 'object'
-                      ? { connectorId: ap.input.connectorId, toolName: ap.input.toolName, ...(ap.input.payload as Record<string, unknown>) }
-                      : ap.input;
-                  return (
-                    <div key={ap.requestId} className="approval-card">
-                      <div className="approval-head">
-                        <div>
-                          <div style={{ display: 'flex', gap: 6, marginBottom: 4, flexWrap: 'wrap' }}>
-                            {ap.guardrailTriggered && <span className="pill pill-amber">GUARDRAIL P50</span>}
-                            <span className="pill pill-slate"><code>{ap.capability}</code></span>
-                            <span className="pill pill-blue">HMAC: <code>{ap.inputHash.slice(0, 12)}…</code></span>
-                          </div>
-                          <div className="approval-title">Human Approval Required: {ap.capability}</div>
-                        </div>
-                      </div>
-                      <div className="approval-reason">{ap.reason}</div>
-                      <div className="approval-kv">
-                        {Object.entries(flatPayload).map(([k, v]) => (
-                          <div key={k} className="approval-kv-row">
-                            <span className="approval-kv-key">{k}</span>
-                            <span className="approval-kv-val">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>
-                          </div>
-                        ))}
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                        <button className="btn btn-danger-outline" onClick={() => void resolveApproval(ap, 'deny')}>
-                          Deny Action
-                        </button>
-                        <button className="btn btn-primary" onClick={() => void resolveApproval(ap, 'approve')}>
-                          🔒 Approve Action (HMAC-Bound)
-                        </button>
-                      </div>
-                      <div style={{ marginTop: 8, fontSize: 11.5, color: '#6b7280' }}>
-                        Grantbound Sandbox: Action isolated inside bot microVM. Waiting for HMAC-bound authorization.
-                      </div>
-                    </div>
-                  );
-                })}
+                {channelPendingApprovals.map((ap) => (
+                  <ApprovalCard
+                    key={ap.requestId}
+                    approval={ap}
+                    busy={resolvingId === ap.requestId}
+                    onResolve={(decision) => void resolveApproval(ap, decision)}
+                  />
+                ))}
               </div>
 
               <div className="composer-wrap">
                 <div className="quick-chips">
                   {activeChannel?.name.toLowerCase().includes('setup architect') ? (
                     <>
-                      <button className="chip" onClick={() => void send('Create coworker named Deal Desk Bot')}>create coworker</button>
-                      <button className="chip" onClick={() => void send('Create channel #ops-war-room')}>create #ops-war-room</button>
-                      <button className="chip" onClick={() => void send('Create routine for daily morning summary')}>create daily routine</button>
+                      <button className="chip" onClick={() => void send('Create coworker named Deal Desk Bot')}>
+                        Create a coworker
+                      </button>
+                      <button className="chip" onClick={() => void send('Create channel #ops-war-room')}>
+                        Create #ops-war-room
+                      </button>
+                      <button className="chip" onClick={() => void send('Create routine for daily morning summary')}>
+                        Create daily summary
+                      </button>
                     </>
                   ) : (
                     <>
-                      <button className="chip" onClick={() => void send('read external vendor email ext-9914')}>read external</button>
-                      <button className="chip" onClick={() => void send('write note Q4 security review notes')}>write note</button>
-                      <button className="chip" onClick={() => void send('update salesforce OPP-2026-941')}>update salesforce</button>
-                      <button className="chip" onClick={() => void send('browse https://na142.salesforce.com/opportunity/941')}>browse salesforce</button>
-                      <button className="chip" onClick={() => void send('run shell whoami')}>run shell</button>
+                      <button className="chip" onClick={() => void send('write note Q4 planning summary')}>
+                        Save a note
+                      </button>
+                      <button className="chip" onClick={() => void send('browse https://na142.salesforce.com/opportunity/941')}>
+                        Open a web page
+                      </button>
+                      <button className="chip" onClick={() => void send('run shell whoami')}>
+                        Run a command
+                      </button>
                     </>
                   )}
                 </div>
@@ -1038,247 +1520,760 @@ export function App() {
                     className="composer-input"
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') void send(); }}
-                    placeholder='Message coworker or @mention…'
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void send();
+                    }}
+                    placeholder={
+                      activeChannel?.kind === 'group_multi_bot'
+                        ? `Message ${activeChannel.name} (use @coworker to address someone)…`
+                        : `Message ${activeChatTitle}…`
+                    }
                   />
-                  <button className="btn btn-primary" disabled={busy} onClick={() => void send()}>
-                    {busy ? 'Running…' : 'Send'}
+                  <button className="btn btn-primary" disabled={busy || !activeChannel} onClick={() => void send()}>
+                    {busy ? 'Sending…' : 'Send'}
                   </button>
                 </div>
               </div>
             </section>
 
-            {/* Right Pane: Live Isolated Bot Computer */}
-            <aside className={`computer-pane ${mobilePane === 'chat' ? 'mobile-hidden' : ''}`}>
-              <header className="pane-header">
-                <div>
-                  <div className="pane-title" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <span className={`bot-status-dot ${activeComputer?.status === 'running' ? 'online' : 'frozen'}`} />
-                    <span>Live Isolated Computer</span>
-                  </div>
-                  <div className="pane-subtitle">
-                    {activeComputer
-                      ? `${activeComputer.driver} · Egress: ${activeComputer.egressPolicy.mode}`
-                      : 'No active sandbox'}
-                  </div>
-                </div>
-                {activeComputer && (
-                  <button
-                    className={`btn btn-sm ${activeComputer.controlledByUserId ? 'btn-primary' : 'btn-dark'}`}
-                    onClick={() => void toggleTakeControl(activeComputer)}
-                  >
-                    {activeComputer.controlledByUserId ? 'Release Control' : 'Take Control'}
-                  </button>
-                )}
-              </header>
-
-              <div className="tab-bar">
-                <button className={`tab-btn ${computerTab === 'screen' ? 'active' : ''}`} onClick={() => setComputerTab('screen')}>Live Screen</button>
-                <button className={`tab-btn ${computerTab === 'terminal' ? 'active' : ''}`} onClick={() => setComputerTab('terminal')}>Terminal (PTY)</button>
-                <button className={`tab-btn ${computerTab === 'egress' ? 'active' : ''}`} onClick={() => setComputerTab('egress')}>Egress Log</button>
-              </div>
-
-              <div className="computer-body">
-                {activeComputer ? (
-                  <>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <span className={`pill ${activeComputer.status === 'running' ? 'pill-green' : 'pill-red'}`}>
-                        VM: {activeComputer.status}
-                      </span>
-                      <span className="pill pill-slate">ID: <code>{activeComputer.computerId}</code></span>
-                      {activeComputer.controlledByUserId && (
-                        <span className="pill pill-blue">Human Lock: {activeComputer.controlledByUserId}</span>
-                      )}
+            {/* Right Pane: Collapsible Coworker Computer */}
+            {showComputerPane && (
+              <aside className={`computer-pane ${mobilePane === 'chat' ? 'mobile-hidden' : ''}`}>
+                <header className="pane-header">
+                  <div>
+                    <div className="pane-title" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <span className={`bot-status-dot ${activeComputer?.status === 'running' ? 'online' : 'frozen'}`} />
+                      <span>Coworker Computer</span>
                     </div>
-
-                    {computerTab === 'screen' && (
-                      <div className="browser-frame">
-                        <div className="browser-chrome">
-                          <div className="chrome-dots">
-                            <span className="chrome-dot" style={{ background: '#ef4444' }} />
-                            <span className="chrome-dot" style={{ background: '#f59e0b' }} />
-                            <span className="chrome-dot" style={{ background: '#10b981' }} />
-                          </div>
-                          <div className="browser-url">{activeComputer.page.url}</div>
-                        </div>
-                        <div className="browser-viewport">
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 6 }}>
-                            <strong style={{ fontSize: 13 }}>{activeComputer.page.title}</strong>
-                            <span className={`pill ${activeComputer.page.trust === 'untrusted' ? 'pill-amber' : 'pill-green'}`}>
-                              {activeComputer.page.trust === 'untrusted' ? 'UNTRUSTED → P50' : 'INTERNAL'}
-                            </span>
-                          </div>
-                          <div style={{ fontSize: 12, color: '#334155', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            {(activeComputer.page.previewLines ?? []).map((line, i) => (
-                              <div key={i} style={{ padding: '6px 8px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0', wordBreak: 'break-word' }}>
-                                {line}
-                              </div>
-                            ))}
-                          </div>
-                          <div style={{ marginTop: 12, padding: 8, borderRadius: 6, background: '#0f172a', color: '#94a3b8', fontSize: 11, textAlign: 'center', fontWeight: 600 }}>
-                            {activeComputer.controlledByUserId
-                              ? 'INTERACTIVE HANDOVER ACTIVE — BOT ACTIONS PAUSED'
-                              : 'SANDBOX VIEW ONLY · ZERO AMBIENT CREDENTIALS · IMDS BLOCKED'}
-                          </div>
-                        </div>
-                      </div>
+                    <div className="pane-subtitle">
+                      {activeComputer
+                        ? `Web Access: ${formatWebAccess(activeComputer.egressPolicy.mode)}`
+                        : 'Starts automatically when needed'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    {activeComputer && (
+                      <button
+                        className={`btn btn-sm ${activeComputer.controlledByUserId ? 'btn-primary' : 'btn-dark'}`}
+                        onClick={() => void toggleTakeControl(activeComputer)}
+                        title="Pause this coworker so you can interact with its browser directly (for example to sign in or inspect a page)."
+                      >
+                        {activeComputer.controlledByUserId ? 'Hand Back Control' : 'Take Over Screen'}
+                      </button>
                     )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setShowComputerPane(false)}
+                      title="Hide Computer Panel"
+                      aria-label="Hide Computer Panel"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </header>
 
-                    {computerTab === 'terminal' && (
-                      <div className="terminal-box">
-                        <div style={{ color: '#64748b', marginBottom: 8 }}># Isolated PTY · Ambient secrets scrubbed (PATH, HOME, LANG only)</div>
-                        {activeComputer.terminal.length === 0 ? (
-                          <div style={{ color: '#94a3b8' }}>No shell commands run yet. Try &quot;run shell whoami&quot;.</div>
+                <div className="tab-bar">
+                  <button className={`tab-btn ${computerTab === 'screen' ? 'active' : ''}`} onClick={() => setComputerTab('screen')}>
+                    Screen
+                  </button>
+                  <button className={`tab-btn ${computerTab === 'terminal' ? 'active' : ''}`} onClick={() => setComputerTab('terminal')}>
+                    Terminal
+                  </button>
+                  <button className={`tab-btn ${computerTab === 'network' ? 'active' : ''}`} onClick={() => setComputerTab('network')}>
+                    Network Activity
+                  </button>
+                </div>
+
+                <div className="computer-body">
+                  {activeComputer ? (
+                    <>
+                      <div className="helper-banner">
+                        {activeComputer.controlledByUserId ? (
+                          <>
+                            <strong>You&apos;re in control.</strong> The coworker is paused while you use its screen. Click{' '}
+                            <strong>Hand Back Control</strong> when you&apos;re done.
+                          </>
                         ) : (
-                          activeComputer.terminal.map((t) => (
-                            <div key={t.id} style={{ marginBottom: 10 }}>
-                              <div style={{ color: '#38bdf8' }}>$ {t.command}</div>
-                              <div style={{ color: '#e2e8f0', whiteSpace: 'pre-wrap' }}>{t.output}</div>
-                              <div style={{ color: '#64748b', fontSize: 10.5 }}>exit={t.exitCode} · env=[{t.scrubbedEnvKeys.join(', ')}]</div>
-                            </div>
-                          ))
+                          <>
+                            Watch what this coworker is doing in its private computer. Click <strong>Take Over Screen</strong>{' '}
+                            anytime to pause the coworker and take over yourself.
+                          </>
                         )}
                       </div>
-                    )}
 
-                    {computerTab === 'egress' && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                        <div style={{ fontSize: 12, color: '#475569' }}>
-                          Allowlist: <code>{activeComputer.egressPolicy.allowlistHosts.join(', ') || 'none (deny_all)'}</code>
-                        </div>
-                        {activeComputer.activity.map((a, idx) => (
-                          <div
-                            key={idx}
-                            style={{
-                              padding: '8px 10px',
-                              borderRadius: 6,
-                              fontSize: 12,
-                              background: a.kind === 'egress_blocked' ? '#fef2f2' : '#f8fafc',
-                              border: `1px solid ${a.kind === 'egress_blocked' ? '#fecaca' : '#e2e8f0'}`,
-                            }}
-                          >
-                            <div style={{ fontWeight: 700, fontSize: 11, color: a.kind === 'egress_blocked' ? '#b91c1c' : '#334155' }}>
-                              {a.kind.toUpperCase()}
+                      {computerTab === 'screen' && (
+                        <div className="browser-frame">
+                          <div className="browser-chrome">
+                            <div className="chrome-dots">
+                              <span className="chrome-dot" style={{ background: '#ef4444' }} />
+                              <span className="chrome-dot" style={{ background: '#f59e0b' }} />
+                              <span className="chrome-dot" style={{ background: '#10b981' }} />
                             </div>
-                            <div style={{ marginTop: 2, wordBreak: 'break-word' }}>{a.summary}</div>
+                            <div className="browser-url">{activeComputer.page.url}</div>
                           </div>
-                        ))}
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div style={{ fontSize: 13, color: '#64748b' }}>Send a message to provision an isolated per-bot computer.</div>
-                )}
-              </div>
+                          <div className="browser-viewport">
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 6 }}>
+                              <strong style={{ fontSize: 13 }}>{activeComputer.page.title}</strong>
+                              <span className={`pill ${activeComputer.page.trust === 'untrusted' ? 'pill-amber' : 'pill-green'}`}>
+                                {activeComputer.page.trust === 'untrusted' ? 'External Site' : 'Internal'}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 12, color: '#334155', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                              {(activeComputer.page.previewLines ?? []).length === 0 ? (
+                                <div style={{ color: '#64748b' }}>No web page open yet.</div>
+                              ) : (
+                                (activeComputer.page.previewLines ?? []).map((line, i) => (
+                                  <div
+                                    key={i}
+                                    style={{
+                                      padding: '6px 8px',
+                                      background: '#f8fafc',
+                                      borderRadius: 6,
+                                      border: '1px solid #e2e8f0',
+                                      wordBreak: 'break-word',
+                                    }}
+                                  >
+                                    {line}
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
 
-              <div className="computer-footer">
-                <span>IMDS 169.254.169.254: Blocked</span>
-                <span>Auto-Suspend: 10m idle</span>
-              </div>
-            </aside>
+                      {computerTab === 'terminal' && (
+                        <div className="terminal-box">
+                          <div style={{ color: '#94a3b8', marginBottom: 8 }}># Commands run by this coworker (passwords &amp; keys are never exposed here)</div>
+                          {activeComputer.terminal.length === 0 ? (
+                            <div style={{ color: '#94a3b8' }}>No commands have been run yet.</div>
+                          ) : (
+                            activeComputer.terminal.map((t) => (
+                              <div key={t.id} style={{ marginBottom: 10 }}>
+                                <div style={{ color: '#38bdf8' }}>$ {t.command}</div>
+                                <div style={{ color: '#e2e8f0', whiteSpace: 'pre-wrap' }}>{t.output}</div>
+                                <div style={{ color: '#64748b', fontSize: 10.5 }}>Exit code: {t.exitCode}</div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+
+                      {computerTab === 'network' && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div style={{ fontSize: 12, color: '#e2e8f0' }}>
+                            <strong>Allowed websites:</strong>{' '}
+                            {activeComputer.egressPolicy.allowlistHosts.length > 0
+                              ? activeComputer.egressPolicy.allowlistHosts.join(', ')
+                              : formatWebAccess(activeComputer.egressPolicy.mode)}
+                          </div>
+                          {activeComputer.activity.length === 0 ? (
+                            <div style={{ fontSize: 12, color: '#94a3b8' }}>No network activity recorded yet.</div>
+                          ) : (
+                            activeComputer.activity.map((a, idx) => {
+                              const ev = formatNetworkEventKind(a.kind);
+                              return (
+                                <div
+                                  key={idx}
+                                  style={{
+                                    padding: '8px 10px',
+                                    borderRadius: 6,
+                                    fontSize: 12,
+                                    background: ev.blocked ? '#fef2f2' : '#f8fafc',
+                                    border: `1px solid ${ev.blocked ? '#fecaca' : '#e2e8f0'}`,
+                                    color: '#1e293b',
+                                  }}
+                                >
+                                  <div style={{ fontWeight: 700, fontSize: 11, color: ev.blocked ? '#b91c1c' : '#334155' }}>
+                                    {ev.label}
+                                  </div>
+                                  <div style={{ marginTop: 2, wordBreak: 'break-word' }}>
+                                    {a.summary
+                                      .replace(/Egress policy set to allowlist_only/gi, 'Web access set to allowed websites only')
+                                      .replace(/Egress policy set to internal_only/gi, 'Web access set to internal network only')
+                                      .replace(/Egress policy set to deny_all/gi, 'Web access set to no internet access')
+                                      .replace(/\(CLOUD_IMDS_BLOCKED\)/g, '(blocked internal cloud metadata address)')}
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div style={{ fontSize: 13, color: '#cbd5e1' }}>
+                      Send a message to this coworker to start its private computer.
+                    </div>
+                  )}
+                </div>
+
+                <div className="computer-footer">
+                  <span>Private sandbox</span>
+                  <span>Auto-pauses when idle</span>
+                </div>
+              </aside>
+            )}
           </div>
         )}
 
-        {/* TAB 2: ENTERPRISE SECURITY & GOVERNANCE CONTROL PLANE */}
-        {tab === 'control-plane' && (
+        {/* TAB 2: APPROVALS */}
+        {tab === 'approvals' && (
           <div className="page-scroll">
             <div className="page-header">
               <div>
-                <h1>Grantbound Workforce Security &amp; Governance Control Plane</h1>
-                <div className="pane-subtitle">Deterministic capability enforcement via @grantbound/core · Hash-chained immutable ledger</div>
+                <h1>Approvals</h1>
+                <div className="pane-subtitle">
+                  Review sensitive actions requested by your coworkers before they run.
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <span className={`pill ${pendingApprovals.length > 0 ? 'pill-amber' : 'pill-green'}`}>
+                  {pendingApprovals.length} pending
+                </span>
+                <button className="btn btn-secondary btn-sm" onClick={() => void registerPush()}>
+                  {state.pushSubscribersCount > 0 ? 'Alerts Enabled' : 'Enable Browser Alerts'}
+                </button>
+              </div>
+            </div>
+
+            <div className="approvals-list">
+              {pendingApprovals.length === 0 ? (
+                <div className="panel" style={{ textAlign: 'center', padding: 36 }}>
+                  <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 6 }}>You&apos;re all caught up</div>
+                  <div style={{ fontSize: 13, color: '#6b7280' }}>
+                    When a coworker wants to create something, send an email, or update a connected app, its request will appear here for your approval.
+                  </div>
+                </div>
+              ) : (
+                pendingApprovals.map((ap) => {
+                  const bot = botById.get(ap.botId);
+                  const ch = channelById.get(ap.channelId);
+                  return (
+                    <ApprovalCard
+                      key={ap.requestId}
+                      approval={ap}
+                      botName={bot?.name}
+                      channelName={ch ? cleanDirectChannelName(ch.name) : undefined}
+                      busy={resolvingId === ap.requestId}
+                      onResolve={(decision) => void resolveApproval(ap, decision)}
+                    />
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: APPS & AI MODELS */}
+        {tab === 'apps' && (
+          <div className="page-scroll">
+            <div className="page-header">
+              <div>
+                <h1>Apps &amp; AI Models</h1>
+                <div className="pane-subtitle">
+                  Connect tools and MCP servers your coworkers can use, and choose which AI model powers them.
+                </div>
+              </div>
+            </div>
+
+            {/* Connected Apps & MCP Servers */}
+            <section className="panel">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">Connected Apps &amp; MCP Servers</h2>
+                  <div className="pane-subtitle">
+                    Connect an app, then click coworker badges to choose who is allowed to use it.
+                  </div>
+                </div>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddMcpOpen(true)}>
+                  + Connect MCP Server
+                </button>
+              </div>
+
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>App / Server</th>
+                      <th>Status</th>
+                      <th>Coworker Access</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {state.connectors.map((c) => {
+                      const connected = Boolean(c.userConnected);
+                      return (
+                        <tr key={c.id}>
+                          <td>
+                            <strong>{c.name}</strong>
+                            <div style={{ fontSize: 11.5, color: '#6b7280' }}>
+                              {c.category === 'mcp_custom' ? 'Custom MCP Server' : c.category} · {c.tools.length}{' '}
+                              {c.tools.length === 1 ? 'tool' : 'tools'}
+                            </div>
+                          </td>
+                          <td>
+                            <span className={`pill ${connected ? 'pill-green' : 'pill-slate'}`}>
+                              {connected ? 'Connected' : 'Not Connected'}
+                            </span>
+                          </td>
+                          <td>
+                            {state.bots.length === 0 ? (
+                              <span style={{ fontSize: 12, color: '#9ca3af' }}>No coworkers yet</span>
+                            ) : (
+                              <div className="bot-grant-list">
+                                {state.bots.map((b) => {
+                                  const st = c.accessByBot[b.id] ?? 'not_granted';
+                                  const granted = st === 'ready' || st === 'needs_user_auth';
+                                  return (
+                                    <button
+                                      key={b.id}
+                                      type="button"
+                                      className={`bot-grant-chip ${granted ? 'granted' : ''}`}
+                                      onClick={() => void toggleBotConnectorGrant(b.id, c.id, granted)}
+                                      title={granted ? `Revoke ${c.name} access from ${b.name}` : `Allow ${b.name} to use ${c.name}`}
+                                    >
+                                      {granted ? '✓ ' : '+ '}
+                                      {b.name}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${connected ? 'btn-secondary' : 'btn-primary'}`}
+                              disabled={busy}
+                              onClick={() => void toggleConnectorConnection(c)}
+                            >
+                              {connected ? 'Disconnect' : 'Connect'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {state.accessRequests.length > 0 && (
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
+                  <strong style={{ fontSize: 12.5 }}>Pending App Access Requests</strong>
+                  {state.accessRequests.map((req) => (
+                    <div
+                      key={req.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 10,
+                        marginTop: 8,
+                        padding: '8px 10px',
+                        background: '#f8fafc',
+                        borderRadius: 8,
+                        border: '1px solid #e2e8f0',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div>
+                        <strong>{req.connectorId}</strong> — {req.reason}
+                      </div>
+                      {req.status === 'pending' ? (
+                        <button className="btn btn-primary btn-sm" onClick={() => void approveAccessReq(req.id)}>
+                          Approve
+                        </button>
+                      ) : (
+                        <span className="pill pill-green">Approved</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* AI Models */}
+            <section className="panel">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">AI Models</h2>
+                  <div className="pane-subtitle">
+                    Choose which AI model your coworkers use to think and respond. API keys are stored encrypted in Settings.
+                  </div>
+                </div>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddModelOpen(true)}>
+                  + Add AI Model
+                </button>
+              </div>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Provider</th>
+                      <th>Model</th>
+                      <th>Where It Runs</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {state.modelEndpoints.map((ep) => {
+                      const loc = formatModelLocation(ep.provider, ep.sovereignVpcOnly);
+                      return (
+                        <tr key={ep.id}>
+                          <td>
+                            <strong>{ep.label}</strong>
+                            {ep.isDefault && (
+                              <span className="pill pill-blue" style={{ marginLeft: 6 }}>
+                                Active
+                              </span>
+                            )}
+                            {ep.hasApiKey && (
+                              <span style={{ fontSize: 11, color: '#6b7280', marginLeft: 8 }}>Key saved</span>
+                            )}
+                          </td>
+                          <td>
+                            <code>{ep.model}</code>
+                          </td>
+                          <td>
+                            <span className={`pill ${loc.pillClass}`}>{loc.label}</span>
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              {!ep.isDefault && (
+                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void setDefaultModel(ep)}>
+                                  Use as Default
+                                </button>
+                              )}
+                              {ep.provider !== 'local-sim' && (
+                                <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => void deleteModel(ep)}>
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 4: AUTOMATIONS & SAVED KNOWLEDGE */}
+        {tab === 'automations' && (
+          <div className="page-scroll">
+            <div className="page-header">
+              <div>
+                <h1>Automations</h1>
+                <div className="pane-subtitle">
+                  Schedule recurring tasks for coworkers and review facts they want to remember.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={state.bots.length === 0 || state.channels.length === 0}
+                onClick={() => setAddRoutineOpen(true)}
+              >
+                + New Automation
+              </button>
+            </div>
+
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">Scheduled Tasks</h2>
+                <span className="pill pill-slate">{state.routines.length} configured</span>
+              </div>
+              {state.routines.length === 0 ? (
+                <div style={{ padding: '18px 4px', fontSize: 13, color: '#6b7280' }}>
+                  No scheduled tasks yet. Click <strong>+ New Automation</strong> to have a coworker run a recurring task automatically.
+                </div>
+              ) : (
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Name</th>
+                        <th>Coworker</th>
+                        <th>Task</th>
+                        <th>Daily Limit</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {state.routines.map((r) => (
+                        <tr key={r.id}>
+                          <td>
+                            <strong>{r.name}</strong>
+                          </td>
+                          <td>{botById.get(r.botId)?.name ?? r.botId}</td>
+                          <td style={{ maxWidth: 280 }}>{r.prompt}</td>
+                          <td>${r.maxDailyUsd.toFixed(2)}/day</td>
+                          <td>
+                            <span className={`pill ${r.enabled ? 'pill-green' : 'pill-slate'}`}>
+                              {r.enabled ? 'Active' : 'Paused'}
+                            </span>
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button className="btn btn-primary btn-sm" onClick={() => void runRoutineNow(r.id)}>
+                                Run Now
+                              </button>
+                              <button className="btn btn-secondary btn-sm" onClick={() => void toggleRoutine(r)}>
+                                {r.enabled ? 'Pause' : 'Resume'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            <section className="panel">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">Saved Knowledge</h2>
+                  <div className="pane-subtitle">
+                    Review notes and facts coworkers propose saving for future conversations.
+                  </div>
+                </div>
+                <span className={`pill ${pendingMemories.length > 0 ? 'pill-amber' : 'pill-green'}`}>
+                  {pendingMemories.length} awaiting review
+                </span>
+              </div>
+              {state.memories.length === 0 ? (
+                <div style={{ padding: '18px 4px', fontSize: 13, color: '#6b7280' }}>
+                  No saved knowledge entries yet.
+                </div>
+              ) : (
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Shared With</th>
+                        <th>Note</th>
+                        <th>Expires</th>
+                        <th>Status</th>
+                        <th>Review</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {state.memories.map((m) => (
+                        <tr key={m.id}>
+                          <td>
+                            <span className="pill pill-slate">{m.scope.replace(/_/g, ' ')}</span>
+                          </td>
+                          <td>
+                            <div>{m.content}</div>
+                            {m.provenanceSource && (
+                              <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                                Source: {m.provenanceSource}
+                              </div>
+                            )}
+                          </td>
+                          <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleDateString() : 'Never'}</td>
+                          <td>
+                            <span
+                              className={`pill ${
+                                m.status === 'approved'
+                                  ? 'pill-green'
+                                  : m.status === 'pending_review'
+                                    ? 'pill-amber'
+                                    : 'pill-slate'
+                              }`}
+                            >
+                              {m.status === 'pending_review'
+                                ? 'Needs Review'
+                                : m.status === 'approved'
+                                  ? 'Approved'
+                                  : 'Paused'}
+                            </span>
+                          </td>
+                          <td>
+                            {m.status === 'pending_review' ? (
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <button className="btn btn-primary btn-sm" onClick={() => void reviewMemory(m.id, 'approved')}>
+                                  Approve
+                                </button>
+                                <button className="btn btn-secondary btn-sm" onClick={() => void reviewMemory(m.id, 'paused')}>
+                                  Pause
+                                </button>
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: 11.5, color: '#64748b' }}>Reviewed</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 5: ACTIVITY & SAFETY */}
+        {tab === 'activity' && (
+          <div className="page-scroll">
+            <div className="page-header">
+              <div>
+                <h1>Activity &amp; Safety</h1>
+                <div className="pane-subtitle">
+                  See what your coworkers are allowed to do, test safety rules before running tasks, and review or undo recent actions.
+                </div>
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <span className={`pill ${state.auditChain.valid ? 'pill-green' : 'pill-red'}`}>
-                  Audit Chain: {state.auditChain.valid ? `Verified (${state.auditChain.checked} events)` : 'TAMPERED'}
-                </span>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">Export CSV</a>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.ocsf">Export OCSF</a>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.cef">Export CEF</a>
+                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">
+                  Export Activity CSV
+                </a>
               </div>
             </div>
 
             <div className="kpi-grid">
               <div className="kpi-card">
-                <div className="kpi-label">Active Isolated Computers</div>
-                <div className="kpi-value">{state.computers.filter((c) => c.status === 'running').length}</div>
-                <div className="kpi-sub">Per-(Bot, Scope) microVMs / gVisor</div>
+                <div className="kpi-label">Active Coworkers</div>
+                <div className="kpi-value">{state.bots.filter((b) => !b.frozen).length}</div>
+                <div className="kpi-sub">of {state.bots.length} total in workspace</div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">Authorization Kernel</div>
-                <div className="kpi-value" style={{ color: '#059669' }}>Deny-by-Default</div>
-                <div className="kpi-sub">Priority-50 External-Input Guardrails</div>
+                <div className="kpi-label">Safety Mode</div>
+                <div className="kpi-value" style={{ color: '#059669' }}>
+                  Protected
+                </div>
+                <div className="kpi-sub">Sensitive actions require approval</div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">BYOM Router &amp; Inline DLP</div>
-                <div className="kpi-value">{state.modelEndpoints[0]?.provider ?? 'local'}</div>
-                <div className="kpi-sub">{state.dlpStats.rulesCount} DLP rules · {state.dlpStats.totalRedactions} redactions</div>
+                <div className="kpi-label">Active AI Model</div>
+                <div className="kpi-value" style={{ fontSize: 17 }}>
+                  {activeModel?.model ?? 'None configured'}
+                </div>
+                <div className="kpi-sub">
+                  Privacy filter: {state.dlpStats.rulesCount} rules active
+                </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">Unattended Runs Halted</div>
-                <div className="kpi-value" style={{ color: '#b45309' }}>{unattendedBlocked}</div>
-                <div className="kpi-sub">Blocked deterministically by P50</div>
+                <div className="kpi-label">Blocked Automatic Actions</div>
+                <div className="kpi-value" style={{ color: '#b45309' }}>
+                  {unattendedBlocked}
+                </div>
+                <div className="kpi-sub">Stopped while running unattended</div>
               </div>
             </div>
 
-            {/* Dry-Run Policy Simulator */}
+            {/* Test a Safety Rule */}
             <section className="panel">
               <div className="panel-head">
-                <h2 className="panel-title">Live Guardrail &amp; Policy Dry-Run Simulator</h2>
-                <span className="pill pill-blue">Powered by @grantbound/core authorize()</span>
-              </div>
-              <div className="sim-grid">
-                <label className="field-label">
-                  Bot Principal
-                  <select className="field-select" value={simBotId} onChange={(e) => setSimBotId(e.target.value)}>
-                    {state.bots.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
-                  </select>
-                </label>
-                <label className="field-label">
-                  Capability
-                  <select className="field-select" value={simCapability} onChange={(e) => setSimCapability(e.target.value)}>
-                    {['workspace_read', 'workspace_write', 'workspace_delete', 'mail_send', 'computer_navigate', 'computer_shell', 'connector_invoke'].map((c) => (
-                      <option key={c} value={c}>{c}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field-label">
-                  Initiator Kind
-                  <select className="field-select" value={simInitiator} onChange={(e) => setSimInitiator(e.target.value as 'person' | 'routine' | 'handoff')}>
-                    <option value="person">person (interactive)</option>
-                    <option value="routine">routine (unattended)</option>
-                    <option value="handoff">handoff (bot-to-bot)</option>
-                  </select>
-                </label>
-                <label className="field-label">
-                  External-Input Guardrail
-                  <select className="field-select" value={simGuardrail ? 'armed' : 'clean'} onChange={(e) => setSimGuardrail(e.target.value === 'armed')}>
-                    <option value="armed">Armed (P50 untrusted input)</option>
-                    <option value="clean">Clean (no external input)</option>
-                  </select>
-                </label>
-                <button className="btn btn-primary" onClick={() => void runSimulation()}>Simulate</button>
-              </div>
-              {simResult && (
-                <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: simResult.effect === 'deny' ? '#fef2f2' : simResult.requiresHumanApproval ? '#fffbeb' : '#ecfdf5', border: '1px solid #cbd5e1', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                  <div>
-                    <strong>Verdict: {simResult.unattendedHalted ? 'HALTED (Priority-50 Unattended Block)' : simResult.effect === 'deny' ? 'DENIED' : simResult.requiresHumanApproval ? 'ESCALATED TO HUMAN APPROVAL (HMAC)' : 'ALLOWED DIRECTLY'}</strong>
-                    <div style={{ fontSize: 12, color: '#475569', marginTop: 2 }}>
-                      Reason: <code>{simResult.reasonCode}</code> · Obligations: <code>{simResult.matchedObligations.join(', ') || 'none'}</code>
-                    </div>
+                <div>
+                  <h2 className="panel-title">Test a Safety Rule</h2>
+                  <div className="pane-subtitle">
+                    Preview whether a coworker would be allowed, asked for approval, or blocked before running an action.
                   </div>
                 </div>
+              </div>
+              {state.bots.length === 0 ? (
+                <div style={{ fontSize: 13, color: '#6b7280' }}>Create a coworker first to test safety rules.</div>
+              ) : (
+                <>
+                  <div className="sim-grid">
+                    <label className="field-label">
+                      Coworker
+                      <select className="field-select" value={simBotId} onChange={(e) => setSimBotId(e.target.value)}>
+                        {state.bots.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field-label">
+                      Action
+                      <select className="field-select" value={simCapability} onChange={(e) => setSimCapability(e.target.value)}>
+                        {['workspace_read', 'workspace_write', 'workspace_delete', 'mail_send', 'computer_navigate', 'computer_shell', 'connector_invoke'].map(
+                          (c) => (
+                            <option key={c} value={c}>
+                              {getCapabilityMeta(c).shortLabel}
+                            </option>
+                          ),
+                        )}
+                      </select>
+                    </label>
+                    <label className="field-label">
+                      Started By
+                      <select
+                        className="field-select"
+                        value={simInitiator}
+                        onChange={(e) => setSimInitiator(e.target.value as 'person' | 'routine' | 'handoff')}
+                      >
+                        <option value="person">You (in chat)</option>
+                        <option value="routine">Scheduled automation</option>
+                        <option value="handoff">Another coworker</option>
+                      </select>
+                    </label>
+                    <label className="field-label">
+                      External Content Read?
+                      <select
+                        className="field-select"
+                        value={simGuardrail ? 'armed' : 'clean'}
+                        onChange={(e) => setSimGuardrail(e.target.value === 'armed')}
+                      >
+                        <option value="armed">Yes (external content)</option>
+                        <option value="clean">No (internal)</option>
+                      </select>
+                    </label>
+                    <button className="btn btn-primary" onClick={() => void runSimulation()}>
+                      Test Rule
+                    </button>
+                  </div>
+                  {simResult && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        padding: 12,
+                        borderRadius: 8,
+                        background:
+                          simResult.effect === 'deny'
+                            ? '#fef2f2'
+                            : simResult.requiresHumanApproval
+                              ? '#fffbeb'
+                              : '#ecfdf5',
+                        border: '1px solid #cbd5e1',
+                      }}
+                    >
+                      <strong>
+                        Result:{' '}
+                        {simResult.unattendedHalted
+                          ? 'Blocked automatically (unattended task after reading external content)'
+                          : simResult.effect === 'deny'
+                            ? 'Not allowed'
+                            : simResult.requiresHumanApproval
+                              ? 'Will ask for your approval first'
+                              : 'Allowed automatically'}
+                      </strong>
+                    </div>
+                  )}
+                </>
               )}
             </section>
 
             <div className="two-col">
-              {/* Capability Policy Matrix */}
+              {/* Coworker Permissions */}
               <section className="panel">
                 <div className="panel-head">
-                  <h2 className="panel-title">Grantbound Capability Policy Matrix</h2>
+                  <h2 className="panel-title">Coworker Permissions</h2>
                   <input
                     className="field-input"
                     style={{ width: 170 }}
-                    placeholder="Filter bot or cap…"
+                    placeholder="Filter coworker or action…"
                     value={policySearch}
                     onChange={(e) => setPolicySearch(e.target.value)}
                   />
@@ -1287,78 +2282,94 @@ export function App() {
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Bot Principal</th>
-                        <th>Resource</th>
-                        <th>Capability</th>
-                        <th>Rule Mode</th>
+                        <th>Coworker</th>
+                        <th>Action</th>
+                        <th>Permission</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredMatrix.slice(0, 14).map((r) => (
-                        <tr key={`${r.botId}:${r.capability}`}>
-                          <td><strong>{r.botName}</strong></td>
-                          <td>{r.resource}</td>
-                          <td><code>{r.capability}</code></td>
-                          <td>
-                            {r.mode === 'allow' && <span className="pill pill-green">Allow</span>}
-                            {r.mode === 'prepare_confirm' && <span className="pill pill-amber">Prepare+Confirm</span>}
-                            {r.mode === 'guardrail_escalated' && <span className="pill pill-blue">P50 Escalated</span>}
-                            {r.mode === 'denied' && <span className="pill pill-red">Denied</span>}
-                          </td>
-                        </tr>
-                      ))}
+                      {filteredMatrix.slice(0, 16).map((r) => {
+                        const meta = getCapabilityMeta(r.capability);
+                        const badge = formatPolicyMode(r.mode);
+                        return (
+                          <tr key={`${r.botId}:${r.capability}`}>
+                            <td>
+                              <strong>{r.botName}</strong>
+                            </td>
+                            <td>
+                              <div>{meta.shortLabel}</div>
+                              <div style={{ fontSize: 11, color: '#6b7280' }}>{meta.category}</div>
+                            </td>
+                            <td>
+                              <span className={`pill ${badge.pillClass}`}>{badge.label}</span>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               </section>
 
-              {/* Immutable Audit & Receipts Timeline */}
+              {/* Recent Activity & Undo */}
               <section className="panel">
                 <div className="panel-head">
-                  <h2 className="panel-title">Immutable Audit &amp; Receipts Timeline</h2>
+                  <h2 className="panel-title">Recent Activity &amp; Undo</h2>
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
-                      checked={nobodyWatchingOnly}
-                      onChange={(e) => setNobodyWatchingOnly(e.target.checked)}
+                      checked={automaticOnly}
+                      onChange={(e) => setAutomaticOnly(e.target.checked)}
                     />
-                    &quot;Nobody Watching&quot; only
+                    Automatic runs only
                   </label>
                 </div>
                 <div className="table-scroll">
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Seq</th>
-                        <th>Initiator</th>
-                        <th>Capability</th>
-                        <th>Decision</th>
+                        <th>Started By</th>
                         <th>Action</th>
+                        <th>Result</th>
+                        <th>Undo</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredAudit.slice(0, 14).map((e) => {
+                      {filteredAudit.slice(0, 16).map((e) => {
                         const cp = e.checkpointId ? checkpointById.get(e.checkpointId) : undefined;
                         return (
                           <tr key={e.seq}>
-                            <td><code>#{e.seq}</code></td>
-                            <td><span className="pill pill-slate">{e.initiatorKind}</span></td>
                             <td>
-                              <code>{e.capability}</code>
+                              <span className="pill pill-slate">{formatInitiator(e.initiatorKind)}</span>
+                            </td>
+                            <td>
+                              <div>
+                                <strong>{getCapabilityMeta(e.capability).shortLabel}</strong>
+                              </div>
                               <div style={{ fontSize: 11, color: '#64748b' }}>{e.summary}</div>
                             </td>
                             <td>
-                              <span className={`pill ${e.decision === 'denied' || e.decision === 'killed' ? 'pill-red' : e.decision === 'pending_approval' ? 'pill-amber' : e.decision === 'reversed' ? 'pill-blue' : 'pill-green'}`}>
-                                {e.guardrailTriggered ? 'P50 · ' : ''}{e.decision}
+                              <span
+                                className={`pill ${
+                                  e.decision === 'denied' || e.decision === 'killed'
+                                    ? 'pill-red'
+                                    : e.decision === 'pending_approval'
+                                      ? 'pill-amber'
+                                      : e.decision === 'reversed'
+                                        ? 'pill-blue'
+                                        : 'pill-green'
+                                }`}
+                              >
+                                {formatDecision(e.decision)}
                               </span>
                             </td>
                             <td>
                               {cp && !cp.revertedAt ? (
                                 <button className="btn btn-secondary btn-sm" onClick={() => void revertCheckpoint(cp.id)}>
-                                  Revert
+                                  Undo
                                 </button>
                               ) : cp?.revertedAt ? (
-                                <span style={{ fontSize: 11, color: '#059669', fontWeight: 600 }}>Reverted</span>
+                                <span style={{ fontSize: 11, color: '#059669', fontWeight: 600 }}>Undone</span>
                               ) : (
                                 <span style={{ fontSize: 11, color: '#94a3b8' }}>—</span>
                               )}
@@ -1374,324 +2385,345 @@ export function App() {
           </div>
         )}
 
-        {/* TAB 3: ROUTINES & MEMORY HYGIENE */}
-        {tab === 'routines' && (
+        {/* TAB 6: SETTINGS (MY PREFERENCES, TEAM & ACCESS, WORKSPACE & SECURITY) */}
+        {tab === 'settings' && (
           <div className="page-scroll">
             <div className="page-header">
               <div>
-                <h1>Proactive Routines &amp; Memory Hygiene</h1>
-                <div className="pane-subtitle">Unattended scheduler with spend circuit breakers + 1-click memory review queue with provenance &amp; TTL</div>
+                <h1>Settings</h1>
+                <div className="pane-subtitle">
+                  Manage your preferences, team members and roles, and workspace security controls.
+                </div>
               </div>
             </div>
 
-            <section className="panel">
-              <div className="panel-head">
-                <h2 className="panel-title">Scheduled Routines &amp; Webhooks</h2>
-                <span className="pill pill-slate">initiatorKind=&quot;routine&quot; | &quot;webhook&quot;</span>
-              </div>
-              <div className="table-scroll">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Routine</th>
-                      <th>Trigger</th>
-                      <th>Prompt</th>
-                      <th>Daily Cap</th>
-                      <th>Status</th>
-                      <th>Controls</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {state.routines.map((r) => (
-                      <tr key={r.id}>
-                        <td><strong>{r.name}</strong></td>
-                        <td><span className="pill pill-blue">{r.triggerKind}</span></td>
-                        <td style={{ maxWidth: 280 }}>{r.prompt}</td>
-                        <td><code>${r.maxDailyUsd.toFixed(2)}</code></td>
-                        <td><span className={`pill ${r.enabled ? 'pill-green' : 'pill-red'}`}>{r.enabled ? 'Enabled' : 'Paused'}</span></td>
-                        <td>
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            <button className="btn btn-primary btn-sm" onClick={() => void runRoutineNow(r.id)}>Run Now</button>
-                            <button className="btn btn-secondary btn-sm" onClick={() => void toggleRoutine(r)}>{r.enabled ? 'Pause' : 'Enable'}</button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            <section className="panel">
-              <div className="panel-head">
-                <h2 className="panel-title">Memory Hygiene Review Queue</h2>
-                <span className="pill pill-amber">{pendingMemories.length} awaiting human review</span>
-              </div>
-              <div className="table-scroll">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Scope</th>
-                      <th>Memory Content &amp; Provenance</th>
-                      <th>Expiration TTL</th>
-                      <th>Status</th>
-                      <th>Review</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {state.memories.map((m) => (
-                      <tr key={m.id}>
-                        <td><span className="pill pill-slate">{m.scope}</span></td>
-                        <td>
-                          <div>{m.content}</div>
-                          <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
-                            Provenance: <code>{m.provenanceSource ?? 'manual'}</code>
-                          </div>
-                        </td>
-                        <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleDateString() : 'No TTL'}</td>
-                        <td>
-                          <span className={`pill ${m.status === 'approved' ? 'pill-green' : m.status === 'pending_review' ? 'pill-amber' : 'pill-slate'}`}>
-                            {m.status}
-                          </span>
-                        </td>
-                        <td>
-                          {m.status === 'pending_review' ? (
-                            <div style={{ display: 'flex', gap: 6 }}>
-                              <button className="btn btn-primary btn-sm" onClick={() => void reviewMemory(m.id, 'approved')}>Approve</button>
-                              <button className="btn btn-secondary btn-sm" onClick={() => void reviewMemory(m.id, 'paused')}>Pause</button>
-                            </div>
-                          ) : (
-                            <span style={{ fontSize: 11.5, color: '#64748b' }}>Reviewed</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* TAB 4: CONNECTORS, KMS VAULT & BYOM MODEL ROUTER */}
-        {tab === 'connectors' && (
-          <div className="page-scroll">
-            <div className="page-header">
-              <div>
-                <h1>Enterprise Connectors, Secret Broker &amp; BYOM Router</h1>
-                <div className="pane-subtitle">Zero ambient sandbox secrets · OAuth/OBO + AccessRequest workflow · Sovereign VPC model routing</div>
-              </div>
+            <div className="subtab-bar">
+              <button
+                type="button"
+                className={`subtab-btn ${settingsTab === 'preferences' ? 'active' : ''}`}
+                onClick={() => setSettingsTab('preferences')}
+              >
+                My Preferences
+              </button>
+              <button
+                type="button"
+                className={`subtab-btn ${settingsTab === 'team' ? 'active' : ''}`}
+                onClick={() => setSettingsTab('team')}
+              >
+                Team &amp; Access ({state.users.length})
+              </button>
+              <button
+                type="button"
+                className={`subtab-btn ${settingsTab === 'workspace' ? 'active' : ''}`}
+                onClick={() => setSettingsTab('workspace')}
+              >
+                Workspace &amp; Security
+              </button>
             </div>
 
-            <div className="two-col">
-              <section className="panel">
-                <div className="panel-head">
-                  <h2 className="panel-title">Enterprise Connectors &amp; MCP Gateway</h2>
-                </div>
-                <div className="table-scroll">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Connector</th>
-                        <th>Auth Mode</th>
-                        <th>Tools</th>
-                        <th>Deal Desk State</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {state.connectors.map((c) => {
-                        const st = c.accessByBot['bot_deal_desk'] ?? 'not_granted';
-                        return (
-                          <tr key={c.id}>
-                            <td><strong>{c.name}</strong></td>
-                            <td><code>{c.authMode}</code></td>
-                            <td>{c.tools.length}</td>
-                            <td>
-                              <span className={`pill ${st === 'ready' ? 'pill-green' : st === 'disabled' ? 'pill-red' : 'pill-amber'}`}>
-                                {st}
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-
-                {state.accessRequests.length > 0 && (
-                  <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
-                    <strong style={{ fontSize: 12.5 }}>Pending Self-Service Access Requests</strong>
-                    {state.accessRequests.map((req) => (
-                      <div key={req.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 8, padding: '8px 10px', background: '#f8fafc', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12 }}>
-                        <div>
-                          <strong>{req.connectorId}</strong> requested by <code>{req.userId}</code> — {req.reason}
-                        </div>
-                        {req.status === 'pending' ? (
-                          <button className="btn btn-primary btn-sm" onClick={() => void approveAccessReq(req.id)}>Approve</button>
-                        ) : (
-                          <span className="pill pill-green">{req.status}</span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {/* SUB-TAB 1: MY PREFERENCES */}
+            {settingsTab === 'preferences' && (
+              <div className="settings-stack">
                 <section className="panel">
                   <div className="panel-head">
-                    <h2 className="panel-title">BYOM Model Router &amp; Spend Circuit Breakers</h2>
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                      <span className="pill pill-green">Inline DLP: {state.dlpStats.rulesCount} rules</span>
-                      <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddModelOpen(true)}>
-                        + Add Provider
+                    <h2 className="panel-title">Your Profile</h2>
+                    <span className="pill pill-blue">{isAdmin ? 'Admin' : 'Member'}</span>
+                  </div>
+                  <form className="modal-form" style={{ marginTop: 0 }} onSubmit={(e) => void handleSavePreferences(e)}>
+                    <label className="field-label">
+                      Display Name
+                      <input
+                        className="field-input"
+                        required
+                        value={prefName}
+                        onChange={(e) => setPrefName(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-label">
+                      Email Address
+                      <input
+                        className="field-input"
+                        type="email"
+                        required
+                        value={prefEmail}
+                        onChange={(e) => setPrefEmail(e.target.value)}
+                      />
+                    </label>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
+                        Save Profile
                       </button>
                     </div>
+                  </form>
+                </section>
+
+                <section className="panel">
+                  <div className="panel-head">
+                    <h2 className="panel-title">Workspace Display &amp; Alerts</h2>
+                  </div>
+                  <div className="toggle-row">
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>Show Coworker Computer panel by default</div>
+                      <div style={{ fontSize: 12, color: '#6b7280' }}>
+                        Keep the right-hand Screen, Terminal, and Network Activity panel open automatically when chatting.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={showComputerDefault}
+                      onChange={(e) => updateComputerDefaultPref(e.target.checked)}
+                      style={{ width: 18, height: 18, cursor: 'pointer' }}
+                    />
+                  </div>
+                  <div className="toggle-row">
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>Browser approval alerts</div>
+                      <div style={{ fontSize: 12, color: '#6b7280' }}>
+                        Receive a notification when a coworker is waiting for your approval.
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void registerPush()}>
+                      {state.pushSubscribersCount > 0 ? 'Enabled' : 'Enable Alerts'}
+                    </button>
+                  </div>
+                  {!pwa.isInstalled && (
+                    <div className="toggle-row">
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>Install as Desktop or Mobile App</div>
+                        <div style={{ fontSize: 12, color: '#6b7280' }}>
+                          Add Grantbound Workforce to your Dock or Home Screen for quick access.
+                        </div>
+                      </div>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleInstallClick()}>
+                        Install App
+                      </button>
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* SUB-TAB 2: TEAM & ACCESS */}
+            {settingsTab === 'team' && (
+              <div className="settings-stack">
+                <section className="panel">
+                  <div className="panel-head">
+                    <div>
+                      <h2 className="panel-title">Team Members &amp; Access</h2>
+                      <div className="pane-subtitle">
+                        Admins can manage team members, connect apps &amp; AI models, and pause coworkers. Members can chat with coworkers and approve their own requests.
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateUserOpen(true)}>
+                      + Add Team Member
+                    </button>
                   </div>
                   <div className="table-scroll">
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th>Endpoint</th>
-                          <th>Model</th>
-                          <th>Sovereignty</th>
+                          <th>Name</th>
+                          <th>Email</th>
+                          <th>Role</th>
+                          <th>Status</th>
                           <th>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {state.modelEndpoints.map((ep) => (
-                          <tr key={ep.id}>
-                            <td>
-                              <strong>{ep.label}</strong>
-                              {ep.isDefault && <span className="pill pill-blue" style={{ marginLeft: 6 }}>Default</span>}
-                            </td>
-                            <td><code>{ep.model}</code></td>
-                            <td>
-                              <span className={`pill ${ep.sovereignVpcOnly ? 'pill-green' : 'pill-amber'}`}>
-                                {ep.sovereignVpcOnly ? 'Sovereign / VPC-Only' : 'External ZDR'}
-                              </span>
-                            </td>
-                            <td>
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                {!ep.isDefault && (
-                                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => void setDefaultModel(ep.id)}>
-                                    Set Default
-                                  </button>
+                        {state.users.map((u) => {
+                          const uIsAdmin = u.roles.includes('admin');
+                          const isSelf = u.id === userId;
+                          return (
+                            <tr key={u.id}>
+                              <td>
+                                <strong>{u.displayName}</strong>
+                                {isSelf && (
+                                  <span className="pill pill-slate" style={{ marginLeft: 6 }}>
+                                    You
+                                  </span>
                                 )}
-                                {ep.provider !== 'local-sim' && (
-                                  <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => void deleteModel(ep.id)}>
-                                    Remove
+                              </td>
+                              <td>{u.email}</td>
+                              <td>
+                                <select
+                                  className="field-select"
+                                  style={{ padding: '4px 8px', fontSize: 12 }}
+                                  value={uIsAdmin ? 'admin' : 'member'}
+                                  disabled={busy || isSelf}
+                                  onChange={(e) => {
+                                    const nextRole = e.target.value === 'admin' ? ['admin', 'member'] : ['member'];
+                                    void updateUser(
+                                      u.id,
+                                      { roles: nextRole },
+                                      `Updated ${u.displayName}'s role to ${e.target.value === 'admin' ? 'Admin' : 'Member'}.`,
+                                    );
+                                  }}
+                                >
+                                  <option value="admin">Admin</option>
+                                  <option value="member">Member</option>
+                                </select>
+                              </td>
+                              <td>
+                                <span className={`pill ${u.active ? 'pill-green' : 'pill-red'}`}>
+                                  {u.active ? 'Active' : 'Deactivated'}
+                                </span>
+                              </td>
+                              <td>
+                                {!isSelf ? (
+                                  <button
+                                    type="button"
+                                    className={`btn btn-sm ${u.active ? 'btn-danger-outline' : 'btn-secondary'}`}
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void updateUser(
+                                        u.id,
+                                        { active: !u.active },
+                                        u.active ? `Deactivated ${u.displayName}.` : `Reactivated ${u.displayName}.`,
+                                      )
+                                    }
+                                  >
+                                    {u.active ? 'Deactivate' : 'Reactivate'}
                                   </button>
+                                ) : (
+                                  <span style={{ fontSize: 11.5, color: '#9ca3af' }}>Current session</span>
                                 )}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {/* SUB-TAB 3: WORKSPACE & SECURITY */}
+            {settingsTab === 'workspace' && (
+              <div className="settings-stack">
+                <section className="panel">
+                  <div className="panel-head">
+                    <h2 className="panel-title">Workspace Overview</h2>
+                    <span className={`pill ${state.auditChain.valid ? 'pill-green' : 'pill-red'}`}>
+                      {state.auditChain.valid
+                        ? `Activity Log Verified (${state.auditChain.checked} entries)`
+                        : 'Activity Log Integrity Warning'}
+                    </span>
+                  </div>
+                  <div className="toggle-row">
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>Export Activity Logs</div>
+                      <div style={{ fontSize: 12, color: '#6b7280' }}>
+                        Download a complete tamper-evident record of coworker actions for compliance or auditing.
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">
+                        CSV
+                      </a>
+                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.ocsf">
+                        OCSF
+                      </a>
+                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.cef">
+                        CEF
+                      </a>
+                    </div>
                   </div>
                 </section>
 
                 <section className="panel">
                   <div className="panel-head">
-                    <h2 className="panel-title">KMS / Vault Secret Broker &amp; SSO Identity</h2>
-                    <span className="pill pill-slate">Zero Plaintext Exposed</span>
+                    <div>
+                      <h2 className="panel-title">Encrypted API Keys</h2>
+                      <div className="pane-subtitle">
+                        API keys are encrypted on your machine. Coworkers can never read your raw keys.
+                      </div>
+                    </div>
                   </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
-                    {state.secrets.map((s) => (
-                      <div key={s.name} style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, padding: '7px 10px', background: '#f8fafc', borderRadius: 6, border: '1px solid #e2e8f0' }}>
-                        <span><code>{s.name}</code> ({s.provider})</span>
-                        <span className="pill pill-blue">--allow {s.allowTargets.join(', ')}</span>
-                      </div>
-                    ))}
-                    {state.idpProviders.map((idp) => (
-                      <div key={idp.id} style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, padding: '7px 10px', background: '#eff6ff', borderRadius: 6, border: '1px solid #bfdbfe' }}>
-                        <span><strong>{idp.name}</strong> ({idp.protocol.toUpperCase()})</span>
-                        <span>{idp.emailDomains.join(', ')}</span>
-                      </div>
-                    ))}
+                  {state.secrets.length === 0 ? (
+                    <div style={{ fontSize: 13, color: '#6b7280' }}>No API keys stored yet.</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {state.secrets.map((s) => {
+                        const info = formatSecretLabel(s.name, s.allowTargets);
+                        return (
+                          <div
+                            key={s.name}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                              gap: 8,
+                              padding: '8px 12px',
+                              background: '#f8fafc',
+                              borderRadius: 8,
+                              border: '1px solid #e2e8f0',
+                              fontSize: 12.5,
+                            }}
+                          >
+                            <div>
+                              <strong>{info.title}</strong>
+                              <div style={{ fontSize: 11.5, color: '#6b7280' }}>{info.scope}</div>
+                            </div>
+                            <span className="pill pill-green">Encrypted locally</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {state.idpProviders.length > 0 && (
+                    <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
+                      <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 8 }}>Single Sign-On (SSO)</div>
+                      {state.idpProviders.map((idp) => (
+                        <div
+                          key={idp.id}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            padding: '8px 12px',
+                            background: '#eff6ff',
+                            borderRadius: 8,
+                            border: '1px solid #bfdbfe',
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <span>
+                            <strong>{idp.name}</strong>
+                            {!idp.name.toUpperCase().includes(idp.protocol.toUpperCase())
+                              ? ` (${idp.protocol.toUpperCase()})`
+                              : ''}
+                          </span>
+                          <span>{idp.emailDomains.join(', ')}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Danger Zone (moved out of sidebar!) */}
+                <section className="danger-panel">
+                  <h2>Emergency Controls</h2>
+                  <p style={{ margin: '0 0 12px', fontSize: 12.5, color: '#7f1d1d' }}>
+                    Pause every coworker immediately and stop all running coworker computers. You can resume them whenever you&apos;re ready.
+                  </p>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    <button type="button" className="btn btn-danger btn-sm" onClick={() => void pauseAllCoworkers()}>
+                      Pause All Coworkers
+                    </button>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void resumeAllCoworkers()}>
+                      Resume All Coworkers
+                    </button>
                   </div>
                 </section>
               </div>
-            </div>
-          </div>
-        )}
-
-        {/* TAB 5: MOBILE PWA APPROVAL INBOX */}
-        {tab === 'mobile' && (
-          <div className="page-scroll">
-            <div className="page-header">
-              <div>
-                <h1>Mobile &amp; Desktop PWA Approval Inbox</h1>
-                <div className="pane-subtitle">Inspect canonical HMAC diffs and tap Approve, Deny, or Kill Switch in 2 seconds</div>
-              </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {!pwa.isInstalled && (
-                  <button className="btn btn-secondary" onClick={() => void handleInstallClick()}>
-                    Install as App
-                  </button>
-                )}
-                <button className="btn btn-primary" onClick={() => void registerPush()}>
-                  Enable Push Alerts ({state.pushSubscribersCount} active)
-                </button>
-              </div>
-            </div>
-
-            <div className="mobile-frame-wrap">
-              <div className="mobile-pwa-card">
-                <div className="mobile-pwa-bar">
-                  <div>
-                    <div style={{ fontWeight: 700, fontSize: 14 }}>Grantbound Workforce</div>
-                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Approvals · {state.activeUser?.displayName}</div>
-                  </div>
-                  <span className="pill pill-amber">{pendingApprovals.length} pending</span>
-                </div>
-                <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12, background: '#f8fafc' }}>
-                  {pendingApprovals.length === 0 ? (
-                    <div style={{ padding: 20, textAlign: 'center', color: '#64748b', fontSize: 13 }}>
-                      All caught up. No pending guarded approvals.
-                    </div>
-                  ) : (
-                    pendingApprovals.map((ap) => {
-                      const flatPayload =
-                        ap.input.payload && typeof ap.input.payload === 'object'
-                          ? { connectorId: ap.input.connectorId, toolName: ap.input.toolName, ...(ap.input.payload as Record<string, unknown>) }
-                          : ap.input;
-                      return (
-                        <div key={ap.requestId} className="approval-card">
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                            <span className="pill pill-amber">{ap.guardrailTriggered ? 'GUARDRAIL P50' : 'CONFIRM'}</span>
-                            <code style={{ fontSize: 11 }}>{ap.inputHash.slice(0, 10)}…</code>
-                          </div>
-                          <div style={{ fontWeight: 700, fontSize: 13.5, color: '#78350f', marginBottom: 4 }}>{ap.capability}</div>
-                          <div style={{ fontSize: 12, color: '#92400e', marginBottom: 8 }}>{ap.reason}</div>
-                          <div className="approval-kv">
-                            {Object.entries(flatPayload).map(([k, v]) => (
-                              <div key={k} className="approval-kv-row">
-                                <span className="approval-kv-key">{k}</span>
-                                <span className="approval-kv-val">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>
-                              </div>
-                            ))}
-                          </div>
-                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                            <button className="btn btn-primary" onClick={() => void resolveApproval(ap, 'approve')}>Approve</button>
-                            <button className="btn btn-danger-outline" onClick={() => void resolveApproval(ap, 'deny')}>Deny</button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                  <button className="org-kill-btn" onClick={() => void killOrgAll()}>
-                    BIG RED STOP — FREEZE ALL BOTS
-                  </button>
-                </div>
-              </div>
-            </div>
+            )}
           </div>
         )}
       </main>
 
-      {/* Mobile Bottom Tab Navigation Bar (visible <= 860px) */}
+      {/* Mobile Bottom Nav */}
       <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
         <button className={`mobile-tab-btn ${tab === 'workspace' ? 'active' : ''}`} onClick={() => selectTab('workspace')}>
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1699,180 +2731,369 @@ export function App() {
           </svg>
           <span>Chat</span>
         </button>
-        <button className={`mobile-tab-btn ${tab === 'mobile' ? 'active' : ''}`} onClick={() => selectTab('mobile')}>
+        <button className={`mobile-tab-btn ${tab === 'approvals' ? 'active' : ''}`} onClick={() => selectTab('approvals')}>
           {pendingApprovals.length > 0 && <span className="mobile-tab-badge">{pendingApprovals.length}</span>}
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
           </svg>
           <span>Approvals</span>
         </button>
-        <button className={`mobile-tab-btn ${tab === 'control-plane' ? 'active' : ''}`} onClick={() => selectTab('control-plane')}>
+        <button className={`mobile-tab-btn ${tab === 'apps' ? 'active' : ''}`} onClick={() => selectTab('apps')}>
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="3" y="3" width="7" height="7" /><rect x="14" y="3" width="7" height="7" /><rect x="14" y="14" width="7" height="7" /><rect x="3" y="14" width="7" height="7" />
+            <rect x="3" y="3" width="7" height="7" />
+            <rect x="14" y="3" width="7" height="7" />
+            <rect x="14" y="14" width="7" height="7" />
+            <rect x="3" y="14" width="7" height="7" />
           </svg>
-          <span>Control</span>
+          <span>Apps</span>
         </button>
-        <button className={`mobile-tab-btn ${tab === 'routines' ? 'active' : ''}`} onClick={() => selectTab('routines')}>
-          {pendingMemories.length > 0 && <span className="mobile-tab-badge">{pendingMemories.length}</span>}
+        <button className={`mobile-tab-btn ${tab === 'activity' ? 'active' : ''}`} onClick={() => selectTab('activity')}>
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
           </svg>
-          <span>Routines</span>
+          <span>Activity</span>
         </button>
-        <button className={`mobile-tab-btn ${tab === 'connectors' ? 'active' : ''}`} onClick={() => selectTab('connectors')}>
+        <button className={`mobile-tab-btn ${tab === 'settings' ? 'active' : ''}`} onClick={() => selectTab('settings')}>
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
-          <span>BYOM</span>
+          <span>Settings</span>
         </button>
       </nav>
 
-      {/* Install Desktop / Mobile PWA Guide Modal */}
+      {/* Install Guide Modal */}
       {installModalOpen && (
         <div className="modal-backdrop" onClick={() => setInstallModalOpen(false)}>
           <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Install Grantbound Workforce" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-              <div className="brand-mark">GB</div>
-              <div>
-                <h2>Install Grantbound Workforce</h2>
-                <div style={{ fontSize: 12, color: '#64748b' }}>Native-feeling standalone app for Desktop &amp; Mobile</div>
-              </div>
-            </div>
-
+            <h2>Install Grantbound Workforce</h2>
+            <div style={{ fontSize: 12.5, color: '#64748b' }}>Add to your Desktop Dock or Home Screen</div>
             {pwa.isIosInstallable ? (
               <ol className="modal-steps">
-                <li>Tap the <strong>Share</strong> button in Safari&apos;s toolbar.</li>
+                <li>Tap the <strong>Share</strong> button in Safari.</li>
                 <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
-                <li>Tap <strong>Add</strong> — Workforce opens full-screen with safe-area support, bottom navigation, and instant HMAC approval cards.</li>
+                <li>Tap <strong>Add</strong>.</li>
               </ol>
             ) : (
               <ol className="modal-steps">
-                <li><strong>Desktop (Chrome / Edge / Brave / Safari):</strong> Click the <strong>Install App</strong> icon in the address bar (or <em>File → Add to Dock</em> on macOS Safari).</li>
+                <li><strong>Desktop (Chrome / Edge / Safari):</strong> Click the <strong>Install</strong> icon in your address bar (or <em>File → Add to Dock</em> on macOS Safari).</li>
                 <li><strong>iPhone / iPad (Safari):</strong> Tap <strong>Share → Add to Home Screen</strong>.</li>
-                <li><strong>Android (Chrome):</strong> Tap the <strong>⋮ menu → Install app</strong>.</li>
+                <li><strong>Android (Chrome):</strong> Tap <strong>⋮ → Install app</strong>.</li>
               </ol>
             )}
-
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              {pwa.canPromptInstall && (
-                <button className="btn btn-primary" onClick={() => { setInstallModalOpen(false); void handleInstallClick(); }}>
-                  Install Now
-                </button>
-              )}
-              <button className="btn btn-secondary" onClick={() => setInstallModalOpen(false)}>Close</button>
+              <button className="btn btn-secondary" onClick={() => setInstallModalOpen(false)}>
+                Close
+              </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Create AI Coworker Modal */}
+      {/* New Coworker Modal */}
       {createBotOpen && (
         <div className="modal-backdrop" onClick={() => setCreateBotOpen(false)}>
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New AI Coworker" onClick={(e) => e.stopPropagation()}>
-            <h2>New AI Coworker</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>Provisions an isolated bot with deny-by-default Grantbound policies and a dedicated Direct channel.</div>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Coworker" onClick={(e) => e.stopPropagation()}>
+            <h2>New Coworker</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Create an AI coworker with its own private chat and safety rules.
+            </div>
             <form className="modal-form" onSubmit={(e) => void handleCreateBot(e)}>
               <label className="field-label">
                 Coworker Name
-                <input className="field-input" required placeholder="e.g. Deal Desk Bot" value={newBotName} onChange={(e) => setNewBotName(e.target.value)} />
+                <input
+                  className="field-input"
+                  required
+                  placeholder="e.g. Deal Desk Bot"
+                  value={newBotName}
+                  onChange={(e) => setNewBotName(e.target.value)}
+                />
               </label>
               <label className="field-label">
-                Role Prompt
+                Instructions
                 <input className="field-input" value={newBotPrompt} onChange={(e) => setNewBotPrompt(e.target.value)} />
               </label>
               <label className="field-label">
-                Sandbox Egress Policy
-                <select className="field-select" value={newBotEgress} onChange={(e) => setNewBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}>
-                  <option value="allowlist_only">allowlist_only</option>
-                  <option value="internal_only">internal_only</option>
-                  <option value="deny_all">deny_all (air-gapped)</option>
+                Web Access
+                <select
+                  className="field-select"
+                  value={newBotEgress}
+                  onChange={(e) => setNewBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
+                >
+                  <option value="allowlist_only">Allowed websites only</option>
+                  <option value="internal_only">Internal network only</option>
+                  <option value="deny_all">No internet access</option>
                 </select>
               </label>
-              <label className="field-label">
-                Allowed Egress Hosts (comma-separated, optional)
-                <input className="field-input" placeholder="*.salesforce.com, api.github.com" value={newBotAllowlist} onChange={(e) => setNewBotAllowlist(e.target.value)} />
-              </label>
+              {newBotEgress === 'allowlist_only' && (
+                <label className="field-label">
+                  Allowed Websites (comma-separated, optional)
+                  <input
+                    className="field-input"
+                    placeholder="salesforce.com, github.com"
+                    value={newBotAllowlist}
+                    onChange={(e) => setNewBotAllowlist(e.target.value)}
+                  />
+                </label>
+              )}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setCreateBotOpen(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>Create Coworker</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setCreateBotOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  Create Coworker
+                </button>
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* Create Channel Modal */}
+      {/* New Team Channel Modal */}
       {createChannelOpen && (
         <div className="modal-backdrop" onClick={() => setCreateChannelOpen(false)}>
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Channel" onClick={(e) => e.stopPropagation()}>
-            <h2>New Channel</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>Create a direct or multiplayer room with channel-scoped memory.</div>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Team Channel" onClick={(e) => e.stopPropagation()}>
+            <h2>New Team Channel</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              A shared room where teammates and coworkers collaborate together. Use @coworker to talk to a specific coworker.
+            </div>
             <form className="modal-form" onSubmit={(e) => void handleCreateChannel(e)}>
               <label className="field-label">
                 Channel Name
-                <input className="field-input" required placeholder="e.g. #ops-war-room" value={newChanName} onChange={(e) => setNewChanName(e.target.value)} />
-              </label>
-              <label className="field-label">
-                Channel Kind
-                <select className="field-select" value={newChanKind} onChange={(e) => setNewChanKind(e.target.value as 'direct' | 'group_multi_bot')}>
-                  <option value="group_multi_bot">Multiplayer Room (@mention routing)</option>
-                  <option value="direct">Direct 1:1 Sandbox</option>
-                </select>
+                <input
+                  className="field-input"
+                  required
+                  placeholder="e.g. #ops-war-room"
+                  value={newChanName}
+                  onChange={(e) => setNewChanName(e.target.value)}
+                />
               </label>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setCreateChannelOpen(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>Create Channel</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setCreateChannelOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  Create Channel
+                </button>
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* Add User Modal */}
+      {/* Add Team Member Modal */}
       {createUserOpen && (
         <div className="modal-backdrop" onClick={() => setCreateUserOpen(false)}>
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Add Teammate" onClick={(e) => e.stopPropagation()}>
-            <h2>Add Teammate</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>Each teammate runs bots under their own Grantbound credentials with zero personal memory bleed.</div>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Add Team Member" onClick={(e) => e.stopPropagation()}>
+            <h2>Add Team Member</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Each team member gets their own private coworker chats and approval permissions.
+            </div>
             <form className="modal-form" onSubmit={(e) => void handleCreateUser(e)}>
               <label className="field-label">
                 Full Name
-                <input className="field-input" required placeholder="e.g. Jordan Lee" value={newUserName} onChange={(e) => setNewUserName(e.target.value)} />
+                <input
+                  className="field-input"
+                  required
+                  placeholder="e.g. Jordan Lee"
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                />
               </label>
               <label className="field-label">
                 Email
-                <input className="field-input" type="email" required placeholder="jordan@company.com" value={newUserEmail} onChange={(e) => setNewUserEmail(e.target.value)} />
+                <input
+                  className="field-input"
+                  type="email"
+                  required
+                  placeholder="jordan@company.com"
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                />
               </label>
               <label className="field-label">
                 Role
-                <select className="field-select" value={newUserRole} onChange={(e) => setNewUserRole(e.target.value as 'member' | 'admin')}>
-                  <option value="member">Member</option>
-                  <option value="admin">Admin</option>
+                <select
+                  className="field-select"
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value as 'member' | 'admin')}
+                >
+                  <option value="member">Member (chat &amp; approve own requests)</option>
+                  <option value="admin">Admin (full workspace management)</option>
                 </select>
               </label>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setCreateUserOpen(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>Add Teammate</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setCreateUserOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  Add Team Member
+                </button>
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* Add BYOM Model Provider Modal */}
+      {/* Add AI Model Modal */}
       {addModelOpen && (
         <div className="modal-backdrop" onClick={() => setAddModelOpen(false)}>
-          <div className="modal-sheet" style={{ maxWidth: 560 }} role="dialog" aria-modal="true" aria-label="Configure Model Provider" onClick={(e) => e.stopPropagation()}>
-            <h2>Configure Model Provider (BYOM)</h2>
+          <div className="modal-sheet" style={{ maxWidth: 560 }} role="dialog" aria-modal="true" aria-label="Add AI Model" onClick={(e) => e.stopPropagation()}>
+            <h2>Add AI Model</h2>
             <div style={{ fontSize: 12.5, color: '#6b7280' }}>
-              Connect OpenAI, Anthropic, Gemini, local Ollama/MLX, Bedrock, or Vertex AI. API keys are encrypted at rest in the Control Plane Vault.
+              Connect OpenAI, Anthropic, Google Gemini, local Ollama / MLX, AWS Bedrock, or Google Vertex AI.
             </div>
             <form onSubmit={(e) => void handleSaveModel(e)}>
               <ModelProviderForm draft={modelDraft} onChange={setModelDraft} />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(false)}>Cancel</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(false)}>
+                  Cancel
+                </button>
                 <button type="submit" className="btn btn-primary" disabled={busy || !modelDraft.model.trim()}>
                   {busy ? 'Saving…' : 'Save & Set Active'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Connect MCP Server Modal */}
+      {addMcpOpen && (
+        <div className="modal-backdrop" onClick={() => setAddMcpOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Connect MCP Server" onClick={(e) => e.stopPropagation()}>
+            <h2>Connect MCP Server</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Add any Model Context Protocol (MCP) tool server so your coworkers can use its tools.
+            </div>
+            <form className="modal-form" onSubmit={(e) => void handleAddMcp(e)}>
+              <label className="field-label">
+                Server Name
+                <input
+                  className="field-input"
+                  required
+                  placeholder="e.g. Linear, Notion, or Internal Docs"
+                  value={mcpName}
+                  onChange={(e) => setMcpName(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Server URL
+                <input
+                  className="field-input"
+                  required
+                  type="url"
+                  placeholder="https://mcp.example.com/sse"
+                  value={mcpUrl}
+                  onChange={(e) => setMcpUrl(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                API Key / Token (optional)
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder="Saved encrypted locally; coworkers cannot read it"
+                  value={mcpApiKey}
+                  onChange={(e) => setMcpApiKey(e.target.value)}
+                />
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                <input type="checkbox" checked={mcpGrantAll} onChange={(e) => setMcpGrantAll(e.target.checked)} />
+                Allow all current coworkers to use this server
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setAddMcpOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  {busy ? 'Connecting…' : 'Connect Server'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* New Automation Modal */}
+      {addRoutineOpen && (
+        <div className="modal-backdrop" onClick={() => setAddRoutineOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Automation" onClick={(e) => e.stopPropagation()}>
+            <h2>New Automation</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+              Schedule a coworker to run a task automatically on a timer.
+            </div>
+            <form className="modal-form" onSubmit={(e) => void handleCreateRoutine(e)}>
+              <label className="field-label">
+                Automation Name
+                <input
+                  className="field-input"
+                  required
+                  placeholder="e.g. Morning Pipeline Summary"
+                  value={routineName}
+                  onChange={(e) => setRoutineName(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Coworker
+                <select className="field-select" value={routineBotId} onChange={(e) => setRoutineBotId(e.target.value)}>
+                  {state.bots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field-label">
+                Post Results In
+                <select className="field-select" value={routineChannelId} onChange={(e) => setRoutineChannelId(e.target.value)}>
+                  {state.channels.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {cleanDirectChannelName(c.name)} {c.kind === 'group_multi_bot' ? '(Channel)' : '(Direct)'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field-label">
+                Task Instructions
+                <input
+                  className="field-input"
+                  required
+                  placeholder="e.g. Summarize open deals and flag any blockers"
+                  value={routinePrompt}
+                  onChange={(e) => setRoutinePrompt(e.target.value)}
+                />
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <label className="field-label">
+                  Run Every (minutes)
+                  <input
+                    className="field-input"
+                    type="number"
+                    min={1}
+                    value={routineIntervalMin}
+                    onChange={(e) => setRoutineIntervalMin(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Daily Budget (USD)
+                  <input
+                    className="field-input"
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    value={routineBudget}
+                    onChange={(e) => setRoutineBudget(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setAddRoutineOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  Create Automation
                 </button>
               </div>
             </form>
