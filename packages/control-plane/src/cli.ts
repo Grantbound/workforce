@@ -434,6 +434,9 @@ Users & Access:
 Coworkers (Bots):
   bots list                                 List coworkers
   bots create --name "..." [--prompt "..."] [--web-access allowlist_only|internal_only|deny_all] [--allowlist a,b]
+  bots update <botId> [--name "..."] [--prompt "..."] [--kind personal|specialist] [--budget 10] [--capabilities c1,c2]
+  bots share <botId> [--target-type org|user|group] [--target-id default]
+  bots delete <botId>                       Delete a coworker
   bots architect [--owner <userId>]         Provision Setup Architect coworker
   bots pause <botId> | resume <botId>       Pause or resume a coworker
   bots pause-all | resume-all               Emergency pause or resume all coworkers
@@ -441,7 +444,9 @@ Coworkers (Bots):
 
 Channels & Chat:
   channels list [--user <userId>]           List channels
-  channels create --name "#ops" [--kind group_multi_bot|direct]
+  channels create --name "#ops" [--description "..."] [--members u1,u2] [--bots b1,b2] [--approval-policy any_member|admins_only|actor_only] [--handoffs true|false] [--memory-scope channel|none] [--allowed-capabilities c1,c2] [--require-write-approval true|false]
+  channels update <channelId> [--name "..."] [--description "..."] [--members u1,u2] [--bots b1,b2] [--approval-policy ...] [--handoffs ...] [--memory-scope ...] [--allowed-capabilities ...] [--require-write-approval ...]
+  channels delete <channelId> [--user <userId>]
   chat send <channelId> "<message>" [--user <userId>]
   chat history <channelId> [--limit 50]
 
