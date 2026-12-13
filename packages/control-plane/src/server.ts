@@ -155,20 +155,54 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
       }
 
+      // Create User (First-Run Admin Setup or Add Teammate)
+      if (pathname === `${orgPrefix}/users` && method === 'POST') {
+        const body = await readJson(req);
+        const displayName = String(body.displayName ?? '').trim();
+        const email = String(body.email ?? '').trim();
+        if (!displayName || !email) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'displayName and email are required.' });
+        }
+        const isFirstUser = engine.store.listUsers(engine.orgId).length === 0;
+        const roles = Array.isArray(body.roles)
+          ? (body.roles as string[])
+          : isFirstUser
+            ? ['admin', 'member']
+            : ['member'];
+        const user = engine.createUser({
+          displayName,
+          email,
+          roles,
+          groups: Array.isArray(body.groups) ? (body.groups as string[]) : ['all-employees'],
+        });
+        return sendJson(res, 201, { user });
+      }
+
       // Create Bot
       if (pathname === `${orgPrefix}/bots` && method === 'POST') {
         const body = await readJson(req);
+        const ownerUserId = String(body.ownerUserId);
         const bot = engine.createBot({
           name: String(body.name),
           kind: (body.kind as 'personal' | 'specialist') ?? 'personal',
-          ownerUserId: String(body.ownerUserId),
+          ownerUserId,
           rolePrompt: String(body.rolePrompt ?? 'You are a helpful enterprise AI coworker.'),
           egressPolicy: (body.egressPolicy as 'deny_all' | 'allowlist_only' | 'internal_only') ?? 'allowlist_only',
           egressAllowlist: Array.isArray(body.egressAllowlist) ? (body.egressAllowlist as string[]) : undefined,
           allowedCapabilities: Array.isArray(body.allowedCapabilities) ? (body.allowedCapabilities as string[]) : undefined,
           dailyBudgetUsd: body.dailyBudgetUsd ? Number(body.dailyBudgetUsd) : undefined,
         });
-        return sendJson(res, 201, { bot });
+        let channel;
+        if (body.createDirectChannel !== false) {
+          channel = engine.createChannel({
+            name: `${bot.name} (Direct)`,
+            kind: 'direct',
+            createdByUserId: ownerUserId,
+            memberUserIds: [ownerUserId],
+            botIds: [bot.id],
+          });
+        }
+        return sendJson(res, 201, { bot, channel });
       }
 
       // Portable .gb-bot.yaml Export & Import

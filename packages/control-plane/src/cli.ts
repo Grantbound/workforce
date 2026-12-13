@@ -384,7 +384,14 @@ async function main(): Promise<void> {
     dataDir,
     modelRouter: buildRouterFromEnv(),
   });
-  await seedDemoWorkspace(engine);
+  const shouldSeedDemo =
+    args.includes('--demo') ||
+    args.includes('--seed-demo') ||
+    process.env.GRANTBOUND_DEMO === '1' ||
+    process.env.GRANTBOUND_DEMO === 'true';
+  if (shouldSeedDemo) {
+    await seedDemoWorkspace(engine);
+  }
 
   if (cmd === 'bot' && args[0] === 'export' && args[1]) {
     console.log(engine.exportBotYaml(args[1]));

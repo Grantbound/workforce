@@ -105,7 +105,7 @@ function readInitialTab(): NavTab {
 export function App() {
   const pwa = usePwa();
   const [state, setState] = useState<WorkspaceState | null>(null);
-  const [userId, setUserId] = useState<string>('usr_alice');
+  const [userId, setUserId] = useState<string>('');
   const [activeChannelId, setActiveChannelId] = useState<string>('');
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState('');
@@ -118,11 +118,30 @@ export function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  // First-Run Setup & In-App Creation Modals
+  const [setupName, setSetupName] = useState('');
+  const [setupEmail, setSetupEmail] = useState('');
+  const [setupBotName, setSetupBotName] = useState('');
+  const [setupBotPrompt, setSetupBotPrompt] = useState('You are a helpful AI coworker operating under strict Grantbound deny-by-default policies.');
+  const [setupBotEgress, setSetupBotEgress] = useState<'allowlist_only' | 'internal_only' | 'deny_all'>('allowlist_only');
+  const [createBotOpen, setCreateBotOpen] = useState(false);
+  const [newBotName, setNewBotName] = useState('');
+  const [newBotPrompt, setNewBotPrompt] = useState('You are a helpful AI coworker operating under strict Grantbound deny-by-default policies.');
+  const [newBotEgress, setNewBotEgress] = useState<'allowlist_only' | 'internal_only' | 'deny_all'>('allowlist_only');
+  const [newBotAllowlist, setNewBotAllowlist] = useState('');
+  const [createChannelOpen, setCreateChannelOpen] = useState(false);
+  const [newChanName, setNewChanName] = useState('');
+  const [newChanKind, setNewChanKind] = useState<'direct' | 'group_multi_bot'>('group_multi_bot');
+  const [createUserOpen, setCreateUserOpen] = useState(false);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserRole, setNewUserRole] = useState<'member' | 'admin'>('member');
+
   // Control Plane filters & Dry-Run Policy Simulator
   const [policySearch, setPolicySearch] = useState('');
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [nobodyWatchingOnly, setNobodyWatchingOnly] = useState(false);
-  const [simBotId, setSimBotId] = useState('bot_deal_desk');
+  const [simBotId, setSimBotId] = useState('');
   const [simCapability, setSimCapability] = useState('workspace_write');
   const [simInitiator, setSimInitiator] = useState<'person' | 'routine' | 'handoff'>('routine');
   const [simGuardrail, setSimGuardrail] = useState(true);
@@ -196,16 +215,159 @@ export function App() {
 
   async function refreshState(uid = userId) {
     try {
-      const res = await fetch(`/api/v1/orgs/default/state?userId=${encodeURIComponent(uid)}`);
+      const qs = uid ? `?userId=${encodeURIComponent(uid)}` : '';
+      const res = await fetch(`/api/v1/orgs/default/state${qs}`);
       if (!res.ok) return;
       const data = (await res.json()) as WorkspaceState;
       setState(data);
+      if (data.activeUser && data.activeUser.id !== uid) {
+        setUserId(data.activeUser.id);
+      }
+      if (data.bots.length > 0) {
+        setSimBotId((prev) => (prev && data.bots.some((b) => b.id === prev) ? prev : data.bots[0]!.id));
+      }
       setActiveChannelId((prev) => {
         if (prev && data.channels.some((c) => c.id === prev)) return prev;
         return data.channels[0]?.id ?? '';
       });
     } catch {
       // Offline — banner will inform the user
+    }
+  }
+
+  async function handleFirstRunSetup(e: React.FormEvent) {
+    e.preventDefault();
+    if (!setupName.trim() || !setupEmail.trim()) return;
+    setBusy(true);
+    try {
+      const uRes = await fetch('/api/v1/orgs/default/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: setupName.trim(),
+          email: setupEmail.trim(),
+          roles: ['admin', 'member'],
+          groups: ['all-employees', 'approvers'],
+        }),
+      });
+      if (!uRes.ok) return;
+      const { user } = (await uRes.json()) as { user: User };
+      if (setupBotName.trim()) {
+        await fetch('/api/v1/orgs/default/bots', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: setupBotName.trim(),
+            kind: 'specialist',
+            ownerUserId: user.id,
+            rolePrompt: setupBotPrompt.trim(),
+            egressPolicy: setupBotEgress,
+            createDirectChannel: true,
+          }),
+        });
+      }
+      setUserId(user.id);
+      await refreshState(user.id);
+      notify(`Workspace initialized for ${user.displayName}.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateBot(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newBotName.trim() || !userId) return;
+    setBusy(true);
+    try {
+      const allowlist = newBotAllowlist
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetch('/api/v1/orgs/default/bots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newBotName.trim(),
+          kind: 'specialist',
+          ownerUserId: userId,
+          rolePrompt: newBotPrompt.trim(),
+          egressPolicy: newBotEgress,
+          egressAllowlist: allowlist.length > 0 ? allowlist : undefined,
+          createDirectChannel: true,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { bot: Bot; channel?: Channel };
+        setCreateBotOpen(false);
+        setNewBotName('');
+        setNewBotAllowlist('');
+        await refreshState(userId);
+        if (data.channel) {
+          setActiveChannelId(data.channel.id);
+          setTab('workspace');
+        }
+        notify(`Provisioned AI coworker "${data.bot.name}".`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateChannel(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newChanName.trim() || !userId || !state) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orgs/default/channels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newChanName.trim(),
+          kind: newChanKind,
+          createdByUserId: userId,
+          memberUserIds: state.users.map((u) => u.id),
+          botIds: state.bots.map((b) => b.id),
+        }),
+      });
+      if (res.ok) {
+        const { channel } = (await res.json()) as { channel: Channel };
+        setCreateChannelOpen(false);
+        setNewChanName('');
+        await refreshState(userId);
+        setActiveChannelId(channel.id);
+        setTab('workspace');
+        notify(`Created channel "${channel.name}".`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateUser(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newUserName.trim() || !newUserEmail.trim()) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orgs/default/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: newUserName.trim(),
+          email: newUserEmail.trim(),
+          roles: newUserRole === 'admin' ? ['admin', 'member'] : ['member'],
+          groups: ['all-employees'],
+        }),
+      });
+      if (res.ok) {
+        const { user } = (await res.json()) as { user: User };
+        setCreateUserOpen(false);
+        setNewUserName('');
+        setNewUserEmail('');
+        await refreshState(userId);
+        notify(`Added user "${user.displayName}".`);
+      }
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -444,6 +606,94 @@ export function App() {
     return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Connecting to Grantbound Workforce Control Plane…</div>;
   }
 
+  if (state.users.length === 0) {
+    return (
+      <div className="setup-shell">
+        <div className="setup-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+            <div className="brand-mark" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+            </div>
+            <div>
+              <h1>Set up Grantbound Workforce</h1>
+              <p className="setup-sub">Clean local instance · Zero telemetry · Deny-by-default</p>
+            </div>
+          </div>
+
+          <form className="modal-form" onSubmit={(e) => void handleFirstRunSetup(e)}>
+            <label className="field-label">
+              Admin Full Name
+              <input
+                className="field-input"
+                required
+                placeholder="e.g. Alex Rivera"
+                value={setupName}
+                onChange={(e) => setSetupName(e.target.value)}
+              />
+            </label>
+            <label className="field-label">
+              Admin Email
+              <input
+                className="field-input"
+                type="email"
+                required
+                placeholder="alex@company.com"
+                value={setupEmail}
+                onChange={(e) => setSetupEmail(e.target.value)}
+              />
+            </label>
+
+            <hr className="setup-divider" />
+            <div style={{ fontSize: 12, color: '#6b7280', fontWeight: 600 }}>
+              Optional: Create your first AI Coworker (or leave blank to start empty)
+            </div>
+
+            <label className="field-label">
+              First Coworker Name
+              <input
+                className="field-input"
+                placeholder="e.g. Operations Assistant"
+                value={setupBotName}
+                onChange={(e) => setSetupBotName(e.target.value)}
+              />
+            </label>
+            {setupBotName.trim().length > 0 && (
+              <>
+                <label className="field-label">
+                  Role Prompt
+                  <input
+                    className="field-input"
+                    value={setupBotPrompt}
+                    onChange={(e) => setSetupBotPrompt(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Sandbox Egress Policy
+                  <select
+                    className="field-select"
+                    value={setupBotEgress}
+                    onChange={(e) => setSetupBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
+                  >
+                    <option value="allowlist_only">allowlist_only (recommended)</option>
+                    <option value="internal_only">internal_only</option>
+                    <option value="deny_all">deny_all (air-gapped)</option>
+                  </select>
+                </label>
+              </>
+            )}
+
+            <button type="submit" className="btn btn-primary" disabled={busy} style={{ marginTop: 6, padding: '10px 14px' }}>
+              {busy ? 'Creating Workspace…' : 'Create Workspace'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
   const channelPendingApprovals = pendingApprovals.filter((a) => a.channelId === activeChannelId);
   const pendingMemories = state.memories.filter((m) => m.status === 'pending_review');
@@ -537,6 +787,15 @@ export function App() {
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            className="kill-btn resume"
+            style={{ background: '#374151', color: '#e5e7eb' }}
+            onClick={() => setCreateUserOpen(true)}
+            title="Add teammate"
+          >
+            +
+          </button>
         </div>
 
         <div className="sidebar-search-wrap">
@@ -579,6 +838,9 @@ export function App() {
                 </div>
               );
             })}
+          <button type="button" className="sidebar-add-btn" onClick={() => setCreateBotOpen(true)}>
+            + New Coworker
+          </button>
         </div>
 
         <div>
@@ -598,6 +860,9 @@ export function App() {
                 </button>
               );
             })}
+          <button type="button" className="sidebar-add-btn" onClick={() => setCreateChannelOpen(true)}>
+            + New Channel
+          </button>
         </div>
 
         <nav className="nav-stack" aria-label="Primary Navigation">
@@ -693,6 +958,18 @@ export function App() {
               </header>
 
               <div className="message-feed">
+                {!activeChannel && (
+                  <div className="empty-state-card">
+                    <strong style={{ fontSize: 15 }}>No AI Coworkers yet</strong>
+                    <div style={{ fontSize: 13, color: '#6b7280' }}>
+                      Your workspace is clean. Provision your first AI Coworker to start chatting inside an isolated sandbox.
+                    </div>
+                    <button type="button" className="btn btn-primary" onClick={() => setCreateBotOpen(true)}>
+                      + New Coworker
+                    </button>
+                  </div>
+                )}
+
                 {messages.map((m) => (
                   <div key={m.id} className={`msg-card ${m.authorType}`}>
                     <div className="msg-meta">
@@ -1459,6 +1736,100 @@ export function App() {
               )}
               <button className="btn btn-secondary" onClick={() => setInstallModalOpen(false)}>Close</button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create AI Coworker Modal */}
+      {createBotOpen && (
+        <div className="modal-backdrop" onClick={() => setCreateBotOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New AI Coworker" onClick={(e) => e.stopPropagation()}>
+            <h2>New AI Coworker</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>Provisions an isolated bot with deny-by-default Grantbound policies and a dedicated Direct channel.</div>
+            <form className="modal-form" onSubmit={(e) => void handleCreateBot(e)}>
+              <label className="field-label">
+                Coworker Name
+                <input className="field-input" required placeholder="e.g. Deal Desk Bot" value={newBotName} onChange={(e) => setNewBotName(e.target.value)} />
+              </label>
+              <label className="field-label">
+                Role Prompt
+                <input className="field-input" value={newBotPrompt} onChange={(e) => setNewBotPrompt(e.target.value)} />
+              </label>
+              <label className="field-label">
+                Sandbox Egress Policy
+                <select className="field-select" value={newBotEgress} onChange={(e) => setNewBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}>
+                  <option value="allowlist_only">allowlist_only</option>
+                  <option value="internal_only">internal_only</option>
+                  <option value="deny_all">deny_all (air-gapped)</option>
+                </select>
+              </label>
+              <label className="field-label">
+                Allowed Egress Hosts (comma-separated, optional)
+                <input className="field-input" placeholder="*.salesforce.com, api.github.com" value={newBotAllowlist} onChange={(e) => setNewBotAllowlist(e.target.value)} />
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setCreateBotOpen(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>Create Coworker</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create Channel Modal */}
+      {createChannelOpen && (
+        <div className="modal-backdrop" onClick={() => setCreateChannelOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Channel" onClick={(e) => e.stopPropagation()}>
+            <h2>New Channel</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>Create a direct or multiplayer room with channel-scoped memory.</div>
+            <form className="modal-form" onSubmit={(e) => void handleCreateChannel(e)}>
+              <label className="field-label">
+                Channel Name
+                <input className="field-input" required placeholder="e.g. #ops-war-room" value={newChanName} onChange={(e) => setNewChanName(e.target.value)} />
+              </label>
+              <label className="field-label">
+                Channel Kind
+                <select className="field-select" value={newChanKind} onChange={(e) => setNewChanKind(e.target.value as 'direct' | 'group_multi_bot')}>
+                  <option value="group_multi_bot">Multiplayer Room (@mention routing)</option>
+                  <option value="direct">Direct 1:1 Sandbox</option>
+                </select>
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setCreateChannelOpen(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>Create Channel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add User Modal */}
+      {createUserOpen && (
+        <div className="modal-backdrop" onClick={() => setCreateUserOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Add Teammate" onClick={(e) => e.stopPropagation()}>
+            <h2>Add Teammate</h2>
+            <div style={{ fontSize: 12.5, color: '#6b7280' }}>Each teammate runs bots under their own Grantbound credentials with zero personal memory bleed.</div>
+            <form className="modal-form" onSubmit={(e) => void handleCreateUser(e)}>
+              <label className="field-label">
+                Full Name
+                <input className="field-input" required placeholder="e.g. Jordan Lee" value={newUserName} onChange={(e) => setNewUserName(e.target.value)} />
+              </label>
+              <label className="field-label">
+                Email
+                <input className="field-input" type="email" required placeholder="jordan@company.com" value={newUserEmail} onChange={(e) => setNewUserEmail(e.target.value)} />
+              </label>
+              <label className="field-label">
+                Role
+                <select className="field-select" value={newUserRole} onChange={(e) => setNewUserRole(e.target.value as 'member' | 'admin')}>
+                  <option value="member">Member</option>
+                  <option value="admin">Admin</option>
+                </select>
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setCreateUserOpen(false)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>Add Teammate</button>
+              </div>
+            </form>
           </div>
         </div>
       )}
