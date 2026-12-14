@@ -181,6 +181,8 @@ export class GrantboundKernel {
     this.gb = denyByDefault({
       persistence: this.persistence,
       confirmationKey,
+      maxCustomPolicyPriority: 49,
+      persistPolicies: false,
     });
     this.registerCoreCapabilities();
   }
@@ -630,13 +632,12 @@ export class GrantboundKernel {
       this.gb.register(cap);
     }
 
-    // Priority-50 External-Input Guardrail:
+    // Priority-50 External-Input Guardrail (`effect: 'escalate'`, system-protected):
     // Whenever a run has read untrusted external input (context.externalInputGuardrail === true),
-    // any ALREADY-PERMITTED state-mutating or outbound capability escalates to mandatory human_review,
-    // overriding Priority 20–30 workspace/bot allowlists WITHOUT ever widening authority to capabilities
-    // not present in subject.attributes.allowedCapabilities.
+    // any ALREADY-PERMITTED state-mutating or outbound capability escalates to mandatory human_review
+    // without ever granting access on its own or overriding explicit denies.
     for (const capId of GUARDRAIL_ESCALATED_CAPS) {
-      this.gb.policy.allow({
+      this.gb.policy.guardrail({
         id: `gb.sys.p50.external_input_guardrail.${capId}`,
         principal: { any: true },
         operation: 'execute',
@@ -644,7 +645,6 @@ export class GrantboundKernel {
         priority: 50,
         conditions: [
           { field: 'context.externalInputGuardrail', op: 'eq', value: true },
-          { field: 'subject.attributes.allowedCapabilities', op: 'contains', value: capId },
         ],
         obligations: [{ type: 'require_confirmation', mode: 'human_review' }, { type: 'write_receipt' }],
       });
@@ -805,12 +805,8 @@ export class GrantboundKernel {
         ...(params.context ?? {}),
       },
     };
-    const matched = this.gb.policy.matching(req);
-    const priority = matched[0]?.priority;
-    const effective = priority === undefined ? [] : matched.filter((r) => r.priority === priority);
-    const denied = effective.some((r) => r.effect === 'deny');
-    const allowed = !denied && effective.some((r) => r.effect === 'allow');
-    return { allowed, reasonCode: denied ? 'EXPLICIT_DENY' : allowed ? 'ALLOWED' : 'NO_MATCHING_ALLOW' };
+    const decision = this.gb.authorizeSync(req);
+    return { allowed: decision.effect === 'allow', reasonCode: decision.reasonCode };
   }
 
   botSubject(bot: BotProfile, actorUser: WorkforceUser): Subject {
