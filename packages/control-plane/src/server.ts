@@ -19,7 +19,7 @@ import { executeTypedBotHandoff } from './handoff.js';
 import { handleMcpJsonRpc, type JsonRpcRequest } from './mcp.js';
 import type { WorkforceEngine } from './runtime.js';
 import { exportAuditCsv, toCefLine, toOcsfEvent } from './siem.js';
-import type { ChannelPermissions, InitiatorKind, PendingApproval, WorkforceUser } from './types.js';
+import type { AuditEvent, ChannelPermissions, InitiatorKind, PendingApproval, WorkforceUser } from './types.js';
 
 export interface WorkforceServerOptions {
   engine: WorkforceEngine;
@@ -235,7 +235,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       // --- PUBLIC / EXTERNALLY-AUTHENTICATED ROUTES ---
 
       // 1. Minimal non-sensitive health check
-      if (pathname === '/api/v1/health' && method === 'GET') {
+      if ((pathname === '/api/v1/health' || pathname === '/healthz') && method === 'GET') {
         return sendJson(res, 200, { ok: true, status: 'healthy' });
       }
 
@@ -369,6 +369,27 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           return sendJson(res, 403, { error: 'csrf_origin_denied', detail: 'Cross-origin request blocked.' });
         }
       }
+
+      const isScopeVisibleToUser = (scopeKey: string, uid: string, visibleChannelIds: Set<string>): boolean => {
+        if (scopeKey === `user_${uid}`) return true;
+        if (scopeKey.startsWith('channel_')) {
+          return visibleChannelIds.has(scopeKey.slice('channel_'.length));
+        }
+        return false;
+      };
+
+      const canUserSeeAuditEvent = (
+        u: WorkforceUser,
+        ev: AuditEvent,
+        visibleBotIds: Set<string>,
+        visibleChannelIds: Set<string>,
+      ): boolean => {
+        if (u.roles.includes('admin')) return true;
+        if (ev.actorId === u.id) return true;
+        if (ev.channelId) return visibleChannelIds.has(ev.channelId);
+        // Bot-level / automated event with no channel: allow only for accessible bots & non-personal triggers
+        return Boolean(ev.botId && visibleBotIds.has(ev.botId) && ev.initiatorKind !== 'person');
+      };
 
       // --- PUBLIC AUTH ENDPOINTS ---
       if (pathname === `${orgPrefix}/auth/me` && method === 'GET') {
@@ -527,17 +548,20 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const channelId = url.searchParams.get('channelId') ?? '*';
         const myChannels = engine.store.listChannelsForUser(engine.orgId, sessionUser.id);
         const myChannelIds = new Set(myChannels.map((c) => c.id));
-        if (channelId !== '*' && !myChannelIds.has(channelId)) {
+        if (channelId !== '*' && !isAdmin && !myChannelIds.has(channelId)) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to this channel stream.' });
         }
 
         const filterAndProjectEvent = (ev: { seq: number; type: string; channelId: string; payload: Record<string, unknown> }) => {
-          if (ev.channelId !== '*' && !myChannelIds.has(ev.channelId)) return null;
+          if (ev.channelId !== '*' && !isAdmin && !myChannelIds.has(ev.channelId)) return null;
           if (ev.channelId === '*' && !isAdmin && ev.type !== 'run_killed') return null;
           if (ev.type === 'approval_required' && ev.payload.approval && typeof ev.payload.approval === 'object') {
             const rawAp = ev.payload.approval as PendingApproval;
             const storedAp = engine.store.getPendingApproval(rawAp.requestId, engine.orgId);
-            if (!storedAp || !engine.canUserApprove(sessionUser, storedAp)) return null;
+            if (!storedAp) return null;
+            if (!isAdmin && storedAp.actorUserId !== sessionUser.id && !myChannelIds.has(storedAp.channelId)) {
+              return null;
+            }
             return {
               ...ev,
               payload: { ...ev.payload, approval: engine.presentApprovalForUser(sessionUser, storedAp) },
@@ -603,63 +627,77 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { ok: true });
       }
 
-      // Aggregated workspace & governance state (strictly scoped to sessionUser)
+      // Aggregated workspace & governance state for UI bootstrap (strictly scoped to sessionUser role & permissions)
       if (pathname === `${orgPrefix}/state` && method === 'GET') {
         const activeUser = sessionUser;
         const users = engine.store.listUsers(engine.orgId);
-        const bots = engine.store
-          .listBots(engine.orgId)
-          .filter((b) => engine.store.canUserAccessBot(activeUser, b));
+
+        const allBots = engine.store.listBots(engine.orgId);
+        const bots = isAdmin
+          ? allBots
+          : allBots.filter((b) => engine.store.canUserAccessBot(activeUser, b));
+        const visibleBotIds = new Set(bots.map((b) => b.id));
+
         const channels = engine.store.listChannelsForUser(engine.orgId, activeUser.id);
-        const accessibleChannelIds = new Set(channels.map((c) => c.id));
+        const visibleChannelIds = new Set(channels.map((c) => c.id));
 
-        const approvals = engine.store
-          .listPendingApprovals(engine.orgId)
-          .filter((ap) => engine.canUserApprove(activeUser, ap))
-          .map((ap) => engine.presentApprovalForUser(activeUser, ap));
+        const allApprovals = engine.store.listPendingApprovals(engine.orgId);
+        const approvals = (
+          isAdmin
+            ? allApprovals
+            : allApprovals.filter(
+                (ap) => ap.actorUserId === activeUser.id || visibleChannelIds.has(ap.channelId),
+              )
+        ).map((ap) => engine.presentApprovalForUser(activeUser, ap));
 
-        const allAuditEvents = engine.store.listAuditEvents(engine.orgId, 100);
+        const allAuditEvents = engine.store.listAuditEvents(engine.orgId, 150);
         const auditEvents = isAdmin
-          ? allAuditEvents
-          : allAuditEvents.filter((ev) => ev.actorId === activeUser.id || (ev.channelId && accessibleChannelIds.has(ev.channelId)));
+          ? allAuditEvents.slice(0, 100)
+          : allAuditEvents
+              .filter((ev) => canUserSeeAuditEvent(activeUser, ev, visibleBotIds, visibleChannelIds))
+              .slice(0, 100);
 
-        const memories = engine.store.listMemories(engine.orgId).filter((m) => {
+        const auditChain = isAdmin
+          ? engine.store.verifyAuditChain(engine.orgId)
+          : { ok: true, count: auditEvents.length };
+
+        const allMemories = engine.store.listMemories(engine.orgId);
+        const memories = allMemories.filter((m) => {
           if (m.scope === 'personal') return m.ownerUserId === activeUser.id;
-          if (m.scope === 'channel') return Boolean(m.channelId && accessibleChannelIds.has(m.channelId));
-          return true;
+          if (m.scope === 'channel') return isAdmin || Boolean(m.channelId && visibleChannelIds.has(m.channelId));
+          return isAdmin || visibleBotIds.has(m.botId);
         });
 
-        const accessibleBotIds = new Set(bots.map((b) => b.id));
-        const shares = engine.store
-          .listBotShares(engine.orgId)
-          .filter((s) => isAdmin || accessibleBotIds.has(s.botId));
+        const allShares = engine.store.listBotShares(engine.orgId);
+        const shares = isAdmin ? allShares : allShares.filter((s) => visibleBotIds.has(s.botId));
 
         const allComputers = engine.supervisor.listSnapshots(engine.orgId);
         const computers = isAdmin
           ? allComputers
           : allComputers.filter(
-              (c) =>
-                c.scopeKey === `user_${activeUser.id}` ||
-                (c.scopeKey.startsWith('channel_') && accessibleChannelIds.has(c.scopeKey.slice('channel_'.length))),
+              (c) => visibleBotIds.has(c.botId) && isScopeVisibleToUser(c.scopeKey, activeUser.id, visibleChannelIds),
             );
 
         const allRoutines = engine.routines.listRoutines();
         const routines = isAdmin
           ? allRoutines
-          : allRoutines.filter((r) => r.ownerUserId === activeUser.id || accessibleChannelIds.has(r.channelId));
+          : allRoutines.filter(
+              (r) =>
+                r.ownerUserId === activeUser.id ||
+                (visibleBotIds.has(r.botId) && visibleChannelIds.has(r.channelId)),
+            );
 
         const allCheckpoints = engine.store.listCheckpoints(engine.orgId, 50);
         const checkpoints = isAdmin
           ? allCheckpoints
           : allCheckpoints.filter(
-              (cp) =>
-                cp.scopeKey === `user_${activeUser.id}` ||
-                (cp.scopeKey.startsWith('channel_') && accessibleChannelIds.has(cp.scopeKey.slice('channel_'.length))),
+              (cp) => visibleBotIds.has(cp.botId) && isScopeVisibleToUser(cp.scopeKey, activeUser.id, visibleChannelIds),
             );
 
-        const channelGuardrails = engine.store
-          .listChannelGuardrails(engine.orgId)
-          .filter((g) => isAdmin || accessibleChannelIds.has(g.channelId));
+        const allGuardrails = engine.store.listChannelGuardrails(engine.orgId);
+        const channelGuardrails = isAdmin
+          ? allGuardrails
+          : allGuardrails.filter((g) => visibleChannelIds.has(g.channelId));
 
         const policyMatrix = engine.kernel.getPolicyMatrix(bots);
         const connectors = engine.connectors.listConnectors().map((c) => ({
@@ -669,9 +707,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             bots.map((b) => [b.id, engine.connectors.resolveAccessState(activeUser.id, b.id, c.id)]),
           ),
         }));
+
         const accessRequests = engine.connectors
           .listAccessRequests(engine.orgId)
           .filter((r) => isAdmin || r.userId === activeUser.id);
+
+        const activeRuns = engine
+          .listActiveRuns()
+          .filter((r) => isAdmin || visibleChannelIds.has(r.channelId));
+
+        const bridges = isAdmin ? engine.bridges.listSnapshots() : [];
 
         return sendJson(res, 200, {
           orgId: engine.orgId,
@@ -683,7 +728,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           approvals,
           memories,
           auditEvents,
-          auditChain: engine.store.verifyAuditChain(engine.orgId),
+          auditChain,
           computers,
           routines,
           checkpoints,
@@ -697,8 +742,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           dlpStats: engine.modelRouter.getDlpStats(),
           usage: engine.modelRouter.circuitBreaker.snapshot(),
           pushSubscribersCount: pushSubscriptions.size,
-          activeRuns: engine.listActiveRuns().filter((r) => isAdmin || accessibleChannelIds.has(r.channelId)),
-          bridges: isAdmin ? engine.bridges.listSnapshots() : [],
+          activeRuns,
+          bridges,
         });
       }
 
@@ -893,21 +938,24 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       const takeCtrlMatch = pathname.match(new RegExp(`^${orgPrefix}/computers/([^/]+)/take-control$`));
       if (takeCtrlMatch && method === 'POST') {
         const body = await readJson(req);
-        const computer = engine.takeComputerControl(
-          decodeURIComponent(takeCtrlMatch[1]!),
-          String(body.scopeKey),
-          sessionUser.id,
-        );
+        const botId = decodeURIComponent(takeCtrlMatch[1]!);
+        const scopeKey = String(body.scopeKey);
+        const computer = engine.takeComputerControl(botId, scopeKey, sessionUser.id);
         return sendJson(res, 200, { computer });
       }
       const relCtrlMatch = pathname.match(new RegExp(`^${orgPrefix}/computers/([^/]+)/release-control$`));
       if (relCtrlMatch && method === 'POST') {
         const body = await readJson(req);
-        const computer = engine.releaseComputerControl(
-          decodeURIComponent(relCtrlMatch[1]!),
-          String(body.scopeKey),
-          sessionUser.id,
-        );
+        const botId = decodeURIComponent(relCtrlMatch[1]!);
+        const scopeKey = String(body.scopeKey);
+        if (!isAdmin) {
+          const b = engine.store.getBot(botId, engine.orgId);
+          const visChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+          if (!b || !engine.store.canUserAccessBot(sessionUser, b) || !isScopeVisibleToUser(scopeKey, sessionUser.id, visChIds)) {
+            return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have permission to release control of this computer.' });
+          }
+        }
+        const computer = engine.releaseComputerControl(botId, scopeKey, sessionUser.id);
         return sendJson(res, 200, { computer });
       }
 
@@ -932,7 +980,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       // One-Click Checkpoint Revert (actorUserId strictly from sessionUser)
       const revertMatch = pathname.match(new RegExp(`^${orgPrefix}/checkpoints/([^/]+)/revert$`));
       if (revertMatch && method === 'POST') {
-        const result = engine.revertCheckpoint(decodeURIComponent(revertMatch[1]!), sessionUser.id);
+        const checkpointId = decodeURIComponent(revertMatch[1]!);
+        if (!isAdmin) {
+          const cp = engine.store.getCheckpoint(checkpointId, engine.orgId);
+          const b = cp ? engine.store.getBot(cp.botId, engine.orgId) : undefined;
+          const visChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+          if (!cp || !b || !engine.store.canUserAccessBot(sessionUser, b) || !isScopeVisibleToUser(cp.scopeKey, sessionUser.id, visChIds)) {
+            return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have permission to revert this checkpoint.' });
+          }
+        }
+        const result = engine.revertCheckpoint(checkpointId, sessionUser.id);
         return sendJson(res, 200, result);
       }
 
@@ -1002,10 +1059,17 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       // Enterprise Connectors, MCP Gateway & Access Requests
       if (pathname === `${orgPrefix}/connectors/access-requests` && method === 'POST') {
         const body = await readJson(req);
+        const botId = String(body.botId);
+        if (!isAdmin) {
+          const b = engine.store.getBot(botId, engine.orgId);
+          if (!b || !engine.store.canUserAccessBot(sessionUser, b)) {
+            return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to this coworker.' });
+          }
+        }
         const request = engine.connectors.fileAccessRequest(
           engine.orgId,
           sessionUser.id,
-          String(body.botId),
+          botId,
           String(body.connectorId),
           String(body.reason ?? 'Workspace operational need'),
         );
@@ -1152,6 +1216,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       if (pathname === `${orgPrefix}/handoff` && method === 'POST') {
         const body = await readJson(req);
         const channelId = String(body.channelId);
+        if (!isAdmin) {
+          const ch = engine.store.getChannel(channelId, engine.orgId);
+          if (!ch || !ch.memberUserIds.includes(sessionUser.id)) {
+            return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to this channel.' });
+          }
+        }
         const liveGuardrail = Boolean(engine.store.getChannelGuardrail(channelId, engine.orgId)?.armed);
         const result = await executeTypedBotHandoff(engine, {
           channelId,
@@ -1287,12 +1357,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       // Channels (Create, Edit Members/Coworkers/Permissions, Delete)
       if (pathname === `${orgPrefix}/channels` && method === 'POST') {
         const body = await readJson(req);
+        const kind = (body.kind as 'direct' | 'shared_bot' | 'group_multi_bot') ?? 'direct';
+        const requestedMembers = Array.isArray(body.memberUserIds) ? (body.memberUserIds as string[]) : [];
+        const memberUserIds =
+          kind === 'direct' ? [sessionUser.id] : [...new Set([sessionUser.id, ...requestedMembers])];
         const channel = engine.createChannel({
           name: String(body.name),
           description: body.description ? String(body.description) : undefined,
-          kind: (body.kind as 'direct' | 'shared_bot' | 'group_multi_bot') ?? 'direct',
+          kind,
           createdByUserId: sessionUser.id,
-          memberUserIds: Array.isArray(body.memberUserIds) ? (body.memberUserIds as string[]) : [],
+          memberUserIds,
           botIds: Array.isArray(body.botIds) ? (body.botIds as string[]) : [],
           permissions:
             body.permissions && typeof body.permissions === 'object'
@@ -1338,6 +1412,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
       if (msgMatch && method === 'POST') {
         const chId = decodeURIComponent(msgMatch[1]!);
+        const ch = engine.store.getChannel(chId, engine.orgId);
+        if (!ch) return sendProblem(res, 404, 'NOT_FOUND', `Channel not found: ${chId}`);
+        if (!ch.memberUserIds.includes(sessionUser.id)) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to post in this channel.' });
+        }
         const body = await readJson(req);
         const result = await engine.sendMessage({
           channelId: chId,
@@ -1420,9 +1499,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       // Memory Review (routed through Grantbound policy with sessionUser.id)
       const memReviewMatch = pathname.match(new RegExp(`^${orgPrefix}/memories/([^/]+)/review$`));
       if (memReviewMatch && method === 'POST') {
+        const memId = decodeURIComponent(memReviewMatch[1]!);
+        const mem = engine.store.getMemory(memId, engine.orgId);
+        if (!mem) return sendJson(res, 404, { error: 'memory_not_found' });
         const body = await readJson(req);
         const memory = engine.reviewMemory(
-          decodeURIComponent(memReviewMatch[1]!),
+          memId,
           body.status as 'approved' | 'paused' | 'expired',
           sessionUser.id,
         );
@@ -1465,7 +1547,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
       const msg = err instanceof Error ? err.message : String(err);
       const status =
-        msg.includes('DENIED') || msg.includes('UNAUTHORIZED') || msg.includes('MISMATCH') || msg.includes('INVALID') || msg.includes('FORBIDDEN')
+        msg.includes('DENIED') ||
+        msg.includes('UNAUTHORIZED') ||
+        msg.includes('NOT_AUTHORIZED') ||
+        msg.includes('FORBIDDEN') ||
+        msg.includes('MISMATCH') ||
+        msg.includes('INVALID')
           ? 403
           : 400;
       sendProblem(res, status, 'REQUEST_ERROR', msg);

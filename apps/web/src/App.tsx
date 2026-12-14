@@ -138,6 +138,7 @@ interface Routine {
   name: string;
   botId: string;
   channelId: string;
+  ownerUserId?: string;
   triggerKind: string;
   intervalMs?: number;
   prompt: string;
@@ -450,9 +451,11 @@ function ApprovalCard(props: {
   botSlug?: string;
   channelName?: string;
   busy: boolean;
+  canApprove?: boolean;
+  cannotApproveReason?: string;
   onResolve: (decision: 'approve' | 'deny') => void;
 }) {
-  const { approval, botName, botSlug, channelName, busy, onResolve } = props;
+  const { approval, botName, botSlug, channelName, busy, canApprove = true, cannotApproveReason, onResolve } = props;
   const title = formatApprovalTitle(approval.capability, approval.input);
   const fields = formatApprovalFields(approval.input);
   const meta = getCapabilityMeta(approval.capability);
@@ -492,14 +495,30 @@ function ApprovalCard(props: {
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-        <button className="btn btn-danger-outline" disabled={busy} onClick={() => onResolve('deny')}>
-          Deny
-        </button>
-        <button className="btn btn-primary" disabled={busy} onClick={() => onResolve('approve')}>
-          {busy ? 'Applying…' : 'Approve'}
-        </button>
-      </div>
+      {canApprove ? (
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <button className="btn btn-danger-outline" disabled={busy} onClick={() => onResolve('deny')}>
+            Deny
+          </button>
+          <button className="btn btn-primary" disabled={busy} onClick={() => onResolve('approve')}>
+            {busy ? 'Applying…' : 'Approve'}
+          </button>
+        </div>
+      ) : (
+        <div
+          style={{
+            padding: '9px 12px',
+            borderRadius: 8,
+            background: '#fffbeb',
+            border: '1px solid #fde68a',
+            color: '#92400e',
+            fontSize: 12.5,
+            fontWeight: 600,
+          }}
+        >
+          {cannotApproveReason ?? 'Waiting for a workspace admin to approve this action.'}
+        </div>
+      )}
 
       <details className="approval-details">
         <summary>Technical details</summary>
@@ -670,12 +689,43 @@ export function App() {
     setDrawerOpen(false);
   }
 
-  function selectCoworker(bot: Bot) {
+  async function selectCoworker(bot: Bot) {
     if (!state) return;
-    const direct = state.channels.find((c) => c.kind !== 'group_multi_bot' && c.botIds.includes(bot.id));
-    const fallback = state.channels.find((c) => c.botIds.includes(bot.id));
-    if (direct) setActiveChannelId(direct.id);
-    else if (fallback) setActiveChannelId(fallback.id);
+    const direct = state.channels.find(
+      (c) => c.kind !== 'group_multi_bot' && c.botIds.includes(bot.id) && c.memberUserIds.includes(userId),
+    );
+    if (direct) {
+      setActiveChannelId(direct.id);
+      setTab('workspace');
+      setMobilePane('chat');
+      setDrawerOpen(false);
+      return;
+    }
+    // Lazily create a private 1-on-1 direct channel for this user with a shared coworker
+    try {
+      const res = await fetch('/api/v1/orgs/default/channels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: bot.name,
+          kind: 'direct',
+          createdByUserId: userId,
+          memberUserIds: [userId],
+          botIds: [bot.id],
+        }),
+      });
+      const data = (await res.json()) as { channel?: Channel; detail?: string };
+      if (res.ok && data.channel) {
+        setActiveChannelId(data.channel.id);
+        await refreshState(userId);
+      } else {
+        const fallback = state.channels.find((c) => c.botIds.includes(bot.id));
+        if (fallback) setActiveChannelId(fallback.id);
+      }
+    } catch {
+      const fallback = state.channels.find((c) => c.botIds.includes(bot.id));
+      if (fallback) setActiveChannelId(fallback.id);
+    }
     setTab('workspace');
     setMobilePane('chat');
     setDrawerOpen(false);
@@ -753,6 +803,7 @@ export function App() {
       setActiveChannelId('');
       setMessagesByChannel({});
       setLiveRunsByChannel({});
+      setSettingsTab('preferences');
       setTab('workspace');
       await refreshState(data.user.id);
       notify(`Signed in as ${data.user.displayName}.`);
@@ -774,6 +825,7 @@ export function App() {
       setActiveChannelId('');
       setMessagesByChannel({});
       setLiveRunsByChannel({});
+      setSettingsTab('preferences');
       setDrawerOpen(false);
       setLoginPassword('');
       setLoginError(null);
@@ -2126,12 +2178,25 @@ export function App() {
   }
 
   const isAdmin = Boolean(state.activeUser?.roles.includes('admin'));
+  const canManageBot = (b: Bot | undefined | null) => Boolean(b && (isAdmin || b.ownerUserId === userId));
+  const canEditChannel = (ch: Channel | undefined | null) => Boolean(ch && (isAdmin || ch.createdByUserId === userId));
+  const manageableBots = state.bots.filter((b) => isAdmin || b.ownerUserId === userId);
   const messages = activeChannelId ? messagesByChannel[activeChannelId] ?? [] : [];
   const activeChannelRun = activeChannelId ? liveRunsByChannel[activeChannelId] : undefined;
   const isChannelSending = Boolean(activeChannelId && (sendingChannels[activeChannelId] || activeChannelRun));
   const groupChannels = state.channels.filter((ch) => ch.kind === 'group_multi_bot');
   const botById = new Map(state.bots.map((b) => [b.id, b]));
   const channelById = new Map(state.channels.map((c) => [c.id, c]));
+  const canApproveItem = (ap: Approval): { ok: boolean; reason?: string } => {
+    const ch = channelById.get(ap.channelId);
+    if (ch?.permissions?.approvalPolicy === 'admins_only' && !isAdmin) {
+      return { ok: false, reason: 'Waiting for a workspace admin to approve this channel action.' };
+    }
+    if (ch?.permissions?.approvalPolicy === 'actor_only' && ap.actorUserId !== userId) {
+      return { ok: false, reason: 'Only the person who requested this action can approve it.' };
+    }
+    return { ok: true };
+  };
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
   const channelPendingApprovals = pendingApprovals.filter((a) => a.channelId === activeChannelId);
   const pendingMemories = state.memories.filter((m) => m.status === 'pending_review');
@@ -2286,7 +2351,7 @@ export function App() {
               );
               return (
                 <div key={b.id} className={`coworker-item ${isSelected ? 'active' : ''}`}>
-                  <button type="button" className="coworker-select-btn" onClick={() => selectCoworker(b)}>
+                  <button type="button" className="coworker-select-btn" onClick={() => void selectCoworker(b)}>
                     <span className="coworker-ico" style={{ color: getBotAccent(b.slug) }}>
                       {renderBotIconSvg(b.slug, 15)}
                     </span>
@@ -2299,21 +2364,30 @@ export function App() {
                       <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} title={b.frozen ? 'Paused' : 'Active'} />
                     )}
                   </button>
-                  <button
-                    type="button"
-                    className={`kill-btn ${b.frozen ? 'resume' : ''}`}
-                    onClick={() => void togglePauseBot(b)}
-                    title={b.frozen ? `Resume ${b.name}` : `Pause ${b.name}`}
-                  >
-                    {b.frozen ? 'Resume' : 'Pause'}
-                  </button>
+                  {canManageBot(b) ? (
+                    <button
+                      type="button"
+                      className={`kill-btn ${b.frozen ? 'resume' : ''}`}
+                      onClick={() => void togglePauseBot(b)}
+                      title={b.frozen ? `Resume ${b.name}` : `Pause ${b.name}`}
+                    >
+                      {b.frozen ? 'Resume' : 'Pause'}
+                    </button>
+                  ) : (
+                    <span
+                      style={{ fontSize: 10, color: '#94a3b8', padding: '0 6px', fontWeight: 600 }}
+                      title="Shared with you"
+                    >
+                      Shared
+                    </span>
+                  )}
                 </div>
               );
             })}
           <button type="button" className="sidebar-add-btn" onClick={() => setCreateBotOpen(true)}>
             + New Coworker
           </button>
-          {!state.bots.some((b) => b.slug === 'setup-architect') && (
+          {isAdmin && !state.bots.some((b) => b.slug === 'setup-architect') && (
             <button type="button" className="sidebar-add-btn" onClick={() => void launchSetupArchitect()}>
               ✨ Launch Setup Architect
             </button>
@@ -2351,15 +2425,17 @@ export function App() {
                       )}
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    className="channel-edit-btn"
-                    onClick={() => openEditChannelModal(ch)}
-                    title={`Edit ${ch.name} (name, members, coworkers, permissions)`}
-                    aria-label={`Edit ${ch.name}`}
-                  >
-                    Edit
-                  </button>
+                  {canEditChannel(ch) && (
+                    <button
+                      type="button"
+                      className="channel-edit-btn"
+                      onClick={() => openEditChannelModal(ch)}
+                      title={`Edit ${ch.name} (name, members, coworkers, permissions)`}
+                      aria-label={`Edit ${ch.name}`}
+                    >
+                      Edit
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -2504,7 +2580,7 @@ export function App() {
                       Protected
                     </span>
                   )}
-                  {activeChannel?.kind === 'group_multi_bot' && (
+                  {activeChannel?.kind === 'group_multi_bot' && canEditChannel(activeChannel) && (
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
@@ -2514,16 +2590,21 @@ export function App() {
                       Channel Settings
                     </button>
                   )}
-                  {activeDirectBot && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => openEditBotModal(activeDirectBot)}
-                      title="Edit coworker instructions, permissions, web access, budget, and team sharing"
-                    >
-                      Coworker Settings
-                    </button>
-                  )}
+                  {activeDirectBot &&
+                    (canManageBot(activeDirectBot) ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => openEditBotModal(activeDirectBot)}
+                        title="Edit coworker instructions, permissions, web access, budget, and team sharing"
+                      >
+                        Coworker Settings
+                      </button>
+                    ) : (
+                      <span className="pill pill-slate" title="This coworker is shared with you by your team">
+                        Shared Coworker
+                      </span>
+                    ))}
                   {activeChannel && (
                     <button
                       type="button"
@@ -2542,18 +2623,28 @@ export function App() {
                   <div className="empty-state-card">
                     <strong style={{ fontSize: 15 }}>Welcome to your workspace</strong>
                     <div style={{ fontSize: 13, color: '#6b7280' }}>
-                      Use the Setup Architect to create coworkers and channels through chat, or add your first coworker manually.
+                      {isAdmin
+                        ? 'Use the Setup Architect to create coworkers and channels through chat, or add your first coworker manually.'
+                        : 'Select a shared coworker or team channel from the sidebar, or create your own personal coworker.'}
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
-                      <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void launchSetupArchitect()}>
-                        ✨ Launch Setup Architect
-                      </button>
-                      <button type="button" className="btn btn-secondary" onClick={() => setCreateBotOpen(true)}>
+                      {isAdmin && (
+                        <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void launchSetupArchitect()}>
+                          ✨ Launch Setup Architect
+                        </button>
+                      )}
+                      <button type="button" className={`btn ${isAdmin ? 'btn-secondary' : 'btn-primary'}`} onClick={() => setCreateBotOpen(true)}>
                         + New Coworker
                       </button>
-                      <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(true)}>
-                        Set Up AI Model
-                      </button>
+                      {isAdmin ? (
+                        <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(true)}>
+                          Set Up AI Model
+                        </button>
+                      ) : (
+                        <button type="button" className="btn btn-secondary" onClick={() => openCreateChannelModal()}>
+                          + New Channel
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -2629,6 +2720,7 @@ export function App() {
 
                 {channelPendingApprovals.map((ap) => {
                   const apBot = botById.get(ap.botId);
+                  const auth = canApproveItem(ap);
                   return (
                     <ApprovalCard
                       key={ap.requestId}
@@ -2636,6 +2728,8 @@ export function App() {
                       botName={apBot?.name}
                       botSlug={apBot?.slug}
                       busy={resolvingId === ap.requestId}
+                      canApprove={auth.ok}
+                      cannotApproveReason={auth.reason}
                       onResolve={(decision) => void resolveApproval(ap, decision)}
                     />
                   );
@@ -2930,6 +3024,7 @@ export function App() {
                 pendingApprovals.map((ap) => {
                   const bot = botById.get(ap.botId);
                   const ch = channelById.get(ap.channelId);
+                  const auth = canApproveItem(ap);
                   return (
                     <ApprovalCard
                       key={ap.requestId}
@@ -2938,6 +3033,8 @@ export function App() {
                       botSlug={bot?.slug}
                       channelName={ch ? cleanDirectChannelName(ch.name) : undefined}
                       busy={resolvingId === ap.requestId}
+                      canApprove={auth.ok}
+                      cannotApproveReason={auth.reason}
                       onResolve={(decision) => void resolveApproval(ap, decision)}
                     />
                   );
@@ -2954,9 +3051,12 @@ export function App() {
               <div>
                 <h1>Apps &amp; AI Models</h1>
                 <div className="pane-subtitle">
-                  Connect tools and MCP servers your coworkers can use, and choose which AI model powers them.
+                  {isAdmin
+                    ? 'Connect tools and MCP servers your coworkers can use, and choose which AI model powers them.'
+                    : 'Connect your personal apps for your coworkers to use. Workspace AI models and custom MCP servers are managed by admins.'}
                 </div>
               </div>
+              {!isAdmin && <span className="pill pill-slate">Personal Connections</span>}
             </div>
 
             {/* Messaging Channels: Slack & Microsoft Teams */}
@@ -2965,15 +3065,17 @@ export function App() {
                 <div>
                   <h2 className="panel-title">Messaging Channels (Slack &amp; Microsoft Teams)</h2>
                   <div className="pane-subtitle">
-                    Add any coworker to Slack DMs/channels or Microsoft Teams so your team can message them directly and approve actions with one click.
+                    Add any coworker you manage to Slack DMs/channels or Microsoft Teams so your team can message them directly and approve actions with one click.
                   </div>
                 </div>
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={state.bots.length === 0}
+                  disabled={manageableBots.length === 0}
                   onClick={() => {
-                    if (!bridgeBotId && state.bots[0]) setBridgeBotId(state.bots[0].id);
+                    if (!manageableBots.some((b) => b.id === bridgeBotId) && manageableBots[0]) {
+                      setBridgeBotId(manageableBots[0].id);
+                    }
                     setAddBridgeOpen(true);
                   }}
                 >
@@ -2983,7 +3085,13 @@ export function App() {
 
               {(state.bridges ?? []).length === 0 ? (
                 <div style={{ padding: '18px 4px', fontSize: 13, color: '#6b7280' }}>
-                  No Slack or Microsoft Teams channels connected yet. Click <strong>+ Add to Slack / Teams</strong> to make a coworker messageable right inside Slack or Teams.
+                  No Slack or Microsoft Teams channels connected yet.
+                  {manageableBots.length > 0 && (
+                    <>
+                      {' '}
+                      Click <strong>+ Add to Slack / Teams</strong> to make a coworker messageable right inside Slack or Teams.
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="table-scroll">
@@ -3000,6 +3108,7 @@ export function App() {
                     <tbody>
                       {(state.bridges ?? []).map((b) => {
                         const bot = botById.get(b.botId);
+                        const canEditBridge = canManageBot(bot);
                         const origin = typeof window !== 'undefined' ? window.location.origin : '';
                         const modeLabel =
                           b.provider === 'teams'
@@ -3054,22 +3163,26 @@ export function App() {
                               </div>
                             </td>
                             <td>
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                <button
-                                  type="button"
-                                  className="btn btn-secondary btn-sm"
-                                  onClick={() => void toggleBridge(b)}
-                                >
-                                  {b.enabled ? 'Pause' : 'Enable'}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-danger-outline btn-sm"
-                                  onClick={() => void deleteBridge(b)}
-                                >
-                                  Remove
-                                </button>
-                              </div>
+                              {canEditBridge ? (
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => void toggleBridge(b)}
+                                  >
+                                    {b.enabled ? 'Pause' : 'Enable'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger-outline btn-sm"
+                                    onClick={() => void deleteBridge(b)}
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 11.5, color: '#6b7280' }}>Managed by owner</span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -3086,12 +3199,14 @@ export function App() {
                 <div>
                   <h2 className="panel-title">Connected Apps &amp; MCP Servers</h2>
                   <div className="pane-subtitle">
-                    Connect an app, then click coworker badges to choose who is allowed to use it.
+                    Connect your own accounts. Coworkers only act using your connected credentials and only for apps you grant them.
                   </div>
                 </div>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddMcpOpen(true)}>
-                  + Connect MCP Server
-                </button>
+                {isAdmin && (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddMcpOpen(true)}>
+                    + Connect MCP Server
+                  </button>
+                )}
               </div>
 
               <div className="table-scroll">
@@ -3099,7 +3214,7 @@ export function App() {
                   <thead>
                     <tr>
                       <th>App / Server</th>
-                      <th>Status</th>
+                      <th>Your Connection</th>
                       <th>Coworker Access</th>
                       <th>Action</th>
                     </tr>
@@ -3129,6 +3244,20 @@ export function App() {
                                 {state.bots.map((b) => {
                                   const st = c.accessByBot[b.id] ?? 'not_granted';
                                   const granted = st === 'ready' || st === 'needs_user_auth';
+                                  const editable = canManageBot(b);
+                                  if (!editable) {
+                                    return (
+                                      <span
+                                        key={b.id}
+                                        className={`bot-grant-chip ${granted ? 'granted' : ''}`}
+                                        style={{ opacity: 0.75, cursor: 'default' }}
+                                        title={`Managed by coworker owner (${granted ? 'allowed' : 'not allowed'})`}
+                                      >
+                                        {granted ? '✓ ' : ''}
+                                        {b.name}
+                                      </span>
+                                    );
+                                  }
                                   return (
                                     <button
                                       key={b.id}
@@ -3185,9 +3314,13 @@ export function App() {
                         <strong>{req.connectorId}</strong> — {req.reason}
                       </div>
                       {req.status === 'pending' ? (
-                        <button className="btn btn-primary btn-sm" onClick={() => void approveAccessReq(req.id)}>
-                          Approve
-                        </button>
+                        isAdmin ? (
+                          <button className="btn btn-primary btn-sm" onClick={() => void approveAccessReq(req.id)}>
+                            Approve
+                          </button>
+                        ) : (
+                          <span className="pill pill-amber">Waiting for Admin</span>
+                        )
                       ) : (
                         <span className="pill pill-green">Approved</span>
                       )}
@@ -3203,12 +3336,18 @@ export function App() {
                 <div>
                   <h2 className="panel-title">AI Models</h2>
                   <div className="pane-subtitle">
-                    Choose which AI model your coworkers use to think and respond. API keys are stored encrypted in Settings.
+                    {isAdmin
+                      ? 'Choose which AI model your coworkers use to think and respond. API keys are stored encrypted in Settings.'
+                      : 'Active AI models powering your workspace. Contact a workspace admin to add or switch providers.'}
                   </div>
                 </div>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddModelOpen(true)}>
-                  + Add AI Model
-                </button>
+                {isAdmin ? (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddModelOpen(true)}>
+                    + Add AI Model
+                  </button>
+                ) : (
+                  <span className="pill pill-slate">Managed by Admins</span>
+                )}
               </div>
               <div className="table-scroll">
                 <table className="data-table">
@@ -3217,7 +3356,7 @@ export function App() {
                       <th>Provider</th>
                       <th>Model</th>
                       <th>Where It Runs</th>
-                      <th>Actions</th>
+                      {isAdmin && <th>Actions</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -3232,7 +3371,7 @@ export function App() {
                                 Active
                               </span>
                             )}
-                            {ep.hasApiKey && (
+                            {isAdmin && ep.hasApiKey && (
                               <span style={{ fontSize: 11, color: '#6b7280', marginLeft: 8 }}>Key saved</span>
                             )}
                           </td>
@@ -3242,20 +3381,22 @@ export function App() {
                           <td>
                             <span className={`pill ${loc.pillClass}`}>{loc.label}</span>
                           </td>
-                          <td>
-                            <div style={{ display: 'flex', gap: 6 }}>
-                              {!ep.isDefault && (
-                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void setDefaultModel(ep)}>
-                                  Use as Default
-                                </button>
-                              )}
-                              {ep.provider !== 'local-sim' && (
-                                <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => void deleteModel(ep)}>
-                                  Remove
-                                </button>
-                              )}
-                            </div>
-                          </td>
+                          {isAdmin && (
+                            <td>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                {!ep.isDefault && (
+                                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => void setDefaultModel(ep)}>
+                                    Use as Default
+                                  </button>
+                                )}
+                                {ep.provider !== 'local-sim' && (
+                                  <button type="button" className="btn btn-danger-outline btn-sm" onClick={() => void deleteModel(ep)}>
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          )}
                         </tr>
                       );
                     })}
@@ -3273,7 +3414,7 @@ export function App() {
               <div>
                 <h1>Automations</h1>
                 <div className="pane-subtitle">
-                  Schedule recurring tasks for coworkers and review facts they want to remember.
+                  Schedule recurring tasks for your coworkers and review facts they want to remember.
                 </div>
               </div>
               <button
@@ -3309,31 +3450,38 @@ export function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {state.routines.map((r) => (
-                        <tr key={r.id}>
-                          <td>
-                            <strong>{r.name}</strong>
-                          </td>
-                          <td>{botById.get(r.botId)?.name ?? r.botId}</td>
-                          <td style={{ maxWidth: 280 }}>{r.prompt}</td>
-                          <td>${r.maxDailyUsd.toFixed(2)}/day</td>
-                          <td>
-                            <span className={`pill ${r.enabled ? 'pill-green' : 'pill-slate'}`}>
-                              {r.enabled ? 'Active' : 'Paused'}
-                            </span>
-                          </td>
-                          <td>
-                            <div style={{ display: 'flex', gap: 6 }}>
-                              <button className="btn btn-primary btn-sm" onClick={() => void runRoutineNow(r.id)}>
-                                Run Now
-                              </button>
-                              <button className="btn btn-secondary btn-sm" onClick={() => void toggleRoutine(r)}>
-                                {r.enabled ? 'Pause' : 'Resume'}
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                      {state.routines.map((r) => {
+                        const canControlRoutine = isAdmin || r.ownerUserId === userId;
+                        return (
+                          <tr key={r.id}>
+                            <td>
+                              <strong>{r.name}</strong>
+                            </td>
+                            <td>{botById.get(r.botId)?.name ?? r.botId}</td>
+                            <td style={{ maxWidth: 280 }}>{r.prompt}</td>
+                            <td>${r.maxDailyUsd.toFixed(2)}/day</td>
+                            <td>
+                              <span className={`pill ${r.enabled ? 'pill-green' : 'pill-slate'}`}>
+                                {r.enabled ? 'Active' : 'Paused'}
+                              </span>
+                            </td>
+                            <td>
+                              {canControlRoutine ? (
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  <button className="btn btn-primary btn-sm" onClick={() => void runRoutineNow(r.id)}>
+                                    Run Now
+                                  </button>
+                                  <button className="btn btn-secondary btn-sm" onClick={() => void toggleRoutine(r)}>
+                                    {r.enabled ? 'Pause' : 'Resume'}
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 11.5, color: '#6b7280' }}>Shared schedule</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -3429,23 +3577,31 @@ export function App() {
           <div className="page-scroll">
             <div className="page-header">
               <div>
-                <h1>Activity &amp; Safety</h1>
+                <h1>{isAdmin ? 'Activity & Safety' : 'My Activity & Safety'}</h1>
                 <div className="pane-subtitle">
-                  See what your coworkers are allowed to do, test safety rules before running tasks, and review or undo recent actions.
+                  {isAdmin
+                    ? 'See what coworkers across your workspace are allowed to do, test safety rules, and review or undo recent actions.'
+                    : 'Review your own activity, shared-channel actions, and safety rules for coworkers you can access.'}
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">
-                  Export Activity CSV
-                </a>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                {isAdmin ? (
+                  <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">
+                    Export Activity CSV
+                  </a>
+                ) : (
+                  <span className="pill pill-slate">Scoped to your activity &amp; shared channels</span>
+                )}
               </div>
             </div>
 
             <div className="kpi-grid">
               <div className="kpi-card">
-                <div className="kpi-label">Active Coworkers</div>
+                <div className="kpi-label">{isAdmin ? 'Active Coworkers' : 'Your Coworkers'}</div>
                 <div className="kpi-value">{state.bots.filter((b) => !b.frozen).length}</div>
-                <div className="kpi-sub">of {state.bots.length} total in workspace</div>
+                <div className="kpi-sub">
+                  of {state.bots.length} {isAdmin ? 'total in workspace' : 'accessible to you'}
+                </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">Safety Mode</div>
@@ -3464,7 +3620,7 @@ export function App() {
                 </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">Blocked Automatic Actions</div>
+                <div className="kpi-label">{isAdmin ? 'Blocked Automatic Actions' : 'Your Blocked Runs'}</div>
                 <div className="kpi-value" style={{ color: '#b45309' }}>
                   {unattendedBlocked}
                 </div>
@@ -3616,7 +3772,7 @@ export function App() {
               {/* Recent Activity & Undo */}
               <section className="panel">
                 <div className="panel-head">
-                  <h2 className="panel-title">Recent Activity &amp; Undo</h2>
+                  <h2 className="panel-title">{isAdmin ? 'Recent Activity & Undo' : 'My Recent Activity & Undo'}</h2>
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
@@ -3694,7 +3850,9 @@ export function App() {
               <div>
                 <h1>Settings</h1>
                 <div className="pane-subtitle">
-                  Manage your preferences, team members and roles, and workspace security controls.
+                  {isAdmin
+                    ? 'Manage your preferences, team members and roles, and workspace security controls.'
+                    : 'Manage your profile, password, display preferences, and view your team directory.'}
                 </div>
               </div>
             </div>
@@ -3702,7 +3860,7 @@ export function App() {
             <div className="subtab-bar">
               <button
                 type="button"
-                className={`subtab-btn ${settingsTab === 'preferences' ? 'active' : ''}`}
+                className={`subtab-btn ${settingsTab === 'preferences' || (!isAdmin && settingsTab === 'workspace') ? 'active' : ''}`}
                 onClick={() => setSettingsTab('preferences')}
               >
                 My Preferences
@@ -3712,19 +3870,21 @@ export function App() {
                 className={`subtab-btn ${settingsTab === 'team' ? 'active' : ''}`}
                 onClick={() => setSettingsTab('team')}
               >
-                Team &amp; Access ({state.users.length})
+                {isAdmin ? `Team & Access (${state.users.length})` : `Team Directory (${state.users.length})`}
               </button>
-              <button
-                type="button"
-                className={`subtab-btn ${settingsTab === 'workspace' ? 'active' : ''}`}
-                onClick={() => setSettingsTab('workspace')}
-              >
-                Workspace &amp; Security
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className={`subtab-btn ${settingsTab === 'workspace' ? 'active' : ''}`}
+                  onClick={() => setSettingsTab('workspace')}
+                >
+                  Workspace &amp; Security
+                </button>
+              )}
             </div>
 
             {/* SUB-TAB 1: MY PREFERENCES */}
-            {settingsTab === 'preferences' && (
+            {(settingsTab === 'preferences' || (!isAdmin && settingsTab === 'workspace')) && (
               <div className="settings-stack">
                 <section className="panel">
                   <div className="panel-head">
@@ -3851,14 +4011,20 @@ export function App() {
                 <section className="panel">
                   <div className="panel-head">
                     <div>
-                      <h2 className="panel-title">Team Members &amp; Access</h2>
+                      <h2 className="panel-title">{isAdmin ? 'Team Members & Access' : 'Team Directory'}</h2>
                       <div className="pane-subtitle">
-                        Admins can manage team members, connect apps &amp; AI models, and pause coworkers. Members can chat with coworkers and approve their own requests.
+                        {isAdmin
+                          ? 'Admins can manage team members, connect apps & AI models, and pause coworkers. Members can chat with coworkers and approve their own requests.'
+                          : 'View workspace members and their roles. Contact a workspace admin to add members or change permissions.'}
                       </div>
                     </div>
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateUserOpen(true)}>
-                      + Add Team Member
-                    </button>
+                    {isAdmin ? (
+                      <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateUserOpen(true)}>
+                        + Add Team Member
+                      </button>
+                    ) : (
+                      <span className="pill pill-slate">Read-Only</span>
+                    )}
                   </div>
                   <div className="table-scroll">
                     <table className="data-table">
@@ -3868,7 +4034,7 @@ export function App() {
                           <th>Email</th>
                           <th>Role</th>
                           <th>Status</th>
-                          <th>Actions</th>
+                          {isAdmin && <th>Actions</th>}
                         </tr>
                       </thead>
                       <tbody>
@@ -3887,49 +4053,57 @@ export function App() {
                               </td>
                               <td>{u.email}</td>
                               <td>
-                                <select
-                                  className="field-select"
-                                  style={{ padding: '4px 8px', fontSize: 12 }}
-                                  value={uIsAdmin ? 'admin' : 'member'}
-                                  disabled={busy || isSelf}
-                                  onChange={(e) => {
-                                    const nextRole = e.target.value === 'admin' ? ['admin', 'member'] : ['member'];
-                                    void updateUser(
-                                      u.id,
-                                      { roles: nextRole },
-                                      `Updated ${u.displayName}'s role to ${e.target.value === 'admin' ? 'Admin' : 'Member'}.`,
-                                    );
-                                  }}
-                                >
-                                  <option value="admin">Admin</option>
-                                  <option value="member">Member</option>
-                                </select>
+                                {isAdmin ? (
+                                  <select
+                                    className="field-select"
+                                    style={{ padding: '4px 8px', fontSize: 12 }}
+                                    value={uIsAdmin ? 'admin' : 'member'}
+                                    disabled={busy || isSelf}
+                                    onChange={(e) => {
+                                      const nextRole = e.target.value === 'admin' ? ['admin', 'member'] : ['member'];
+                                      void updateUser(
+                                        u.id,
+                                        { roles: nextRole },
+                                        `Updated ${u.displayName}'s role to ${e.target.value === 'admin' ? 'Admin' : 'Member'}.`,
+                                      );
+                                    }}
+                                  >
+                                    <option value="admin">Admin</option>
+                                    <option value="member">Member</option>
+                                  </select>
+                                ) : (
+                                  <span className={`pill ${uIsAdmin ? 'pill-blue' : 'pill-slate'}`}>
+                                    {uIsAdmin ? 'Admin' : 'Member'}
+                                  </span>
+                                )}
                               </td>
                               <td>
                                 <span className={`pill ${u.active ? 'pill-green' : 'pill-red'}`}>
                                   {u.active ? 'Active' : 'Deactivated'}
                                 </span>
                               </td>
-                              <td>
-                                {!isSelf ? (
-                                  <button
-                                    type="button"
-                                    className={`btn btn-sm ${u.active ? 'btn-danger-outline' : 'btn-secondary'}`}
-                                    disabled={busy}
-                                    onClick={() =>
-                                      void updateUser(
-                                        u.id,
-                                        { active: !u.active },
-                                        u.active ? `Deactivated ${u.displayName}.` : `Reactivated ${u.displayName}.`,
-                                      )
-                                    }
-                                  >
-                                    {u.active ? 'Deactivate' : 'Reactivate'}
-                                  </button>
-                                ) : (
-                                  <span style={{ fontSize: 11.5, color: '#9ca3af' }}>Current session</span>
-                                )}
-                              </td>
+                              {isAdmin && (
+                                <td>
+                                  {!isSelf ? (
+                                    <button
+                                      type="button"
+                                      className={`btn btn-sm ${u.active ? 'btn-danger-outline' : 'btn-secondary'}`}
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void updateUser(
+                                          u.id,
+                                          { active: !u.active },
+                                          u.active ? `Deactivated ${u.displayName}.` : `Reactivated ${u.displayName}.`,
+                                        )
+                                      }
+                                    >
+                                      {u.active ? 'Deactivate' : 'Reactivate'}
+                                    </button>
+                                  ) : (
+                                    <span style={{ fontSize: 11.5, color: '#9ca3af' }}>Current session</span>
+                                  )}
+                                </td>
+                              )}
                             </tr>
                           );
                         })}
@@ -3940,8 +4114,8 @@ export function App() {
               </div>
             )}
 
-            {/* SUB-TAB 3: WORKSPACE & SECURITY */}
-            {settingsTab === 'workspace' && (
+            {/* SUB-TAB 3: WORKSPACE & SECURITY (Admin-only) */}
+            {isAdmin && settingsTab === 'workspace' && (
               <div className="settings-stack">
                 <section className="panel">
                   <div className="panel-head">
@@ -5104,7 +5278,7 @@ export function App() {
                   onChange={(e) => setBridgeBotId(e.target.value)}
                   required
                 >
-                  {state.bots.map((b) => (
+                  {manageableBots.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.name}
                     </option>

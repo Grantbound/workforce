@@ -392,20 +392,53 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await expect(page.getByRole('alert')).toContainText(/deactivated/i);
     expectingAuthError = false;
 
-    // Sign in as Sam Taylor (Member)
+    // Sign in as Sam Taylor (Member) and verify strict per-user & role-scoped UI
     await page.getByPlaceholder('you@company.com').fill('sam@acme.test');
     await page.getByPlaceholder('Enter your password').fill('sam-pass-123');
     await page.getByRole('button', { name: 'Sign In' }).click();
     await expect(page.locator('.sidebar')).toContainText('Sam Taylor');
     await expect(page.locator('.sidebar select')).toHaveCount(0);
 
-    // Log out and sign back in as Alex Rivera (Admin)
+    // Sam must NOT see Alex's unshared coworker or private channel
+    await expect(page.locator('.sidebar .coworker-item', { hasText: 'Ops Helper' })).toHaveCount(0);
+    await expect(page.locator('.sidebar .channel-btn', { hasText: '#revenue-war-room' })).toHaveCount(0);
+    await expect(page.locator('.sidebar', { hasText: 'Launch Setup Architect' })).toHaveCount(0);
+
+    // Apps & AI Models: Sam sees Slack Not Connected (independent of Alex), no + Connect MCP Server, and Managed by Admins for AI Models
+    await page.locator('.nav-item', { hasText: 'Apps & AI Models' }).click();
+    await expect(page.getByText('Personal Connections')).toBeVisible();
+    await expect(page.getByRole('button', { name: '+ Connect MCP Server' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '+ Add AI Model' })).toHaveCount(0);
+    await expect(page.getByText('Managed by Admins', { exact: true })).toBeVisible();
+    const samSlackRow = page.locator('tr', { hasText: 'Slack' }).first();
+    await expect(samSlackRow.getByText('Not Connected', { exact: true })).toBeVisible();
+
+    // Automations: Sam must NOT see Alex's private routine
+    await page.locator('.nav-item', { hasText: 'Automations' }).click();
+    await expect(page.locator('tr', { hasText: 'Hourly Check' })).toHaveCount(0);
+
+    // Activity & Safety: Sam sees "My Activity & Safety" scoped pill and NO org-wide CSV export
+    await page.locator('.nav-item', { hasText: 'Activity & Safety' }).click();
+    await expect(page.getByRole('heading', { name: 'My Activity & Safety' })).toBeVisible();
+    await expect(page.getByText('Scoped to your activity & shared channels')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Export Activity CSV' })).toHaveCount(0);
+
+    // Settings: Sam sees My Preferences + read-only Team Directory, and NO Workspace & Security tab
+    await page.locator('.nav-item', { hasText: 'Settings' }).click();
+    await expect(page.getByRole('button', { name: 'Workspace & Security' })).toHaveCount(0);
+    await page.getByRole('button', { name: /Team Directory/i }).click();
+    await expect(page.getByText('Read-Only')).toBeVisible();
+    await expect(page.getByRole('button', { name: '+ Add Team Member' })).toHaveCount(0);
+
+    // Log out and sign back in as Alex Rivera (Admin) and verify Admin controls are restored
     await page.locator('.sidebar').getByRole('button', { name: 'Log Out' }).click();
     await expect(page.getByRole('heading', { name: 'Sign in to Grantbound Workforce' })).toBeVisible();
     await page.getByPlaceholder('you@company.com').fill('alex@acme.test');
     await page.getByPlaceholder('Enter your password').fill('admin-secret-123');
     await page.getByRole('button', { name: 'Sign In' }).click();
     await expect(page.locator('.sidebar')).toContainText('Alex Rivera');
+    await expect(page.locator('.sidebar .coworker-item', { hasText: 'Ops Helper' })).toBeVisible();
+    await expect(page.locator('.sidebar .channel-btn', { hasText: '#revenue-war-room' })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
