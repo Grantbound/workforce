@@ -1,4 +1,6 @@
-replicaCount: 2
+# Use replicaCount: 1 with embedded node:sqlite (PVC-backed /data).
+# Scale replicaCount >= 2 ONLY when using shared PostgreSQL (DATABASE_URL) + PostgresNotifyRealtimeBus.
+replicaCount: 1
 
 image:
   repository: ghcr.io/grantbound/workforce-control-plane

@@ -1,7 +1,8 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
 import {
   buildClearSessionCookie,
@@ -19,7 +20,14 @@ import { executeTypedBotHandoff } from './handoff.js';
 import { handleMcpJsonRpc, type JsonRpcRequest } from './mcp.js';
 import type { WorkforceEngine } from './runtime.js';
 import { exportAuditCsv, toCefLine, toOcsfEvent } from './siem.js';
-import type { AuditEvent, ChannelPermissions, InitiatorKind, PendingApproval, WorkforceUser } from './types.js';
+import {
+  WORKFORCE_ROLE_DEFINITIONS,
+  type AuditEvent,
+  type ChannelPermissions,
+  type InitiatorKind,
+  type PendingApproval,
+  type WorkforceUser,
+} from './types.js';
 
 export interface WorkforceServerOptions {
   engine: WorkforceEngine;
@@ -42,6 +50,8 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg']);
+
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_PUSH_SUBSCRIPTIONS = 500;
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -55,9 +65,33 @@ class PayloadTooLargeError extends Error {
   }
 }
 
+interface CachedStaticAsset {
+  raw: Buffer;
+  gz?: Buffer;
+  etag: string;
+  mime: string;
+  mtimeMs: number;
+}
+
 export function createWorkforceServer(options: WorkforceServerOptions): Server {
   const { engine } = options;
   const staticRoot = options.staticDir && existsSync(options.staticDir) ? realpathSync(resolve(options.staticDir)) : undefined;
+  const staticCache = new Map<string, CachedStaticAsset>();
+
+  const loadStaticAsset = (realPath: string): CachedStaticAsset => {
+    const st = statSync(realPath);
+    const cached = staticCache.get(realPath);
+    if (cached && cached.mtimeMs === st.mtimeMs) return cached;
+    const raw = readFileSync(realPath);
+    const ext = extname(realPath);
+    const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const etag = `"${createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`;
+    const gz = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : undefined;
+    const entry: CachedStaticAsset = { raw, gz, etag, mime, mtimeMs: st.mtimeMs };
+    if (staticCache.size > 200) staticCache.clear();
+    staticCache.set(realPath, entry);
+    return entry;
+  };
   const pushSubscriptions = new Map<string, Record<string, unknown>>();
   const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
@@ -303,27 +337,47 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, result.status, result.body);
       }
 
-      // 4. Static Web UI & PWA Assets (GET only, non-API/SCIM/MCP paths)
+      // 4. Static Web UI & PWA Assets (GET only, non-API/SCIM/MCP paths, cached with ETag + gzip)
       const isApiOrMcpRoute =
         pathname.startsWith('/api/') || pathname.startsWith('/scim/') || pathname === '/mcp';
       if (!isApiOrMcpRoute && staticRoot && method === 'GET') {
+        const serveCachedFile = (realPath: string, rel: string) => {
+          const asset = loadStaticAsset(realPath);
+          const headers: Record<string, string> = {
+            'Content-Type': asset.mime,
+            ETag: asset.etag,
+            Vary: 'Accept-Encoding',
+          };
+          if (rel === 'sw.js') {
+            headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+            headers['Service-Worker-Allowed'] = '/';
+          } else if (rel === 'manifest.webmanifest' || rel === 'index.html') {
+            headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+          } else if (rel.startsWith('assets/')) {
+            headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+          }
+          if (req.headers['if-none-match'] === asset.etag) {
+            res.writeHead(304, headers);
+            res.end();
+            return;
+          }
+          const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+          if (asset.gz && /\bgzip\b/i.test(acceptEncoding)) {
+            headers['Content-Encoding'] = 'gzip';
+            res.writeHead(200, headers);
+            res.end(asset.gz);
+            return;
+          }
+          res.writeHead(200, headers);
+          res.end(asset.raw);
+        };
+
         const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         const candidate = resolve(staticRoot, rel);
         if (existsSync(candidate)) {
           const realCandidate = realpathSync(candidate);
           if (realCandidate.startsWith(staticRoot + sep) && statSync(realCandidate).isFile()) {
-            const mime = MIME_TYPES[extname(realCandidate)] ?? 'application/octet-stream';
-            const headers: Record<string, string> = { 'Content-Type': mime };
-            if (rel === 'sw.js') {
-              headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
-              headers['Service-Worker-Allowed'] = '/';
-            } else if (rel === 'manifest.webmanifest' || rel === 'index.html') {
-              headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
-            } else if (rel.startsWith('assets/')) {
-              headers['Cache-Control'] = 'public, max-age=31536000, immutable';
-            }
-            res.writeHead(200, headers);
-            res.end(readFileSync(realCandidate));
+            serveCachedFile(realCandidate, rel);
             return;
           }
         }
@@ -331,11 +385,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (existsSync(indexHtml)) {
           const realIndex = realpathSync(indexHtml);
           if (realIndex.startsWith(staticRoot + sep)) {
-            res.writeHead(200, {
-              'Content-Type': 'text/html; charset=utf-8',
-              'Cache-Control': 'no-cache, no-store, must-revalidate',
-            });
-            res.end(readFileSync(realIndex));
+            serveCachedFile(realIndex, 'index.html');
             return;
           }
         }
@@ -529,7 +579,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           detail: 'Authentication required. Sign in to access Grantbound Workforce.',
         });
       }
-      const isAdmin = sessionUser.roles.includes('admin');
+      const isAdmin = engine.kernel.isOrgAdmin(sessionUser);
+      const isSecurityAdmin = engine.kernel.isSecurityAdmin(sessionUser);
+      const canReadOrgAudit = engine.kernel.canReadOrgAudit(sessionUser);
+      const canManageGroups = engine.kernel.canManageGroups(sessionUser);
+      const canWriteWorkspace = engine.kernel.canWriteWorkspace(sessionUser);
 
       // Native MCP Server over HTTP (JSON-RPC 2.0 behind session auth + Grantbound RBAC)
       if (pathname === '/mcp' && method === 'POST') {
@@ -543,29 +597,72 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, rpcResponse);
       }
 
-      // SSE realtime stream with Last-Event-ID replay (strictly scoped to authenticated user's channels)
+      // SSE realtime stream with Last-Event-ID replay, live auth/revocation checks, and 20s keepalive heartbeat
       if (pathname === `${orgPrefix}/events` && method === 'GET') {
         const channelId = url.searchParams.get('channelId') ?? '*';
-        const myChannels = engine.store.listChannelsForUser(engine.orgId, sessionUser.id);
-        const myChannelIds = new Set(myChannels.map((c) => c.id));
-        if (channelId !== '*' && !isAdmin && !myChannelIds.has(channelId)) {
+        const initialChannels = engine.store.listChannelsForUser(engine.orgId, sessionUser.id);
+        if (channelId !== '*' && !isAdmin && !initialChannels.some((c) => c.id === channelId)) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to this channel stream.' });
         }
 
         const filterAndProjectEvent = (ev: { seq: number; type: string; channelId: string; payload: Record<string, unknown> }) => {
-          if (ev.channelId !== '*' && !isAdmin && !myChannelIds.has(ev.channelId)) return null;
-          if (ev.channelId === '*' && !isAdmin && ev.type !== 'run_killed') return null;
+          // Re-verify live user active status & channel membership so revocations/removals take effect immediately
+          const liveUser = engine.store.getUser(sessionUser.id, engine.orgId);
+          if (!liveUser || !liveUser.active) {
+            return 'REVOKE_STREAM' as const;
+          }
+          const liveIsAdmin = engine.kernel.isOrgAdmin(liveUser);
+          const liveChannel = ev.channelId !== '*' ? engine.store.getChannel(ev.channelId, engine.orgId) : undefined;
+          const isMember = Boolean(liveChannel?.memberUserIds.includes(liveUser.id));
+
+          if (ev.channelId !== '*' && !liveIsAdmin && !isMember) return null;
+          if (ev.channelId === '*' && !liveIsAdmin && ev.type !== 'run_killed' && ev.type !== 'group_updated') return null;
+
           if (ev.type === 'approval_required' && ev.payload.approval && typeof ev.payload.approval === 'object') {
             const rawAp = ev.payload.approval as PendingApproval;
             const storedAp = engine.store.getPendingApproval(rawAp.requestId, engine.orgId);
             if (!storedAp) return null;
-            if (!isAdmin && storedAp.actorUserId !== sessionUser.id && !myChannelIds.has(storedAp.channelId)) {
+            const apChannel = engine.store.getChannel(storedAp.channelId, engine.orgId);
+            const apMember = Boolean(apChannel?.memberUserIds.includes(liveUser.id));
+            if (!liveIsAdmin && storedAp.actorUserId !== liveUser.id && !apMember) {
               return null;
             }
             return {
               ...ev,
-              payload: { ...ev.payload, approval: engine.presentApprovalForUser(sessionUser, storedAp) },
+              payload: { ...ev.payload, approval: engine.presentApprovalForUser(liveUser, storedAp) },
             };
+          }
+
+          // Strip actionToken from any agui_event custom approval payloads so tokens never leak across channel members
+          if (ev.type === 'agui_event' && ev.payload.event && typeof ev.payload.event === 'object') {
+            const agEv = ev.payload.event as Record<string, unknown>;
+            if (
+              agEv.type === 'CUSTOM' &&
+              agEv.name === 'grantbound.approval_required' &&
+              agEv.value &&
+              typeof agEv.value === 'object'
+            ) {
+              const val = agEv.value as Record<string, unknown>;
+              if (val.approval && typeof val.approval === 'object') {
+                const rawAp = val.approval as PendingApproval;
+                const storedAp = engine.store.getPendingApproval(rawAp.requestId, engine.orgId);
+                return {
+                  ...ev,
+                  payload: {
+                    ...ev.payload,
+                    event: {
+                      ...agEv,
+                      value: {
+                        ...val,
+                        approval: storedAp
+                          ? engine.presentApprovalForUser(liveUser, storedAp)
+                          : { ...rawAp, actionToken: '' },
+                      },
+                    },
+                  },
+                };
+              }
+            }
           }
           return ev;
         };
@@ -575,20 +672,56 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
         });
+
+        let closed = false;
+        const cleanupFns: Array<() => void> = [];
+        const closeStream = () => {
+          if (closed) return;
+          closed = true;
+          for (const fn of cleanupFns) fn();
+          if (!res.writableEnded) res.end();
+        };
+
+        const safeWrite = (chunk: string) => {
+          if (closed || res.writableEnded) return;
+          // Backpressure guard: drop non-critical frames if slow client has >512 KiB buffered
+          if (res.writableLength > 512 * 1024) return;
+          res.write(chunk);
+        };
+
         for (const ev of engine.realtime.replay(channelId, lastSeq)) {
           const projected = filterAndProjectEvent(ev);
+          if (projected === 'REVOKE_STREAM') {
+            closeStream();
+            return;
+          }
           if (projected) {
-            res.write(`id: ${projected.seq}\nevent: ${projected.type}\ndata: ${JSON.stringify(projected)}\n\n`);
+            safeWrite(`id: ${projected.seq}\nevent: ${projected.type}\ndata: ${JSON.stringify(projected)}\n\n`);
           }
         }
         const unsubscribe = engine.realtime.subscribe(channelId, (ev) => {
+          if (ev.type === 'user_revoked' && ev.payload.userId === sessionUser.id) {
+            closeStream();
+            return;
+          }
           const projected = filterAndProjectEvent(ev);
+          if (projected === 'REVOKE_STREAM') {
+            closeStream();
+            return;
+          }
           if (projected) {
-            res.write(`id: ${projected.seq}\nevent: ${projected.type}\ndata: ${JSON.stringify(projected)}\n\n`);
+            safeWrite(`id: ${projected.seq}\nevent: ${projected.type}\ndata: ${JSON.stringify(projected)}\n\n`);
           }
         });
-        req.on('close', () => unsubscribe());
+        cleanupFns.push(unsubscribe);
+        const heartbeat = setInterval(() => {
+          safeWrite(': ping\n\n');
+        }, 20_000);
+        heartbeat.unref();
+        cleanupFns.push(() => clearInterval(heartbeat));
+        req.on('close', closeStream);
         return;
       }
 
@@ -627,15 +760,194 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { ok: true });
       }
 
-      // Aggregated workspace & governance state for UI bootstrap (strictly scoped to sessionUser role & permissions)
+      // Active Session Management (Self or Org Admin)
+      const userSessionsMatch = pathname.match(new RegExp(`^${orgPrefix}/users/([^/]+)/sessions$`));
+      if (userSessionsMatch && method === 'GET') {
+        const uid = decodeURIComponent(userSessionsMatch[1]!);
+        if (uid !== sessionUser.id && !(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
+        const sessions = engine.store.listUserSessions(
+          engine.orgId,
+          uid,
+          uid === sessionUser.id ? authCtx.tokenHash : undefined,
+        );
+        return sendJson(res, 200, { sessions });
+      }
+      if (userSessionsMatch && method === 'DELETE') {
+        const uid = decodeURIComponent(userSessionsMatch[1]!);
+        if (uid !== sessionUser.id && !(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
+        const prefix = url.searchParams.get('prefix');
+        let revoked = 0;
+        if (prefix) {
+          revoked = engine.store.revokeUserSessionByPrefix(engine.orgId, uid, prefix);
+        } else if (uid === sessionUser.id && authCtx.tokenHash && url.searchParams.get('keepCurrent') === '1') {
+          engine.store.deleteSessionsForUserExcept(uid, authCtx.tokenHash);
+          revoked = 1;
+        } else {
+          engine.store.deleteSessionsForUser(uid);
+          engine.realtime.publish('*', 'user_revoked', { userId: uid, actorUserId: sessionUser.id });
+          revoked = 1;
+        }
+        return sendJson(res, 200, { revoked });
+      }
+
+      // Admin One-Click Full User Offboard
+      const userOffboardMatch = pathname.match(new RegExp(`^${orgPrefix}/users/([^/]+)/offboard$`));
+      if (userOffboardMatch && method === 'POST') {
+        if (!(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
+        const uid = decodeURIComponent(userOffboardMatch[1]!);
+        if (uid === sessionUser.id) {
+          return sendJson(res, 400, { error: 'cannot_self_offboard', detail: 'You cannot offboard your own active account.' });
+        }
+        const summary = await engine.offboardUser(sessionUser.id, uid);
+        engine.store.appendAuditEvent({
+          orgId: engine.orgId,
+          actorId: sessionUser.id,
+          initiatorKind: 'person',
+          credentialKind: 'local_session',
+          guardrailTriggered: false,
+          capability: 'user.offboard',
+          decision: 'killed',
+          summary: `Offboarded user ${uid} (${summary.revokedOAuthCount} OAuth revoked, ${summary.pausedRoutinesCount} routines paused, ${summary.frozenBotsCount} personal bots frozen)`,
+        });
+        return sendJson(res, 200, { offboarded: true, userId: uid, ...summary });
+      }
+
+      // Teams / Groups CRUD
+      if (pathname === `${orgPrefix}/groups` && method === 'GET') {
+        return sendJson(res, 200, { groups: engine.store.listGroups(engine.orgId) });
+      }
+      if (pathname === `${orgPrefix}/groups` && method === 'POST') {
+        const body = await readJson(req);
+        const group = engine.createGroup({
+          actorUserId: sessionUser.id,
+          name: String(body.name ?? ''),
+          slug: body.slug ? String(body.slug) : undefined,
+          description: body.description ? String(body.description) : undefined,
+          memberUserIds: Array.isArray(body.memberUserIds) ? (body.memberUserIds as string[]) : undefined,
+          adminUserIds: Array.isArray(body.adminUserIds) ? (body.adminUserIds as string[]) : undefined,
+        });
+        return sendJson(res, 201, { group });
+      }
+      const groupSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/groups/([^/]+)$`));
+      if (groupSingleMatch && method === 'PATCH') {
+        const gid = decodeURIComponent(groupSingleMatch[1]!);
+        const body = await readJson(req);
+        const group = engine.updateGroup(gid, sessionUser.id, {
+          name: body.name !== undefined ? String(body.name) : undefined,
+          description:
+            body.description === null ? null : body.description !== undefined ? String(body.description) : undefined,
+          memberUserIds: Array.isArray(body.memberUserIds) ? (body.memberUserIds as string[]) : undefined,
+          adminUserIds: Array.isArray(body.adminUserIds) ? (body.adminUserIds as string[]) : undefined,
+        });
+        return sendJson(res, 200, { group });
+      }
+      if (groupSingleMatch && method === 'DELETE') {
+        const gid = decodeURIComponent(groupSingleMatch[1]!);
+        const removed = engine.deleteGroup(gid, sessionUser.id);
+        return sendJson(res, 200, { removed });
+      }
+
+      // Effective Permissions Inspector (Self, or Org Admin / Security Admin / Auditor for any user)
+      if (pathname === `${orgPrefix}/permissions/effective` && method === 'GET') {
+        const targetUserId = url.searchParams.get('userId') || sessionUser.id;
+        if (targetUserId !== sessionUser.id && !canReadOrgAudit && !canManageGroups) {
+          return sendJson(res, 403, {
+            error: 'forbidden',
+            detail: 'Inspecting another user’s effective permissions requires Admin, Security Admin, Auditor, or Team Admin role.',
+          });
+        }
+        const botId = url.searchParams.get('botId') || undefined;
+        const channelId = url.searchParams.get('channelId') || undefined;
+        const guardrailParam = url.searchParams.get('guardrail');
+        const guardrailOverride = guardrailParam === '1' ? true : guardrailParam === '0' ? false : undefined;
+        const report = await engine.inspectEffectivePermissions({
+          targetUserId,
+          botId,
+          channelId,
+          guardrailOverride,
+        });
+        return sendJson(res, 200, { report });
+      }
+
+      // Paginated, Filterable Audit Explorer Endpoint
+      if (pathname === `${orgPrefix}/audit` && method === 'GET') {
+        const limit = Number(url.searchParams.get('limit') ?? 50);
+        const beforeSeq = url.searchParams.get('beforeSeq') ? Number(url.searchParams.get('beforeSeq')) : undefined;
+        const actorId = url.searchParams.get('actorId') || undefined;
+        const botId = url.searchParams.get('botId') || undefined;
+        const channelId = url.searchParams.get('channelId') || undefined;
+        const decision = url.searchParams.get('decision') || undefined;
+        const initiatorKind = url.searchParams.get('initiatorKind') || undefined;
+        const guardrailOnly = url.searchParams.get('guardrailOnly') === '1';
+        const q = url.searchParams.get('q') || undefined;
+
+        const queried = engine.store.queryAuditEvents(engine.orgId, {
+          actorId,
+          botId,
+          channelId,
+          decision,
+          initiatorKind,
+          guardrailOnly,
+          q,
+          beforeSeq,
+          limit: canReadOrgAudit ? limit : Math.min(200, limit * 2),
+        });
+
+        if (canReadOrgAudit) {
+          return sendJson(res, 200, queried);
+        }
+        const sharesByBot = engine.store.listBotSharesByBotMap(engine.orgId);
+        const visibleBotIds = new Set(
+          engine.store
+            .listBots(engine.orgId)
+            .filter((b) => engine.store.canUserAccessBot(sessionUser, b, sharesByBot.get(b.id) ?? []))
+            .map((b) => b.id),
+        );
+        const visibleChannelIds = new Set(
+          engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id),
+        );
+        const filtered = queried.events
+          .filter((ev) => canUserSeeAuditEvent(sessionUser, ev, visibleBotIds, visibleChannelIds))
+          .slice(0, limit);
+        return sendJson(res, 200, {
+          events: filtered,
+          hasMore: queried.hasMore,
+          nextBeforeSeq: queried.nextBeforeSeq,
+        });
+      }
+
+      // On-Demand Full Cryptographic Hash-Chain Verification (Admin / Security Admin / Auditor)
+      if (pathname === `${orgPrefix}/audit/verify` && method === 'GET') {
+        if (!canReadOrgAudit) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'Hash-chain verification requires Admin, Security Admin, or Auditor role.' });
+        }
+        const auditChain = engine.store.verifyAuditChain(engine.orgId);
+        return sendJson(res, 200, { auditChain });
+      }
+
+      // Aggregated workspace & governance state for UI bootstrap (strictly scoped + zero N+1 + O(1) audit summary)
       if (pathname === `${orgPrefix}/state` && method === 'GET') {
         const activeUser = sessionUser;
-        const users = engine.store.listUsers(engine.orgId);
+        const rawUsers = engine.store.listUsers(engine.orgId);
+        const canSeeAllEmails = isAdmin || canReadOrgAudit || canManageGroups;
+        const users = canSeeAllEmails
+          ? rawUsers
+          : rawUsers.map((u) => (u.id === activeUser.id ? u : { ...u, email: '' }));
+
+        const groups = engine.store.listGroups(engine.orgId);
+        const allShares = engine.store.listBotShares(engine.orgId);
+        const sharesByBot = new Map<string, typeof allShares>();
+        for (const s of allShares) {
+          const list = sharesByBot.get(s.botId);
+          if (list) list.push(s);
+          else sharesByBot.set(s.botId, [s]);
+        }
 
         const allBots = engine.store.listBots(engine.orgId);
-        const bots = isAdmin
-          ? allBots
-          : allBots.filter((b) => engine.store.canUserAccessBot(activeUser, b));
+        const bots =
+          isAdmin || canReadOrgAudit
+            ? allBots
+            : allBots.filter((b) => engine.store.canUserAccessBot(activeUser, b, sharesByBot.get(b.id) ?? []));
         const visibleBotIds = new Set(bots.map((b) => b.id));
 
         const channels = engine.store.listChannelsForUser(engine.orgId, activeUser.id);
@@ -643,7 +955,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
         const allApprovals = engine.store.listPendingApprovals(engine.orgId);
         const approvals = (
-          isAdmin
+          isSecurityAdmin
             ? allApprovals
             : allApprovals.filter(
                 (ap) => ap.actorUserId === activeUser.id || visibleChannelIds.has(ap.channelId),
@@ -651,28 +963,27 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         ).map((ap) => engine.presentApprovalForUser(activeUser, ap));
 
         const allAuditEvents = engine.store.listAuditEvents(engine.orgId, 150);
-        const auditEvents = isAdmin
+        const auditEvents = canReadOrgAudit
           ? allAuditEvents.slice(0, 100)
           : allAuditEvents
               .filter((ev) => canUserSeeAuditEvent(activeUser, ev, visibleBotIds, visibleChannelIds))
               .slice(0, 100);
 
-        const auditChain = isAdmin
-          ? engine.store.verifyAuditChain(engine.orgId)
-          : { ok: true, count: auditEvents.length };
+        const auditChain = canReadOrgAudit
+          ? engine.store.getAuditChainSummary(engine.orgId)
+          : { valid: true, checked: auditEvents.length };
 
         const allMemories = engine.store.listMemories(engine.orgId);
         const memories = allMemories.filter((m) => {
           if (m.scope === 'personal') return m.ownerUserId === activeUser.id;
-          if (m.scope === 'channel') return isAdmin || Boolean(m.channelId && visibleChannelIds.has(m.channelId));
-          return isAdmin || visibleBotIds.has(m.botId);
+          if (m.scope === 'channel') return isSecurityAdmin || Boolean(m.channelId && visibleChannelIds.has(m.channelId));
+          return isSecurityAdmin || visibleBotIds.has(m.botId);
         });
 
-        const allShares = engine.store.listBotShares(engine.orgId);
-        const shares = isAdmin ? allShares : allShares.filter((s) => visibleBotIds.has(s.botId));
+        const shares = isAdmin || canReadOrgAudit ? allShares : allShares.filter((s) => visibleBotIds.has(s.botId));
 
         const allComputers = engine.supervisor.listSnapshots(engine.orgId);
-        const computers = isAdmin
+        const computers = isSecurityAdmin
           ? allComputers
           : allComputers.filter(
               (c) => visibleBotIds.has(c.botId) && isScopeVisibleToUser(c.scopeKey, activeUser.id, visibleChannelIds),
@@ -688,14 +999,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             );
 
         const allCheckpoints = engine.store.listCheckpoints(engine.orgId, 50);
-        const checkpoints = isAdmin
+        const checkpoints = isSecurityAdmin
           ? allCheckpoints
           : allCheckpoints.filter(
               (cp) => visibleBotIds.has(cp.botId) && isScopeVisibleToUser(cp.scopeKey, activeUser.id, visibleChannelIds),
             );
 
         const allGuardrails = engine.store.listChannelGuardrails(engine.orgId);
-        const channelGuardrails = isAdmin
+        const channelGuardrails = isSecurityAdmin
           ? allGuardrails
           : allGuardrails.filter((g) => visibleChannelIds.has(g.channelId));
 
@@ -714,14 +1025,34 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
         const activeRuns = engine
           .listActiveRuns()
-          .filter((r) => isAdmin || visibleChannelIds.has(r.channelId));
+          .filter((r) => isSecurityAdmin || visibleChannelIds.has(r.channelId));
 
         const bridges = isAdmin ? engine.bridges.listSnapshots() : [];
+
+        // Scope spend/token usage strictly to bots visible to the caller
+        const rawUsage = engine.modelRouter.circuitBreaker.snapshot();
+        const usage = canReadOrgAudit
+          ? rawUsage
+          : Object.fromEntries(
+              Object.entries(rawUsage).filter(([scopeKey]) => {
+                const botIdPart = scopeKey.includes(':') ? scopeKey.split(':')[1] : scopeKey;
+                return Boolean(botIdPart && visibleBotIds.has(botIdPart));
+              }),
+            );
 
         return sendJson(res, 200, {
           orgId: engine.orgId,
           activeUser,
+          permissions: {
+            isAdmin,
+            isSecurityAdmin,
+            canReadOrgAudit,
+            canManageGroups,
+            canWriteWorkspace,
+          },
+          roleDefinitions: WORKFORCE_ROLE_DEFINITIONS,
           users,
+          groups,
           bots,
           shares,
           channels,
@@ -736,12 +1067,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           policyMatrix,
           connectors,
           accessRequests,
-          secrets: isAdmin ? engine.vault.listMetadata(engine.orgId) : [],
-          idpProviders: engine.identity.listProviders(engine.orgId),
+          secrets: isSecurityAdmin ? engine.vault.listMetadata(engine.orgId) : [],
+          idpProviders: isSecurityAdmin ? engine.identity.listProviders(engine.orgId) : [],
           modelEndpoints: engine.modelRouter.listEndpoints(),
-          dlpStats: engine.modelRouter.getDlpStats(),
-          usage: engine.modelRouter.circuitBreaker.snapshot(),
-          pushSubscribersCount: pushSubscriptions.size,
+          dlpStats: canReadOrgAudit ? engine.modelRouter.getDlpStats() : { totalRedactions: 0, byCategory: {} },
+          usage,
+          pushSubscribersCount: isAdmin ? pushSubscriptions.size : 0,
           activeRuns,
           bridges,
         });
@@ -757,19 +1088,37 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (!displayName || !email) {
           return sendJson(res, 400, { error: 'validation_error', detail: 'displayName and email are required.' });
         }
+        if (password && password.length < MIN_PASSWORD_LENGTH) {
+          return sendJson(res, 400, {
+            error: 'password_too_short',
+            detail: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
+          });
+        }
         const existingEmail = engine.store.getUserByEmail(engine.orgId, email);
         if (existingEmail) {
           return sendJson(res, 409, { error: 'email_exists', detail: `A user with email "${email}" already exists.` });
         }
         const roles = Array.isArray(body.roles) ? (body.roles as string[]) : ['member'];
+        const groups = Array.isArray(body.groups) ? (body.groups as string[]) : ['all-employees'];
         const user = engine.createUser({
           displayName,
           email,
           roles,
-          groups: Array.isArray(body.groups) ? (body.groups as string[]) : ['all-employees'],
+          groups,
         });
         if (password.length >= MIN_PASSWORD_LENGTH) {
           engine.store.setUserPasswordHash(user.id, hashPassword(password));
+        }
+        // Keep persisted ws_groups in sync with new user's group list
+        for (const gSlug of user.groups) {
+          const grp = engine.store.getGroup(gSlug, engine.orgId);
+          if (grp && !grp.memberUserIds.includes(user.id)) {
+            engine.store.saveGroup({
+              ...grp,
+              memberUserIds: [...grp.memberUserIds, user.id],
+              updatedAt: new Date().toISOString(),
+            });
+          }
         }
         return sendJson(res, 201, { user });
       }
@@ -786,7 +1135,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           body.roles !== undefined ||
           body.groups !== undefined ||
           body.active !== undefined ||
-          body.email !== undefined ||
+          (body.email !== undefined && String(body.email).trim() !== existing.email) ||
           body.password !== undefined;
         if (!isSelf || touchesPrivilegedFields) {
           if (!(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
@@ -800,13 +1149,23 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           active: isAdmin && body.active !== undefined ? Boolean(body.active) : existing.active,
         };
         engine.store.upsertUser(updated);
+        if (isAdmin && body.groups !== undefined) {
+          for (const grp of engine.store.listGroups(engine.orgId)) {
+            const shouldHave = updated.groups.includes(grp.slug);
+            const has = grp.memberUserIds.includes(updated.id);
+            if (shouldHave && !has) {
+              engine.store.saveGroup({ ...grp, memberUserIds: [...grp.memberUserIds, updated.id], updatedAt: new Date().toISOString() });
+            } else if (!shouldHave && has) {
+              engine.store.saveGroup({ ...grp, memberUserIds: grp.memberUserIds.filter((id) => id !== updated.id), updatedAt: new Date().toISOString() });
+            }
+          }
+        }
         if (isAdmin && typeof body.password === 'string' && body.password.length >= MIN_PASSWORD_LENGTH) {
           engine.store.setUserPasswordHash(updated.id, hashPassword(body.password));
           engine.store.deleteSessionsForUser(updated.id);
         }
         if (!updated.active) {
-          engine.connectors.revokeAllUserConnections(updated.id);
-          engine.store.deleteSessionsForUser(updated.id);
+          await engine.offboardUser(sessionUser.id, updated.id);
         }
         return sendJson(res, 200, { user: updated });
       }
@@ -921,12 +1280,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { resumed: true, botId });
       }
       if (pathname === `${orgPrefix}/kill-org` && method === 'POST') {
-        if (!(await requireAdmin(res, sessionUser, 'cp.admin.kill_org'))) return;
+        if (!(await requireAdmin(res, sessionUser, 'cp.security.kill_org'))) return;
         const result = await engine.killOrg(sessionUser.id);
         return sendJson(res, 200, result);
       }
       if (pathname === `${orgPrefix}/resume-all` && method === 'POST') {
-        if (!(await requireAdmin(res, sessionUser, 'cp.admin.resume_all'))) return;
+        if (!(await requireAdmin(res, sessionUser, 'cp.security.resume_all'))) return;
         const bots = engine.store.listBots(engine.orgId);
         for (const b of bots) {
           if (b.frozen) engine.unfreezeBot(b.id, sessionUser.id);
@@ -948,7 +1307,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const body = await readJson(req);
         const botId = decodeURIComponent(relCtrlMatch[1]!);
         const scopeKey = String(body.scopeKey);
-        if (!isAdmin) {
+        if (!isSecurityAdmin) {
           const b = engine.store.getBot(botId, engine.orgId);
           const visChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
           if (!b || !engine.store.canUserAccessBot(sessionUser, b) || !isScopeVisibleToUser(scopeKey, sessionUser.id, visChIds)) {
@@ -1073,12 +1432,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           String(body.connectorId),
           String(body.reason ?? 'Workspace operational need'),
         );
+        engine.persistConnectorsState();
         return sendJson(res, 201, { request });
       }
       const approveAccMatch = pathname.match(new RegExp(`^${orgPrefix}/connectors/access-requests/([^/]+)/approve$`));
       if (approveAccMatch && method === 'POST') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.connectors_approve'))) return;
         const request = engine.connectors.approveAccessRequest(decodeURIComponent(approveAccMatch[1]!));
+        engine.persistConnectorsState();
         return sendJson(res, 200, { request });
       }
       if (pathname === `${orgPrefix}/connectors/connect` && method === 'POST') {
@@ -1088,15 +1449,21 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (body.grantAllBots) {
           for (const b of engine.store.listBots(engine.orgId)) {
             if (isAdmin || b.ownerUserId === sessionUser.id) {
-              engine.connectors.grantConnectorToBot(b.id, cid);
+              try {
+                engine.connectors.grantConnectorToBot(b.id, cid, { enableIfDisabled: isAdmin });
+              } catch {
+                // Skip org-disabled connectors for non-admin users
+              }
             }
           }
         }
+        engine.persistConnectorsState();
         return sendJson(res, 200, { connected: true });
       }
       if (pathname === `${orgPrefix}/connectors/disconnect` && method === 'POST') {
         const body = await readJson(req);
         engine.connectors.disconnectUserOAuth(sessionUser.id, String(body.connectorId));
+        engine.persistConnectorsState();
         return sendJson(res, 200, { disconnected: true });
       }
       if (pathname === `${orgPrefix}/connectors/grant` && method === 'POST') {
@@ -1115,10 +1482,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
         const granted = body.granted !== false;
         if (granted) {
-          engine.connectors.grantConnectorToBot(botId, connectorId);
+          engine.connectors.grantConnectorToBot(botId, connectorId, { enableIfDisabled: isAdmin });
         } else {
           engine.connectors.revokeConnectorFromBot(botId, connectorId);
         }
+        engine.persistConnectorsState();
         return sendJson(res, 200, { botId, connectorId, granted });
       }
       if (pathname === `${orgPrefix}/connectors/mcp` && method === 'POST') {
@@ -1139,9 +1507,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
         if (body.grantAllBots !== false) {
           for (const b of engine.store.listBots(engine.orgId)) {
-            engine.connectors.grantConnectorToBot(b.id, connector.id);
+            engine.connectors.grantConnectorToBot(b.id, connector.id, { enableIfDisabled: true });
           }
         }
+        engine.persistConnectorsState();
         return sendJson(res, 201, { connector });
       }
 
@@ -1336,6 +1705,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           clientSecretOrCert: body.clientSecretOrCert ? String(body.clientSecretOrCert).trim() : undefined,
           actorIsAdmin: true,
         });
+        engine.persistIdentityState();
         return sendJson(res, 201, { provider });
       }
 
@@ -1356,6 +1726,9 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
       // Channels (Create, Edit Members/Coworkers/Permissions, Delete)
       if (pathname === `${orgPrefix}/channels` && method === 'POST') {
+        if (!canWriteWorkspace) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot create channels.' });
+        }
         const body = await readJson(req);
         const kind = (body.kind as 'direct' | 'shared_bot' | 'group_multi_bot') ?? 'direct';
         const requestedMembers = Array.isArray(body.memberUserIds) ? (body.memberUserIds as string[]) : [];
@@ -1398,7 +1771,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { removed });
       }
 
-      // Channel Messages (strictly membership-gated + actorUserId from sessionUser)
+      // Channel Messages (strictly membership-gated + cursor pagination + actorUserId from sessionUser)
       const msgMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/messages$`));
       if (msgMatch && method === 'GET') {
         const chId = decodeURIComponent(msgMatch[1]!);
@@ -1407,7 +1780,9 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (!ch.memberUserIds.includes(sessionUser.id)) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'You are not a member of this channel.' });
         }
-        const messages = engine.store.listMessages(chId, 200);
+        const limit = Number(url.searchParams.get('limit') ?? 200);
+        const before = url.searchParams.get('before') || undefined;
+        const messages = engine.store.listMessages(chId, Number.isFinite(limit) ? limit : 200, before);
         return sendJson(res, 200, { messages });
       }
       if (msgMatch && method === 'POST') {
@@ -1511,9 +1886,9 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { memory });
       }
 
-      // SIEM & Audit Export (Admin only via Grantbound policy)
+      // SIEM & Audit Export (Owner / Admin / Security Admin / Auditor via Grantbound cp.audit.export)
       if (pathname === `${orgPrefix}/audit/export.csv` && method === 'GET') {
-        if (!(await requireAdmin(res, sessionUser, 'cp.admin.audit_export'))) return;
+        if (!(await requireAdmin(res, sessionUser, 'cp.audit.export'))) return;
         const events = engine.store.listAuditEvents(engine.orgId, 5000);
         res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8',
@@ -1523,7 +1898,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
       if (pathname === `${orgPrefix}/audit/export.ocsf` && method === 'GET') {
-        if (!(await requireAdmin(res, sessionUser, 'cp.admin.audit_export'))) return;
+        if (!(await requireAdmin(res, sessionUser, 'cp.audit.export'))) return;
         const events = engine.store.listAuditEvents(engine.orgId, 5000);
         const ndjson = events.map((e) => JSON.stringify(toOcsfEvent(e))).join('\n') + '\n';
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
@@ -1531,7 +1906,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
       if (pathname === `${orgPrefix}/audit/export.cef` && method === 'GET') {
-        if (!(await requireAdmin(res, sessionUser, 'cp.admin.audit_export'))) return;
+        if (!(await requireAdmin(res, sessionUser, 'cp.audit.export'))) return;
         const events = engine.store.listAuditEvents(engine.orgId, 5000);
         const cef = events.map((e) => toCefLine(e)).join('\n') + '\n';
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1551,6 +1926,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         msg.includes('UNAUTHORIZED') ||
         msg.includes('NOT_AUTHORIZED') ||
         msg.includes('FORBIDDEN') ||
+        msg.includes('DISABLED') ||
         msg.includes('MISMATCH') ||
         msg.includes('INVALID')
           ? 403

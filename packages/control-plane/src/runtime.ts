@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforce-computer-supervisor';
 import { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
-import { EnterpriseIdentityManager } from '@grantbound/workforce-identity';
+import { EnterpriseIdentityManager, type IdentityProviderRecord } from '@grantbound/workforce-identity';
 import {
   isLoopbackUrl,
   ModelRouter,
@@ -37,11 +37,13 @@ import type {
   ChannelMessage,
   ChannelPermissions,
   CredentialKind,
+  EffectivePermissionReport,
   InitiatorKind,
   MemoryItem,
   MemoryScope,
   PendingApproval,
   SignedRunAssertion,
+  WorkforceGroup,
   WorkforceUser,
 } from './types.js';
 
@@ -311,6 +313,311 @@ export class WorkforceEngine {
         this.store.savePendingApproval(ap);
       }
     }
+
+    // Hydrate persisted routines, connectors, and encrypted IdP configurations
+    this.routines.hydrateFromStore();
+    const persistedConnectors = this.store.getKvState<Parameters<ConnectorRegistry['importState']>[0]>(
+      this.orgId,
+      'connectors_state',
+    );
+    if (persistedConnectors) {
+      this.connectors.importState(persistedConnectors);
+    }
+    const persistedIdps = this.store.getKvState<IdentityProviderRecord[]>(this.orgId, 'idp_providers');
+    if (persistedIdps && Array.isArray(persistedIdps)) {
+      this.identity.importProviders(persistedIdps);
+    }
+    this.ensureDefaultGroups();
+  }
+
+  persistConnectorsState(): void {
+    this.store.saveKvState(this.orgId, 'connectors_state', this.connectors.exportState());
+  }
+
+  persistIdentityState(): void {
+    this.store.saveKvState(this.orgId, 'idp_providers', this.identity.exportProviders(this.orgId));
+  }
+
+  private ensureDefaultGroups(): void {
+    const existing = this.store.listGroups(this.orgId);
+    if (existing.length > 0) return;
+    const now = new Date().toISOString();
+    const users = this.store.listUsers(this.orgId);
+    const adminIds = users.filter((u) => this.kernel.isOrgAdmin(u)).map((u) => u.id);
+    const allIds = users.map((u) => u.id);
+    const approverIds = users.filter((u) => u.groups.includes('approvers') || this.kernel.isOrgAdmin(u)).map((u) => u.id);
+    this.store.saveGroup({
+      id: 'grp_all_employees',
+      orgId: this.orgId,
+      name: 'All Employees',
+      slug: 'all-employees',
+      description: 'Default workspace-wide group for all active teammates.',
+      memberUserIds: allIds,
+      adminUserIds: adminIds,
+      createdByUserId: adminIds[0] ?? 'system',
+      createdAt: now,
+      updatedAt: now,
+    });
+    this.store.saveGroup({
+      id: 'grp_approvers',
+      orgId: this.orgId,
+      name: 'Approvers',
+      slug: 'approvers',
+      description: 'Designated reviewers authorized to approve guarded coworker actions.',
+      memberUserIds: approverIds,
+      adminUserIds: adminIds,
+      createdByUserId: adminIds[0] ?? 'system',
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  private syncGroupMembershipToUsers(groupSlug: string, memberUserIds: readonly string[]): void {
+    const memberSet = new Set(memberUserIds);
+    for (const user of this.store.listUsers(this.orgId)) {
+      const hasGroup = user.groups.includes(groupSlug);
+      const shouldHave = memberSet.has(user.id);
+      if (shouldHave && !hasGroup) {
+        this.store.upsertUser({ ...user, groups: [...user.groups, groupSlug] });
+      } else if (!shouldHave && hasGroup) {
+        this.store.upsertUser({ ...user, groups: user.groups.filter((g) => g !== groupSlug) });
+      }
+    }
+  }
+
+  createGroup(input: {
+    actorUserId: string;
+    name: string;
+    slug?: string;
+    description?: string;
+    memberUserIds?: string[];
+    adminUserIds?: string[];
+  }): WorkforceGroup {
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
+    if (!this.kernel.canManageGroups(actor)) {
+      throw new Error('GROUP_MANAGE_DENIED: Creating a team requires Admin or Team Admin role.');
+    }
+    const name = input.name.trim();
+    if (!name) throw new Error('GROUP_NAME_REQUIRED');
+    const slug = (input.slug?.trim() || name)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-|-$/g, '');
+    if (!slug) throw new Error('GROUP_SLUG_INVALID');
+    if (this.store.getGroup(slug, this.orgId)) {
+      throw new Error(`GROUP_ALREADY_EXISTS: Team "${slug}" already exists.`);
+    }
+    const now = new Date().toISOString();
+    const validUserIds = new Set(this.store.listUsers(this.orgId).map((u) => u.id));
+    const memberUserIds = Array.from(
+      new Set((input.memberUserIds ?? [actor.id]).filter((id) => validUserIds.has(id))),
+    );
+    const adminUserIds = Array.from(
+      new Set((input.adminUserIds ?? [actor.id]).filter((id) => validUserIds.has(id))),
+    );
+    const group: WorkforceGroup = {
+      id: `grp_${randomUUID().slice(0, 8)}`,
+      orgId: this.orgId,
+      name,
+      slug,
+      description: input.description?.trim() || undefined,
+      memberUserIds,
+      adminUserIds,
+      createdByUserId: actor.id,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.saveGroup(group);
+    this.syncGroupMembershipToUsers(group.slug, group.memberUserIds);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'group.create',
+      decision: 'allowed',
+      summary: `Created team "${group.name}" (@${group.slug}) with ${group.memberUserIds.length} member(s)`,
+    });
+    this.realtime.publish('*', 'group_updated', { groupId: group.id, action: 'created' });
+    return group;
+  }
+
+  updateGroup(
+    groupId: string,
+    actorUserId: string,
+    patch: {
+      name?: string;
+      description?: string | null;
+      memberUserIds?: string[];
+      adminUserIds?: string[];
+    },
+  ): WorkforceGroup {
+    const existing = this.store.getGroup(groupId, this.orgId);
+    if (!existing) throw new Error(`GROUP_NOT_FOUND: ${groupId}`);
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isGroupAdmin = existing.adminUserIds.includes(actor.id);
+    if (!this.kernel.canManageGroups(actor, isGroupAdmin)) {
+      throw new Error('GROUP_MANAGE_DENIED: Updating a team requires Admin, Team Admin, or team lead permission.');
+    }
+    const validUserIds = new Set(this.store.listUsers(this.orgId).map((u) => u.id));
+    const memberUserIds =
+      patch.memberUserIds !== undefined
+        ? Array.from(new Set(patch.memberUserIds.filter((id) => validUserIds.has(id))))
+        : existing.memberUserIds;
+    const adminUserIds =
+      patch.adminUserIds !== undefined
+        ? Array.from(new Set(patch.adminUserIds.filter((id) => validUserIds.has(id))))
+        : existing.adminUserIds;
+    const updated: WorkforceGroup = {
+      ...existing,
+      name: patch.name?.trim() || existing.name,
+      description:
+        patch.description === null
+          ? undefined
+          : patch.description !== undefined
+            ? patch.description.trim() || undefined
+            : existing.description,
+      memberUserIds,
+      adminUserIds,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.saveGroup(updated);
+    if (patch.memberUserIds !== undefined) {
+      this.syncGroupMembershipToUsers(updated.slug, updated.memberUserIds);
+    }
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'group.update',
+      decision: 'allowed',
+      summary: `Updated team "${updated.name}" (${updated.memberUserIds.length} member(s), ${updated.adminUserIds.length} lead(s))`,
+    });
+    this.realtime.publish('*', 'group_updated', { groupId: updated.id, action: 'updated' });
+    return updated;
+  }
+
+  deleteGroup(groupId: string, actorUserId: string): boolean {
+    const existing = this.store.getGroup(groupId, this.orgId);
+    if (!existing) return false;
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.isOrgAdmin(actor)) {
+      throw new Error('GROUP_DELETE_DENIED: Only workspace admins may delete teams.');
+    }
+    if (existing.slug === 'all-employees') {
+      throw new Error('SYSTEM_GROUP_PROTECTED: The default "all-employees" group cannot be deleted.');
+    }
+    const deleted = this.store.deleteGroup(this.orgId, existing.id);
+    if (deleted) {
+      this.syncGroupMembershipToUsers(existing.slug, []);
+      this.store.appendAuditEvent({
+        orgId: this.orgId,
+        actorId: actor.id,
+        initiatorKind: 'person',
+        credentialKind: 'local_session',
+        guardrailTriggered: false,
+        capability: 'group.delete',
+        decision: 'allowed',
+        summary: `Deleted team "${existing.name}" (@${existing.slug})`,
+      });
+      this.realtime.publish('*', 'group_updated', { groupId: existing.id, action: 'deleted' });
+    }
+    return deleted;
+  }
+
+  async inspectEffectivePermissions(params: {
+    targetUserId: string;
+    botId?: string;
+    channelId?: string;
+    guardrailOverride?: boolean;
+  }): Promise<EffectivePermissionReport> {
+    const user = this.store.getUser(params.targetUserId, this.orgId);
+    if (!user) throw new Error(`USER_NOT_FOUND: ${params.targetUserId}`);
+    const bot = params.botId ? this.store.getBot(params.botId, this.orgId) : undefined;
+    const channel = params.channelId ? this.store.getChannel(params.channelId, this.orgId) : undefined;
+    const botAccess = bot ? this.store.explainUserBotAccess(user, bot) : { allowed: false, reason: 'NO_BOT_SELECTED' };
+    const channelAccess = channel
+      ? channel.memberUserIds.includes(user.id)
+        ? { allowed: true, reason: 'CHANNEL_MEMBER' }
+        : this.kernel.isOrgAdmin(user)
+          ? { allowed: true, reason: 'ORG_ADMIN_VISIBILITY' }
+          : { allowed: false, reason: 'NOT_CHANNEL_MEMBER' }
+      : { allowed: false, reason: 'NO_CHANNEL_SELECTED' };
+
+    const guardrailArmed =
+      params.guardrailOverride !== undefined
+        ? params.guardrailOverride
+        : channel
+          ? Boolean(this.store.getChannelGuardrail(channel.id, this.orgId)?.armed)
+          : false;
+
+    const syntheticApproval: PendingApproval | undefined = channel
+      ? {
+          requestId: 'inspect_preview',
+          orgId: this.orgId,
+          channelId: channel.id,
+          runId: 'inspect_preview',
+          botId: bot?.id ?? '',
+          actorUserId: '',
+          approverGroup:
+            channel.permissions?.approverGroupId ?? (channel.kind !== 'direct' ? 'approvers' : undefined),
+          capability: 'workspace_write',
+          input: {},
+          inputHash: '',
+          actionToken: '',
+          reason: '',
+          guardrailTriggered: guardrailArmed,
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+        }
+      : undefined;
+    const canApproveInChannel = syntheticApproval
+      ? this.explainCanUserApprove(user, syntheticApproval)
+      : { allowed: false, reason: 'NO_CHANNEL_SELECTED' };
+
+    return this.kernel.inspectEffectivePermissions({
+      user,
+      bot,
+      botAccess,
+      channel,
+      channelAccess,
+      canApproveInChannel,
+      guardrailArmed,
+    });
+  }
+
+  async offboardUser(actorUserId: string, targetUserId: string): Promise<{
+    revokedOAuthCount: number;
+    pausedRoutinesCount: number;
+    frozenBotsCount: number;
+  }> {
+    const target = this.store.getUser(targetUserId, this.orgId);
+    if (!target) throw new Error(`USER_NOT_FOUND: ${targetUserId}`);
+    if (target.active) {
+      this.store.upsertUser({ ...target, active: false });
+    }
+    this.store.deleteSessionsForUser(targetUserId);
+    const revokedOAuthCount = this.connectors.revokeAllUserConnections(targetUserId);
+    this.persistConnectorsState();
+    const pausedRoutinesCount = this.routines.pauseRoutinesForUser(targetUserId);
+    this.supervisor.stopAllForScope(this.orgId, `user_${targetUserId}`);
+    let frozenBotsCount = 0;
+    for (const bot of this.store.listBots(this.orgId)) {
+      if (bot.ownerUserId === targetUserId && bot.kind === 'personal') {
+        await this.killSwitch.killBot(bot.id, (gid) => this.kernel.revokeGrant(gid));
+        this.store.setBotFrozen(bot.id, true);
+        this.supervisor.stopAllForBot(this.orgId, bot.id);
+        frozenBotsCount++;
+      }
+    }
+    this.realtime.publish('*', 'user_revoked', { userId: targetUserId, actorUserId });
+    return { revokedOAuthCount, pausedRoutinesCount, frozenBotsCount };
   }
 
   // --- Control-Plane Vault & BYOM Model Provider Management ---
@@ -523,6 +830,10 @@ export class WorkforceEngine {
     modelEndpointId?: string;
   }): BotProfile {
     const owner = this.store.getUser(input.ownerUserId, this.orgId);
+    const ownerIsAdmin = owner ? this.kernel.isOrgAdmin(owner) : false;
+    if (owner && !this.kernel.canWriteWorkspace(owner)) {
+      throw new Error('BOT_CREATE_DENIED: Read-only roles (Viewer / Auditor) cannot create coworkers.');
+    }
     const requestedCaps = input.allowedCapabilities ?? [
       'workspace_read',
       'workspace_write',
@@ -534,8 +845,17 @@ export class WorkforceEngine {
       'connector_search_tools',
       'connector_invoke',
     ];
-    // Prevent non-admin users from minting bots with privileged setup capabilities
-    if (owner && !owner.roles.includes('admin')) {
+    // Prevent non-admin users from minting bots with privileged setup capabilities, specialist identity, wildcard egress, or unbounded budgets
+    if (owner && !ownerIsAdmin) {
+      if (input.kind === 'specialist') {
+        throw new Error('SPECIALIST_ADMIN_ONLY: Only workspace admins may provision organization-wide specialist coworkers.');
+      }
+      if (input.egressAllowlist?.some((h) => h.trim() === '*' || h.trim() === '*.*')) {
+        throw new Error('WILDCARD_EGRESS_ADMIN_ONLY: Only workspace admins may set wildcard outbound egress allowlists.');
+      }
+      if (input.dailyBudgetUsd !== undefined && input.dailyBudgetUsd > 25) {
+        throw new Error('BUDGET_LIMIT_ADMIN_ONLY: Non-admin coworkers are capped at $25/day; ask an admin to raise the limit.');
+      }
       for (const cap of requestedCaps) {
         if (PRIVILEGED_SETUP_CAPS.has(cap)) {
           throw new Error(`PRIVILEGED_CAPABILITY_DENIED: Only workspace admins may grant "${cap}".`);
@@ -593,12 +913,28 @@ export class WorkforceEngine {
       throw new Error('BOT_UPDATE_DENIED: Only the coworker owner or an admin can edit this coworker.');
     }
 
-    if (patch.allowedCapabilities !== undefined && !actor.roles.includes('admin')) {
-      const existingSet = new Set(bot.allowedCapabilities);
-      for (const cap of patch.allowedCapabilities) {
-        const trimmed = cap.trim();
-        if (PRIVILEGED_SETUP_CAPS.has(trimmed) && !existingSet.has(trimmed)) {
-          throw new Error(`PRIVILEGED_CAPABILITY_DENIED: Only workspace admins may grant "${trimmed}".`);
+    const actorIsAdmin = this.kernel.isOrgAdmin(actor);
+    if (!actorIsAdmin) {
+      if (patch.kind === 'specialist' && bot.kind !== 'specialist') {
+        throw new Error('SPECIALIST_ADMIN_ONLY: Only workspace admins may promote a coworker to specialist.');
+      }
+      if (patch.egressAllowlist?.some((h) => h.trim() === '*' || h.trim() === '*.*')) {
+        throw new Error('WILDCARD_EGRESS_ADMIN_ONLY: Only workspace admins may set wildcard outbound egress allowlists.');
+      }
+      if (
+        patch.dailyBudgetUsd !== undefined &&
+        Number.isFinite(patch.dailyBudgetUsd) &&
+        patch.dailyBudgetUsd > Math.max(25, bot.dailyBudgetUsd)
+      ) {
+        throw new Error('BUDGET_LIMIT_ADMIN_ONLY: Non-admin coworkers are capped at $25/day; ask an admin to raise the limit.');
+      }
+      if (patch.allowedCapabilities !== undefined) {
+        const existingSet = new Set(bot.allowedCapabilities);
+        for (const cap of patch.allowedCapabilities) {
+          const trimmed = cap.trim();
+          if (PRIVILEGED_SETUP_CAPS.has(trimmed) && !existingSet.has(trimmed)) {
+            throw new Error(`PRIVILEGED_CAPABILITY_DENIED: Only workspace admins may grant "${trimmed}".`);
+          }
         }
       }
     }
@@ -676,6 +1012,7 @@ export class WorkforceEngine {
 
     this.supervisor.stopAllForBot(this.orgId, bot.id);
     this.kernel.removeBotPolicies(bot.id);
+    this.routines.deleteRoutinesForBot(bot.id);
 
     // Remove bot from channels; remove orphaned direct channels
     for (const ch of this.store.listAllChannels(this.orgId)) {
@@ -683,6 +1020,7 @@ export class WorkforceEngine {
       const remaining = ch.botIds.filter((id) => id !== bot.id);
       if (ch.kind === 'direct' && remaining.length === 0) {
         this.store.deleteChannel(this.orgId, ch.id);
+        this.realtime.clearChannel?.(ch.id);
       } else {
         this.store.saveChannel({ ...ch, botIds: remaining });
       }
@@ -929,7 +1267,9 @@ export class WorkforceEngine {
     if (existing.kind === 'direct') {
       throw new Error('DIRECT_CHANNEL_PROTECTED: Direct coworker chats cannot be deleted directly.');
     }
+    this.routines.deleteRoutinesForChannel(channelId);
     const deleted = this.store.deleteChannel(this.orgId, channelId);
+    this.realtime.clearChannel?.(channelId);
     this.store.appendAuditEvent({
       orgId: this.orgId,
       channelId,
@@ -960,6 +1300,9 @@ export class WorkforceEngine {
     if (!channel.memberUserIds.includes(actor.id)) {
       throw new Error(`CHANNEL_ACCESS_DENIED: User "${actor.id}" is not a member of channel "${channel.id}".`);
     }
+    if ((input.initiatorKind ?? 'person') === 'person' && !this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Viewer and Auditor roles have read-only access and cannot send commands to coworkers.');
+    }
 
     const userMessage: ChannelMessage = {
       id: `msg_${randomUUID()}`,
@@ -977,10 +1320,13 @@ export class WorkforceEngine {
     // Human message resets group-chat consecutive bot loop counter
     this.modelRouter.circuitBreaker.recordGroupTurn(channel.id, 'human');
 
-    // Determine target bots: explicit @slug/@name mentions in group rooms, else first bot in channel
+    // Determine target bots: explicit @slug/@name mentions in group rooms, else first bot in channel.
+    // Always re-verify live canUserAccessBot so revoking a bot share immediately prevents execution in existing channels.
+    const sharesByBot = this.store.listBotSharesByBotMap(this.orgId);
     const channelBots = channel.botIds
       .map((id) => this.store.getBot(id, this.orgId))
-      .filter((b): b is BotProfile => Boolean(b));
+      .filter((b): b is BotProfile => Boolean(b))
+      .filter((b) => this.store.canUserAccessBot(actor, b, sharesByBot.get(b.id) ?? []));
 
     const mentionedBots = channelBots.filter((b) => {
       const lower = input.content.toLowerCase();
@@ -1403,7 +1749,8 @@ export class WorkforceEngine {
                 runId,
                 botId: bot.id,
                 actorUserId: actor.id,
-                approverGroup: channel.kind !== 'direct' ? 'approvers' : undefined,
+                approverGroup:
+                  channel.permissions?.approverGroupId ?? (channel.kind !== 'direct' ? 'approvers' : undefined),
                 capability: tc.name,
                 input: tc.arguments,
                 inputHash: prepared.inputHash,
@@ -1429,14 +1776,15 @@ export class WorkforceEngine {
                 decision: 'pending_approval',
                 summary: `${friendlyCap} — waiting for approval`,
               });
-              // Publish approval notification without exposing raw actionToken to unintended channel subscribers
+              // Publish approval notification WITHOUT exposing raw actionToken to unintended channel subscribers.
+              // Individual authorized approvers receive their own subject-bound token via GET /state or SSE approval_required projection.
               const publicApproval = { ...approval, actionToken: '' };
               this.realtime.publish(channel.id, 'approval_required', { approval: publicApproval });
               this.emitAgUi({
                 ...baseAgUi,
                 type: 'CUSTOM',
                 name: 'grantbound.approval_required',
-                value: { approval: this.canUserApprove(actor, approval) ? approval : publicApproval },
+                value: { approval: publicApproval },
                 timestamp: Date.now(),
               });
               this.emitAgUi({
@@ -1605,22 +1953,51 @@ export class WorkforceEngine {
     }
   }
 
-  canUserApprove(user: WorkforceUser, ap: PendingApproval): boolean {
-    if (!user.active || user.orgId !== ap.orgId) return false;
+  explainCanUserApprove(user: WorkforceUser, ap: PendingApproval): { allowed: boolean; reason: string } {
+    if (!user.active || user.orgId !== ap.orgId) return { allowed: false, reason: 'USER_INACTIVE_OR_WRONG_ORG' };
+    const isPrivilegedApprover = this.kernel.isSecurityAdmin(user);
+    if (!isPrivilegedApprover && !this.kernel.canWriteWorkspace(user)) {
+      return { allowed: false, reason: 'READ_ONLY_ROLE_CANNOT_APPROVE' };
+    }
     const approvalChannel = this.store.getChannel(ap.channelId, this.orgId);
     const channelApprovalPolicy = approvalChannel?.permissions?.approvalPolicy;
+    const isChannelMember = Boolean(approvalChannel?.memberUserIds.includes(user.id));
+
     if (channelApprovalPolicy === 'admins_only') {
-      return user.roles.includes('admin');
+      return isPrivilegedApprover
+        ? { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' }
+        : { allowed: false, reason: 'CHANNEL_ADMINS_ONLY' };
     }
     if (channelApprovalPolicy === 'actor_only') {
-      return user.id === ap.actorUserId;
+      return user.id === ap.actorUserId
+        ? { allowed: true, reason: 'REQUESTING_ACTOR' }
+        : { allowed: false, reason: 'CHANNEL_ACTOR_ONLY' };
     }
-    return (
-      user.id === ap.actorUserId ||
-      user.roles.includes('admin') ||
-      (approvalChannel?.kind === 'group_multi_bot' && approvalChannel.memberUserIds.includes(user.id)) ||
-      (ap.approverGroup !== undefined && user.groups.includes(ap.approverGroup))
-    );
+    if (channelApprovalPolicy === 'group_only') {
+      const targetGroup = approvalChannel?.permissions?.approverGroupId ?? ap.approverGroup ?? 'approvers';
+      if (isPrivilegedApprover) return { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' };
+      if (isChannelMember && user.groups.includes(targetGroup)) {
+        return { allowed: true, reason: `APPROVER_GROUP:${targetGroup}` };
+      }
+      return { allowed: false, reason: `REQUIRES_GROUP:${targetGroup}` };
+    }
+    if (user.id === ap.actorUserId) {
+      return { allowed: true, reason: 'REQUESTING_ACTOR' };
+    }
+    if (isPrivilegedApprover) {
+      return { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' };
+    }
+    if (approvalChannel?.kind === 'group_multi_bot' && isChannelMember) {
+      return { allowed: true, reason: 'CHANNEL_MEMBER' };
+    }
+    if (ap.approverGroup && isChannelMember && user.groups.includes(ap.approverGroup)) {
+      return { allowed: true, reason: `APPROVER_GROUP:${ap.approverGroup}` };
+    }
+    return { allowed: false, reason: 'NOT_AUTHORIZED_APPROVER' };
+  }
+
+  canUserApprove(user: WorkforceUser, ap: PendingApproval): boolean {
+    return this.explainCanUserApprove(user, ap).allowed;
   }
 
   /**
@@ -1857,7 +2234,9 @@ export class WorkforceEngine {
   releaseComputerControl(botId: string, scopeKey: string, userId: string) {
     const actor = this.store.getUser(userId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${userId}`);
-    const record = this.supervisor.releaseControl(this.orgId, botId, scopeKey, actor.id);
+    const record = this.supervisor.releaseControl(this.orgId, botId, scopeKey, actor.id, {
+      forceAdmin: this.kernel.isSecurityAdmin(actor),
+    });
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId,
@@ -1928,7 +2307,7 @@ export class WorkforceEngine {
         resourceId: 'cp.owner.memory_review',
         isResourceOwner: isOwner,
       });
-      if (!authz.allowed) {
+      if (!authz.allowed && !this.kernel.isSecurityAdmin(actor)) {
         throw new Error('MEMORY_REVIEW_DENIED: Not authorized to review this memory item.');
       }
     }
@@ -1948,8 +2327,8 @@ export class WorkforceEngine {
       resourceId: 'cp.owner.kill_bot',
       isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
     });
-    if (!authz.allowed) {
-      throw new Error('KILL_BOT_DENIED: Only the coworker owner or an admin can freeze this coworker.');
+    if (!authz.allowed && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('KILL_BOT_DENIED: Only the coworker owner, security admin, or workspace admin can freeze this coworker.');
     }
 
     this.store.setBotFrozen(botId, true);
@@ -1982,8 +2361,8 @@ export class WorkforceEngine {
       resourceId: 'cp.owner.kill_bot',
       isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
     });
-    if (!authz.allowed) {
-      throw new Error('RESUME_BOT_DENIED: Only the coworker owner or an admin can resume this coworker.');
+    if (!authz.allowed && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('RESUME_BOT_DENIED: Only the coworker owner, security admin, or workspace admin can resume this coworker.');
     }
 
     this.store.setBotFrozen(botId, false);
@@ -2006,10 +2385,10 @@ export class WorkforceEngine {
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
     const authz = await this.kernel.authorizeControlPlaneAction({
       actor,
-      resourceId: 'cp.admin.kill_org',
+      resourceId: 'cp.security.kill_org',
     });
     if (!authz.allowed) {
-      throw new Error('KILL_ORG_DENIED: Org-wide Kill Switch requires workspace admin role.');
+      throw new Error('KILL_ORG_DENIED: Org-wide Kill Switch requires workspace admin or security admin role.');
     }
 
     const result = await this.killSwitch.killOrg(this.orgId, (gid) => this.kernel.revokeGrant(gid));
@@ -2041,18 +2420,22 @@ export class WorkforceEngine {
         const u = this.store.getUser(userId, this.orgId);
         if (u) this.store.upsertUser({ ...u, active: false });
         this.store.deleteSessionsForUser(userId);
+        this.routines.pauseRoutinesForUser(userId);
       },
       onRevokeConnectorTokens: (uid) => {
         this.connectors.revokeAllUserConnections(uid);
+        this.persistConnectorsState();
       },
-      onStopUserBotComputers: (uid) => {
+      onStopUserBotComputers: async (uid) => {
         this.supervisor.stopAllForScope(this.orgId, `user_${uid}`);
         for (const bot of this.store.listBots(this.orgId)) {
           if (bot.ownerUserId === uid && bot.kind === 'personal') {
+            await this.killSwitch.killBot(bot.id, (gid) => this.kernel.revokeGrant(gid));
             this.store.setBotFrozen(bot.id, true);
             this.supervisor.stopAllForBot(this.orgId, bot.id);
           }
         }
+        this.realtime.publish('*', 'user_revoked', { userId: uid, actorUserId: 'scim_directory' });
       },
     });
     this.store.appendAuditEvent({
@@ -2063,7 +2446,7 @@ export class WorkforceEngine {
       guardrailTriggered: false,
       capability: 'identity.scim.deprovision',
       decision: 'killed',
-      summary: `SCIM 2.0 instant offboarding deactivated ${userId}, revoked OAuth tokens, and stopped personal bot computers`,
+      summary: `SCIM 2.0 instant offboarding deactivated ${userId}, revoked sessions/OAuth tokens, paused routines, and stopped personal bot computers`,
     });
     return res;
   }

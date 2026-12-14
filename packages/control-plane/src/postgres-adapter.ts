@@ -147,6 +147,105 @@ CREATE TABLE IF NOT EXISTS ws_memories (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS ws_groups (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  description TEXT,
+  member_user_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  admin_user_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (org_id, slug)
+);
+
+CREATE TABLE IF NOT EXISTS ws_sessions (
+  token_hash TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ws_pending_approvals (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  risk TEXT NOT NULL,
+  reason_code TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  action_token TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  input_json JSONB NOT NULL,
+  resolved_by_user_id TEXT,
+  resolved_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ws_vault_secrets (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  owner_user_id TEXT,
+  ciphertext TEXT NOT NULL,
+  iv TEXT NOT NULL,
+  tag TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ws_model_endpoints (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  api_key_secret_id TEXT,
+  api_key_env_var TEXT,
+  aws_region TEXT,
+  gcp_project TEXT,
+  gcp_location TEXT,
+  is_default BOOLEAN NOT NULL DEFAULT FALSE,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ws_messaging_bridges (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  name TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  bot_token_secret_id TEXT,
+  app_token_secret_id TEXT,
+  signing_secret_id TEXT,
+  app_id TEXT,
+  tenant_id TEXT,
+  allowed_channel_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  external_sender_policy TEXT NOT NULL DEFAULT 'deny',
+  created_by_user_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ws_kv_state (
+  namespace TEXT NOT NULL,
+  org_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (namespace, org_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS ws_audit_events (
   seq BIGSERIAL PRIMARY KEY,
   id TEXT NOT NULL UNIQUE,
@@ -166,6 +265,24 @@ CREATE TABLE IF NOT EXISTS ws_audit_events (
   event_hash TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_ws_users_org_email ON ws_users (org_id, lower(email));
+CREATE INDEX IF NOT EXISTS idx_ws_groups_org ON ws_groups (org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ws_sessions_user ON ws_sessions (user_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_ws_sessions_expires ON ws_sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_ws_bots_org ON ws_bots (org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ws_bot_shares_bot ON ws_bot_shares (org_id, bot_id);
+CREATE INDEX IF NOT EXISTS idx_ws_channels_org ON ws_channels (org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ws_messages_channel_time ON ws_messages (org_id, channel_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_approvals_org_status ON ws_pending_approvals (org_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_approvals_channel ON ws_pending_approvals (org_id, channel_id, status);
+CREATE INDEX IF NOT EXISTS idx_ws_memories_org ON ws_memories (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_checkpoints_org ON ws_checkpoints (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_routines_org ON ws_routines (org_id, enabled, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_ws_audit_org_seq ON ws_audit_events (org_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_audit_org_channel ON ws_audit_events (org_id, channel_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_audit_org_actor ON ws_audit_events (org_id, actor_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_audit_org_bot ON ws_audit_events (org_id, bot_id, seq DESC);
 `;
 
 /** @deprecated Use `WORKFORCE_POSTGRES_SCHEMA`. */

@@ -97,13 +97,27 @@ export class ComputerSupervisor {
     return this.computers.get(this.key(orgId, botId, scopeKey));
   }
 
+  private static readonly CONTROL_LEASE_MS = 30 * 60_000;
+
+  private expireStaleControlLock(record: BotComputerRecord, nowMs = Date.now()): void {
+    if (record.controlledByUserId && record.controlTakenAt) {
+      const takenMs = Date.parse(record.controlTakenAt);
+      if (Number.isFinite(takenMs) && nowMs - takenMs >= ComputerSupervisor.CONTROL_LEASE_MS) {
+        record.controlledByUserId = undefined;
+        record.controlTakenAt = undefined;
+      }
+    }
+  }
+
   /**
    * Single-holder "Take Control" handover lock.
    * While a human holds control (e.g., solving MFA or CAPTCHA), bot actions are refused.
+   * Locks auto-expire after 30 minutes so disconnected users never permanently stall a shared computer.
    */
   takeControl(orgId: string, botId: string, scopeKey: string, userId: string): BotComputerRecord {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
     if (!entry) throw new Error('COMPUTER_NOT_FOUND');
+    this.expireStaleControlLock(entry.record);
     if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId) {
       throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
     }
@@ -113,10 +127,17 @@ export class ComputerSupervisor {
     return entry.record;
   }
 
-  releaseControl(orgId: string, botId: string, scopeKey: string, userId: string): BotComputerRecord {
+  releaseControl(
+    orgId: string,
+    botId: string,
+    scopeKey: string,
+    userId: string,
+    options?: { forceAdmin?: boolean },
+  ): BotComputerRecord {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
     if (!entry) throw new Error('COMPUTER_NOT_FOUND');
-    if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId) {
+    this.expireStaleControlLock(entry.record);
+    if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId && !options?.forceAdmin) {
       throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
     }
     entry.record.controlledByUserId = undefined;
@@ -128,6 +149,7 @@ export class ComputerSupervisor {
   assertBotMayAct(orgId: string, botId: string, scopeKey: string): void {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
     if (!entry) throw new Error('COMPUTER_NOT_FOUND');
+    this.expireStaleControlLock(entry.record);
     if (entry.record.status !== 'running') throw new Error(`COMPUTER_NOT_RUNNING:${entry.record.status}`);
     if (entry.record.controlledByUserId) {
       throw new Error(`HUMAN_IN_CONTROL:${entry.record.controlledByUserId}`);

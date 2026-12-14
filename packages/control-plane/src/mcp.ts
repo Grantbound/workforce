@@ -579,39 +579,51 @@ export async function executeWorkforceMcpTool(
     throw new Error('MCP_UNAUTHENTICATED: Authenticated session required.');
   }
   const sessionUser = context?.actorUser;
-  const isAdmin = !sessionUser || sessionUser.roles.includes('admin');
+  const isAdmin = !sessionUser || engine.kernel.isOrgAdmin(sessionUser);
+  const canReadOrgAudit = !sessionUser || engine.kernel.canReadOrgAudit(sessionUser);
 
   switch (name) {
     case 'workforce_status': {
       const users = engine.store.listUsers(engine.orgId);
+      const sharesByBot = engine.store.listBotSharesByBotMap(engine.orgId);
       const bots = sessionUser
-        ? engine.store.listBots(engine.orgId).filter((b) => engine.store.canUserAccessBot(sessionUser, b))
+        ? engine.store.listBots(engine.orgId).filter((b) => engine.store.canUserAccessBot(sessionUser, b, sharesByBot.get(b.id) ?? []))
         : engine.store.listBots(engine.orgId);
+      const myChIds = sessionUser
+        ? new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id))
+        : undefined;
       const pendingApprovals = engine.store
         .listPendingApprovals(engine.orgId, 'pending')
         .filter((ap) => !sessionUser || engine.canUserApprove(sessionUser, ap));
+      const activeRuns =
+        !sessionUser || isAdmin
+          ? engine.listActiveRuns()
+          : engine.listActiveRuns().filter((r) => myChIds?.has(r.channelId));
       return {
         orgId: engine.orgId,
         usersCount: users.length,
         botsCount: bots.length,
         pendingApprovalsCount: pendingApprovals.length,
-        activeRuns: engine.listActiveRuns(),
-        auditChain: engine.store.verifyAuditChain(engine.orgId),
+        activeRuns,
+        auditChain: canReadOrgAudit ? engine.store.getAuditChainSummary(engine.orgId) : { valid: true, checked: 0 },
         models: engine.modelRouter.listEndpoints(),
       };
     }
 
-    case 'workforce_list_users':
-      return { users: engine.store.listUsers(engine.orgId) };
+    case 'workforce_list_users': {
+      const users = engine.store.listUsers(engine.orgId);
+      if (isAdmin || canReadOrgAudit) return { users };
+      return { users: users.map((u) => (u.id === sessionUser?.id ? u : { ...u, email: '' })) };
+    }
 
     case 'workforce_add_user': {
       await assertAdminMcp(engine, context, 'cp.admin.users');
-      const role = args.role === 'admin' ? 'admin' : 'member';
+      const role = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : 'member';
       const user = engine.createUser({
         displayName: String(args.displayName),
         email: String(args.email),
-        roles: role === 'admin' ? ['admin', 'member'] : ['member'],
-        groups: role === 'admin' ? ['all-employees', 'approvers'] : ['all-employees'],
+        roles: role === 'admin' ? ['admin', 'member'] : [role],
+        groups: role === 'admin' || role === 'owner' ? ['all-employees', 'approvers'] : ['all-employees'],
       });
       return { user };
     }
@@ -622,11 +634,11 @@ export async function executeWorkforceMcpTool(
       const existing = engine.store.getUser(uid, engine.orgId);
       if (!existing) throw new Error(`USER_NOT_FOUND: ${uid}`);
       const roles =
-        args.role === 'admin'
-          ? ['admin', 'member']
-          : args.role === 'member'
-            ? ['member']
-            : existing.roles;
+        typeof args.role === 'string' && args.role.trim()
+          ? args.role.trim() === 'admin'
+            ? ['admin', 'member']
+            : [args.role.trim()]
+          : existing.roles;
       const updated = {
         ...existing,
         displayName: args.displayName !== undefined ? String(args.displayName) : existing.displayName,
@@ -636,8 +648,7 @@ export async function executeWorkforceMcpTool(
       };
       engine.store.upsertUser(updated);
       if (!updated.active) {
-        engine.connectors.revokeAllUserConnections(updated.id);
-        engine.store.deleteSessionsForUser(updated.id);
+        await engine.offboardUser(sessionUser?.id ?? 'mcp_admin', updated.id);
       }
       return { user: updated };
     }
@@ -651,7 +662,7 @@ export async function executeWorkforceMcpTool(
       const ownerUserId = resolveActorUserId(engine, context, args.ownerUserId);
       const bot = engine.createBot({
         name: String(args.name),
-        kind: 'specialist',
+        kind: isAdmin ? ((args.kind as 'personal' | 'specialist') ?? 'specialist') : 'personal',
         ownerUserId,
         rolePrompt:
           typeof args.rolePrompt === 'string' && args.rolePrompt.trim()
@@ -1035,11 +1046,18 @@ export async function executeWorkforceMcpTool(
       const all = engine.store.listMemories(engine.orgId);
       if (!sessionUser) return { memories: all };
       const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+      const sharesByBot = engine.store.listBotSharesByBotMap(engine.orgId);
+      const visibleBotIds = new Set(
+        engine.store
+          .listBots(engine.orgId)
+          .filter((b) => engine.store.canUserAccessBot(sessionUser, b, sharesByBot.get(b.id) ?? []))
+          .map((b) => b.id),
+      );
       return {
         memories: all.filter((m) => {
           if (m.scope === 'personal') return m.ownerUserId === sessionUser.id;
-          if (m.scope === 'channel') return Boolean(m.channelId && myChIds.has(m.channelId));
-          return true;
+          if (m.scope === 'channel') return isAdmin || Boolean(m.channelId && myChIds.has(m.channelId));
+          return isAdmin || visibleBotIds.has(m.botId);
         }),
       };
     }
@@ -1054,7 +1072,7 @@ export async function executeWorkforceMcpTool(
     case 'workforce_policy_matrix': {
       const bots = engine.store
         .listBots(engine.orgId)
-        .filter((b) => !sessionUser || engine.store.canUserAccessBot(sessionUser, b));
+        .filter((b) => !sessionUser || canReadOrgAudit || engine.store.canUserAccessBot(sessionUser, b));
       return { policyMatrix: engine.kernel.getPolicyMatrix(bots) };
     }
 
@@ -1062,7 +1080,7 @@ export async function executeWorkforceMcpTool(
       const bot = engine.store.getBot(String(args.botId), engine.orgId);
       const actor = engine.store.getUser(resolveActorUserId(engine, context, args.actorUserId), engine.orgId);
       if (!bot || !actor) throw new Error('BOT_OR_USER_NOT_FOUND');
-      if (sessionUser && !engine.store.canUserAccessBot(sessionUser, bot)) {
+      if (sessionUser && !canReadOrgAudit && !engine.store.canUserAccessBot(sessionUser, bot)) {
         throw new Error('BOT_ACCESS_DENIED');
       }
       const simulation = await engine.kernel.simulatePolicy({
@@ -1078,16 +1096,18 @@ export async function executeWorkforceMcpTool(
     case 'workforce_list_audit_events': {
       const limit = typeof args.limit === 'number' ? args.limit : 100;
       const all = engine.store.listAuditEvents(engine.orgId, limit);
-      if (!sessionUser || isAdmin) return { events: all };
+      if (!sessionUser || canReadOrgAudit) return { events: all };
       const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
       return { events: all.filter((ev) => ev.actorId === sessionUser.id || (ev.channelId && myChIds.has(ev.channelId))) };
     }
 
-    case 'workforce_verify_audit_chain':
+    case 'workforce_verify_audit_chain': {
+      await assertAdminMcp(engine, context, 'cp.audit.read');
       return engine.store.verifyAuditChain(engine.orgId);
+    }
 
     case 'workforce_export_audit_csv': {
-      await assertAdminMcp(engine, context, 'cp.admin.audit_export');
+      await assertAdminMcp(engine, context, 'cp.audit.export');
       const limit = typeof args.limit === 'number' ? args.limit : 500;
       return { csv: exportAuditCsv(engine.store.listAuditEvents(engine.orgId, limit)) };
     }
@@ -1101,11 +1121,19 @@ export async function executeWorkforceMcpTool(
       const all = engine.supervisor.listSnapshots(engine.orgId);
       if (!sessionUser || isAdmin) return { computers: all };
       const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+      const sharesByBot = engine.store.listBotSharesByBotMap(engine.orgId);
+      const visibleBotIds = new Set(
+        engine.store
+          .listBots(engine.orgId)
+          .filter((b) => engine.store.canUserAccessBot(sessionUser, b, sharesByBot.get(b.id) ?? []))
+          .map((b) => b.id),
+      );
       return {
         computers: all.filter(
           (c) =>
-            c.scopeKey === `user_${sessionUser.id}` ||
-            (c.scopeKey.startsWith('channel_') && myChIds.has(c.scopeKey.slice('channel_'.length))),
+            visibleBotIds.has(c.botId) &&
+            (c.scopeKey === `user_${sessionUser.id}` ||
+              (c.scopeKey.startsWith('channel_') && myChIds.has(c.scopeKey.slice('channel_'.length)))),
         ),
       };
     }
@@ -1170,6 +1198,27 @@ export async function executeWorkforceMcpTool(
   }
 }
 
+const ADMIN_ONLY_MCP_TOOLS = new Set([
+  'workforce_add_user',
+  'workforce_update_user',
+  'workforce_provision_setup_architect',
+  'workforce_pause_all_bots',
+  'workforce_resume_all_bots',
+  'workforce_register_mcp_server',
+  'workforce_approve_access_request',
+  'workforce_set_vault_secret',
+  'workforce_list_vault_secrets',
+  'workforce_configure_model',
+  'workforce_set_default_model',
+  'workforce_remove_model',
+  'workforce_configure_idp',
+  'workforce_export_encrypted_backup',
+  'workforce_list_bridges',
+  'workforce_configure_bridge',
+  'workforce_update_bridge',
+  'workforce_remove_bridge',
+]);
+
 export async function handleMcpJsonRpc(
   engine: WorkforceEngine,
   req: JsonRpcRequest,
@@ -1192,8 +1241,14 @@ export async function handleMcpJsonRpc(
         return null;
       case 'ping':
         return { jsonrpc: '2.0', id, result: {} };
-      case 'tools/list':
-        return { jsonrpc: '2.0', id, result: { tools: WORKFORCE_MCP_TOOLS } };
+      case 'tools/list': {
+        const caller = context?.actorUser;
+        const callerIsAdmin = !caller || engine.kernel.isOrgAdmin(caller);
+        const tools = callerIsAdmin
+          ? WORKFORCE_MCP_TOOLS
+          : WORKFORCE_MCP_TOOLS.filter((t) => !ADMIN_ONLY_MCP_TOOLS.has(t.name));
+        return { jsonrpc: '2.0', id, result: { tools } };
+      }
       case 'tools/call': {
         const params = req.params ?? {};
         const toolName = String(params.name ?? '');

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import './styles.css';
 import { MarkdownText } from './MarkdownText';
 import { ModelProviderForm, SetupWizard, type ProviderDraft } from './SetupWizard';
 import { usePwa } from './usePwa';
+import type { GroupView, RoleDefinitionView } from './components/TeamsAndAccessView';
 import {
   cleanDirectChannelName,
   formatApprovalFields,
@@ -16,6 +17,13 @@ import {
   formatWebAccess,
   getCapabilityMeta,
 } from './friendly';
+
+const TeamsAndAccessView = lazy(() =>
+  import('./components/TeamsAndAccessView').then((m) => ({ default: m.TeamsAndAccessView })),
+);
+const AuditAndSpendView = lazy(() =>
+  import('./components/AuditAndSpendView').then((m) => ({ default: m.AuditAndSpendView })),
+);
 
 interface User {
   id: string;
@@ -49,7 +57,8 @@ interface BotShare {
   createdAt: string;
 }
 interface ChannelPermissions {
-  approvalPolicy: 'any_member' | 'admins_only' | 'actor_only';
+  approvalPolicy: 'any_member' | 'admins_only' | 'actor_only' | 'group_only';
+  approverGroupId?: string;
   allowedCapabilities?: string[];
   allowBotHandoffs: boolean;
   memoryScope: 'channel' | 'none';
@@ -90,6 +99,7 @@ interface Approval {
 interface Memory {
   id: string;
   scope: string;
+  ownerUserId?: string;
   botId: string;
   content: string;
   status: string;
@@ -297,7 +307,16 @@ interface MessagingBridgeSnapshot {
 interface WorkspaceState {
   orgId: string;
   activeUser?: User;
+  permissions?: {
+    isAdmin: boolean;
+    isSecurityAdmin: boolean;
+    canReadOrgAudit: boolean;
+    canManageGroups: boolean;
+    canWriteWorkspace: boolean;
+  };
+  roleDefinitions?: RoleDefinitionView[];
   users: User[];
+  groups?: GroupView[];
   bots: Bot[];
   shares?: BotShare[];
   channels: Channel[];
@@ -580,7 +599,8 @@ export function App() {
   const [chanDesc, setChanDesc] = useState('');
   const [chanMemberIds, setChanMemberIds] = useState<string[]>([]);
   const [chanBotIds, setChanBotIds] = useState<string[]>([]);
-  const [chanApprovalPolicy, setChanApprovalPolicy] = useState<'any_member' | 'admins_only' | 'actor_only'>('any_member');
+  const [chanApprovalPolicy, setChanApprovalPolicy] = useState<'any_member' | 'admins_only' | 'actor_only' | 'group_only'>('any_member');
+  const [chanApproverGroupId, setChanApproverGroupId] = useState('');
   const [chanMemoryScope, setChanMemoryScope] = useState<'channel' | 'none'>('channel');
   const [chanAllowHandoffs, setChanAllowHandoffs] = useState(true);
   const [chanRequireWriteApproval, setChanRequireWriteApproval] = useState(false);
@@ -615,7 +635,7 @@ export function App() {
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
-  const [newUserRole, setNewUserRole] = useState<'member' | 'admin'>('member');
+  const [newUserRole, setNewUserRole] = useState<string>('member');
 
   // Session Auth state (HttpOnly signed cookie — no insecure user-switcher dropdown)
   const [authChecked, setAuthChecked] = useState(false);
@@ -1030,6 +1050,7 @@ export function App() {
     setChanMemberIds(state.users.filter((u) => u.active).map((u) => u.id));
     setChanBotIds(state.bots.map((b) => b.id));
     setChanApprovalPolicy('any_member');
+    setChanApproverGroupId(state.groups?.[0]?.slug ?? '');
     setChanMemoryScope('channel');
     setChanAllowHandoffs(true);
     setChanRequireWriteApproval(false);
@@ -1044,6 +1065,7 @@ export function App() {
     setChanMemberIds([...ch.memberUserIds]);
     setChanBotIds([...ch.botIds]);
     setChanApprovalPolicy(ch.permissions?.approvalPolicy ?? 'any_member');
+    setChanApproverGroupId(ch.permissions?.approverGroupId ?? state?.groups?.[0]?.slug ?? '');
     setChanMemoryScope(ch.permissions?.memoryScope ?? 'channel');
     setChanAllowHandoffs(ch.permissions?.allowBotHandoffs !== false);
     setChanRequireWriteApproval(Boolean(ch.permissions?.requireApprovalForAllWrites));
@@ -1062,6 +1084,7 @@ export function App() {
       const cleanName = chanName.trim().startsWith('#') ? chanName.trim() : `#${chanName.trim()}`;
       const permissions: ChannelPermissions = {
         approvalPolicy: chanApprovalPolicy,
+        approverGroupId: chanApprovalPolicy === 'group_only' ? (chanApproverGroupId.trim() || undefined) : undefined,
         memoryScope: chanMemoryScope,
         allowBotHandoffs: chanAllowHandoffs,
         requireApprovalForAllWrites: chanRequireWriteApproval,
@@ -1344,8 +1367,11 @@ export function App() {
           displayName: newUserName.trim(),
           email: newUserEmail.trim(),
           password: newUserPassword || undefined,
-          roles: newUserRole === 'admin' ? ['admin', 'member'] : ['member'],
-          groups: newUserRole === 'admin' ? ['all-employees', 'approvers'] : ['all-employees'],
+          roles: newUserRole === 'admin' || newUserRole === 'owner' ? [newUserRole, 'member'] : [newUserRole],
+          groups:
+            newUserRole === 'admin' || newUserRole === 'owner' || newUserRole === 'security_admin'
+              ? ['all-employees', 'approvers']
+              : ['all-employees'],
         }),
       });
       if (res.ok) {
@@ -1354,6 +1380,7 @@ export function App() {
         setNewUserName('');
         setNewUserEmail('');
         setNewUserPassword('');
+        setNewUserRole('member');
         await refreshState(userId);
         notify(`Added ${user.displayName} to your team.`);
       } else {
@@ -1377,7 +1404,8 @@ export function App() {
         await refreshState(userId);
         notify(successMsg);
       } else {
-        notify('Could not update team member.');
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(err.detail ?? 'Could not update team member.');
       }
     } finally {
       setBusy(false);
@@ -1386,12 +1414,15 @@ export function App() {
 
   async function handleSavePreferences(e: React.FormEvent) {
     e.preventDefault();
-    if (!userId || !prefName.trim() || !prefEmail.trim()) return;
-    await updateUser(
-      userId,
-      { displayName: prefName.trim(), email: prefEmail.trim() },
-      'Saved your profile preferences.',
+    if (!userId || !prefName.trim()) return;
+    const isAdminNow = Boolean(
+      state?.permissions?.isAdmin ?? (state?.activeUser?.roles.includes('admin') || state?.activeUser?.roles.includes('owner')),
     );
+    const patch: { displayName?: string; email?: string } = { displayName: prefName.trim() };
+    if (isAdminNow && prefEmail.trim()) {
+      patch.email = prefEmail.trim();
+    }
+    await updateUser(userId, patch, 'Saved your profile preferences.');
   }
 
   async function toggleConnectorConnection(c: ConnectorItem) {
@@ -1420,11 +1451,15 @@ export function App() {
   }
 
   async function toggleBotConnectorGrant(botId: string, connectorId: string, currentlyGranted: boolean) {
-    await fetch('/api/v1/orgs/default/connectors/grant', {
+    const res = await fetch('/api/v1/orgs/default/connectors/grant', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ botId, connectorId, granted: !currentlyGranted }),
     });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(err.detail ?? 'Could not update connector access.');
+    }
     await refreshState(userId);
   }
 
@@ -1455,7 +1490,7 @@ export function App() {
           await fetch('/api/v1/orgs/default/connectors/connect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ userId, connectorId: `mcp_${slugId}`, grantAllBots: mcpGrantAll }),
+            body: JSON.stringify({ userId, connectorId: `mcp:${slugId}`, grantAllBots: mcpGrantAll }),
           });
         }
         setAddMcpOpen(false);
@@ -1723,6 +1758,21 @@ export function App() {
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
 
+    let stateDebounce: ReturnType<typeof setTimeout> | undefined;
+    const pendingMsgChannels = new Set<string>();
+    const scheduleRefresh = (channelToRefresh?: string) => {
+      if (channelToRefresh) pendingMsgChannels.add(channelToRefresh);
+      if (stateDebounce) return;
+      stateDebounce = setTimeout(() => {
+        stateDebounce = undefined;
+        void refreshState(userIdRef.current);
+        for (const cid of pendingMsgChannels) {
+          void refreshMessages(cid);
+        }
+        pendingMsgChannels.clear();
+      }, 250);
+    };
+
     es.addEventListener('agui_event', (raw) => {
       try {
         const envelope = JSON.parse((raw as MessageEvent).data) as { payload?: { event?: AgUiWireEvent } };
@@ -1738,14 +1788,13 @@ export function App() {
       try {
         const envelope = JSON.parse((raw as MessageEvent).data) as { channelId?: string; type?: string };
         const evCid = envelope.channelId;
-        void refreshState(userIdRef.current);
-        if (evCid && evCid !== '*') {
-          void refreshMessages(evCid);
-        } else if (activeChannelIdRef.current) {
-          void refreshMessages(activeChannelIdRef.current);
-        }
+        const msgChannel =
+          evCid && evCid !== '*'
+            ? evCid
+            : activeChannelIdRef.current || undefined;
+        scheduleRefresh(msgChannel);
       } catch {
-        void refreshState(userIdRef.current);
+        scheduleRefresh();
       }
     };
 
@@ -1759,13 +1808,15 @@ export function App() {
       'computer_updated',
       'checkpoint_reverted',
       'memory_proposed',
+      'group_updated',
     ];
     for (const t of types) es.addEventListener(t, onWorkspaceEvent);
     return () => {
+      if (stateDebounce) clearTimeout(stateDebounce);
       es.close();
       setSseConnected(false);
     };
-  }, [pwa.isOnline]);
+  }, [pwa.isOnline, authenticated]);
 
   async function send(overrideText?: string) {
     const text = (overrideText ?? draft).trim();
@@ -2177,23 +2228,50 @@ export function App() {
     return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Loading workspace…</div>;
   }
 
-  const isAdmin = Boolean(state.activeUser?.roles.includes('admin'));
-  const canManageBot = (b: Bot | undefined | null) => Boolean(b && (isAdmin || b.ownerUserId === userId));
-  const canEditChannel = (ch: Channel | undefined | null) => Boolean(ch && (isAdmin || ch.createdByUserId === userId));
-  const manageableBots = state.bots.filter((b) => isAdmin || b.ownerUserId === userId);
+  const activeUser = state.activeUser ?? state.users[0]!;
+  const isAdmin = Boolean(
+    state.permissions?.isAdmin ?? (activeUser?.roles.includes('admin') || activeUser?.roles.includes('owner')),
+  );
+  const isSecurityAdmin = Boolean(
+    state.permissions?.isSecurityAdmin ?? (isAdmin || state.activeUser?.roles.includes('security_admin')),
+  );
+  const canReadOrgAudit = Boolean(
+    state.permissions?.canReadOrgAudit ?? (isSecurityAdmin || state.activeUser?.roles.includes('auditor')),
+  );
+  const canManageGroups = Boolean(
+    state.permissions?.canManageGroups ?? (isAdmin || state.activeUser?.roles.includes('team_admin')),
+  );
+  const canWriteWorkspace = Boolean(
+    state.permissions?.canWriteWorkspace ??
+      (!state.activeUser?.roles.every((r) => r === 'viewer' || r === 'auditor')),
+  );
+  const canManageBot = (b: Bot | undefined | null) => Boolean(b && (isAdmin || (canWriteWorkspace && b.ownerUserId === userId)));
+  const canEditChannel = (ch: Channel | undefined | null) =>
+    Boolean(ch && (isAdmin || (canWriteWorkspace && ch.createdByUserId === userId)));
+  const manageableBots = state.bots.filter((b) => canManageBot(b));
   const messages = activeChannelId ? messagesByChannel[activeChannelId] ?? [] : [];
   const activeChannelRun = activeChannelId ? liveRunsByChannel[activeChannelId] : undefined;
   const isChannelSending = Boolean(activeChannelId && (sendingChannels[activeChannelId] || activeChannelRun));
   const groupChannels = state.channels.filter((ch) => ch.kind === 'group_multi_bot');
   const botById = new Map(state.bots.map((b) => [b.id, b]));
   const channelById = new Map(state.channels.map((c) => [c.id, c]));
+  const userById = new Map(state.users.map((u) => [u.id, u]));
   const canApproveItem = (ap: Approval): { ok: boolean; reason?: string } => {
     const ch = channelById.get(ap.channelId);
-    if (ch?.permissions?.approvalPolicy === 'admins_only' && !isAdmin) {
-      return { ok: false, reason: 'Waiting for a workspace admin to approve this channel action.' };
+    if (ch?.permissions?.approvalPolicy === 'admins_only' && !isSecurityAdmin) {
+      return { ok: false, reason: 'Waiting for a workspace or security admin to approve this channel action.' };
     }
     if (ch?.permissions?.approvalPolicy === 'actor_only' && ap.actorUserId !== userId) {
       return { ok: false, reason: 'Only the person who requested this action can approve it.' };
+    }
+    if (ch?.permissions?.approvalPolicy === 'group_only' && !ap.actionToken) {
+      return {
+        ok: false,
+        reason: `Waiting for a member of @${ch.permissions.approverGroupId ?? 'approvers'} to approve this action.`,
+      };
+    }
+    if (ap.status === 'pending' && !ap.actionToken) {
+      return { ok: false, reason: 'You do not have approval authority for this request.' };
     }
     return { ok: true };
   };
@@ -2864,10 +2942,20 @@ export function App() {
                     <>
                       <div className="helper-banner">
                         {activeComputer.controlledByUserId ? (
-                          <>
-                            <strong>You&apos;re in control.</strong> The coworker is paused while you use its screen. Click{' '}
-                            <strong>Hand Back Control</strong> when you&apos;re done.
-                          </>
+                          activeComputer.controlledByUserId === userId ? (
+                            <>
+                              <strong>You&apos;re in control.</strong> The coworker is paused while you use its screen. Click{' '}
+                              <strong>Hand Back Control</strong> when you&apos;re done.
+                            </>
+                          ) : (
+                            <>
+                              <strong>
+                                {userById.get(activeComputer.controlledByUserId)?.displayName ?? activeComputer.controlledByUserId} is in
+                                control.
+                              </strong>{' '}
+                              The coworker is paused until they release control{isSecurityAdmin ? ' (or an admin overrides).' : '.'}
+                            </>
+                          )
                         ) : (
                           <>
                             Watch what this coworker is doing in its private computer. Click <strong>Take Over Screen</strong>{' '}
@@ -3059,7 +3147,8 @@ export function App() {
               {!isAdmin && <span className="pill pill-slate">Personal Connections</span>}
             </div>
 
-            {/* Messaging Channels: Slack & Microsoft Teams */}
+            {/* Messaging Channels: Slack & Microsoft Teams (Admin-managed) */}
+            {isAdmin && (
             <section className="panel">
               <div className="panel-head">
                 <div>
@@ -3192,6 +3281,7 @@ export function App() {
                 </div>
               )}
             </section>
+            )}
 
             {/* Connected Apps & MCP Servers */}
             <section className="panel">
@@ -3227,7 +3317,7 @@ export function App() {
                           <td>
                             <strong>{c.name}</strong>
                             <div style={{ fontSize: 11.5, color: '#6b7280' }}>
-                              {c.category === 'mcp_custom' ? 'Custom MCP Server' : c.category} · {c.tools.length}{' '}
+                              {c.category === 'custom_mcp' || c.category === 'mcp_custom' ? 'Custom MCP Server' : c.category} · {c.tools.length}{' '}
                               {c.tools.length === 1 ? 'tool' : 'tools'}
                             </div>
                           </td>
@@ -3243,7 +3333,7 @@ export function App() {
                               <div className="bot-grant-list">
                                 {state.bots.map((b) => {
                                   const st = c.accessByBot[b.id] ?? 'not_granted';
-                                  const granted = st === 'ready' || st === 'needs_user_auth';
+                                  const granted = st === 'ready' || st === 'not_connected';
                                   const editable = canManageBot(b);
                                   if (!editable) {
                                     return (
@@ -3550,14 +3640,18 @@ export function App() {
                           </td>
                           <td>
                             {m.status === 'pending_review' ? (
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                <button className="btn btn-primary btn-sm" onClick={() => void reviewMemory(m.id, 'approved')}>
-                                  Approve
-                                </button>
-                                <button className="btn btn-secondary btn-sm" onClick={() => void reviewMemory(m.id, 'paused')}>
-                                  Pause
-                                </button>
-                              </div>
+                              isSecurityAdmin || (m.scope === 'personal' && m.ownerUserId === userId) ? (
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  <button className="btn btn-primary btn-sm" onClick={() => void reviewMemory(m.id, 'approved')}>
+                                    Approve
+                                  </button>
+                                  <button className="btn btn-secondary btn-sm" onClick={() => void reviewMemory(m.id, 'paused')}>
+                                    Pause
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 11.5, color: '#64748b' }}>Awaiting admin/owner review</span>
+                              )
                             ) : (
                               <span style={{ fontSize: 11.5, color: '#64748b' }}>Reviewed</span>
                             )}
@@ -3577,15 +3671,15 @@ export function App() {
           <div className="page-scroll">
             <div className="page-header">
               <div>
-                <h1>{isAdmin ? 'Activity & Safety' : 'My Activity & Safety'}</h1>
+                <h1>{canReadOrgAudit ? 'Activity & Safety' : 'My Activity & Safety'}</h1>
                 <div className="pane-subtitle">
-                  {isAdmin
+                  {canReadOrgAudit
                     ? 'See what coworkers across your workspace are allowed to do, test safety rules, and review or undo recent actions.'
                     : 'Review your own activity, shared-channel actions, and safety rules for coworkers you can access.'}
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                {isAdmin ? (
+                {canReadOrgAudit ? (
                   <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">
                     Export Activity CSV
                   </a>
@@ -3597,10 +3691,10 @@ export function App() {
 
             <div className="kpi-grid">
               <div className="kpi-card">
-                <div className="kpi-label">{isAdmin ? 'Active Coworkers' : 'Your Coworkers'}</div>
+                <div className="kpi-label">{canReadOrgAudit ? 'Active Coworkers' : 'Your Coworkers'}</div>
                 <div className="kpi-value">{state.bots.filter((b) => !b.frozen).length}</div>
                 <div className="kpi-sub">
-                  of {state.bots.length} {isAdmin ? 'total in workspace' : 'accessible to you'}
+                  of {state.bots.length} {canReadOrgAudit ? 'total in workspace' : 'accessible to you'}
                 </div>
               </div>
               <div className="kpi-card">
@@ -3840,6 +3934,24 @@ export function App() {
                 </div>
               </section>
             </div>
+
+            <div style={{ marginTop: 18 }}>
+              <Suspense fallback={<div style={{ padding: 16, fontSize: 13, color: '#64748b' }}>Loading compliance &amp; spend explorer…</div>}>
+                <AuditAndSpendView
+                  orgId={state.orgId}
+                  users={state.users}
+                  bots={state.bots}
+                  shares={state.shares ?? []}
+                  connectors={state.connectors}
+                  usage={state.usage}
+                  checkpoints={state.checkpoints}
+                  canReadOrgAudit={canReadOrgAudit}
+                  auditChainSummary={state.auditChain}
+                  onRevertCheckpoint={revertCheckpoint}
+                  onNotify={notify}
+                />
+              </Suspense>
+            </div>
           </div>
         )}
 
@@ -3889,7 +4001,9 @@ export function App() {
                 <section className="panel">
                   <div className="panel-head">
                     <h2 className="panel-title">Your Profile</h2>
-                    <span className="pill pill-blue">{isAdmin ? 'Admin' : 'Member'}</span>
+                    <span className="pill pill-blue">
+                      {(activeUser.roles.find((r) => ['owner', 'admin', 'security_admin', 'auditor', 'team_admin', 'viewer'].includes(r)) ?? 'member').replace(/_/g, ' ')}
+                    </span>
                   </div>
                   <form className="modal-form" style={{ marginTop: 0 }} onSubmit={(e) => void handleSavePreferences(e)}>
                     <label className="field-label">
@@ -3902,11 +4016,12 @@ export function App() {
                       />
                     </label>
                     <label className="field-label">
-                      Email Address
+                      Email Address {!isAdmin && <span style={{ fontWeight: 400, color: '#6b7280' }}>(managed by workspace admin)</span>}
                       <input
                         className="field-input"
                         type="email"
                         required
+                        disabled={!isAdmin}
                         value={prefEmail}
                         onChange={(e) => setPrefEmail(e.target.value)}
                       />
@@ -3939,12 +4054,12 @@ export function App() {
                         />
                       </label>
                       <label className="field-label">
-                        New Password (6+ characters)
+                        New Password (8+ characters)
                         <input
                           className="field-input"
                           type="password"
                           required
-                          minLength={6}
+                          minLength={8}
                           autoComplete="new-password"
                           value={nextPassword}
                           onChange={(e) => setNextPassword(e.target.value)}
@@ -3952,7 +4067,7 @@ export function App() {
                       </label>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                      <button type="submit" className="btn btn-secondary btn-sm" disabled={busy || nextPassword.length < 6}>
+                      <button type="submit" className="btn btn-secondary btn-sm" disabled={busy || nextPassword.length < 8}>
                         Update Password
                       </button>
                     </div>
@@ -4014,8 +4129,8 @@ export function App() {
                       <h2 className="panel-title">{isAdmin ? 'Team Members & Access' : 'Team Directory'}</h2>
                       <div className="pane-subtitle">
                         {isAdmin
-                          ? 'Admins can manage team members, connect apps & AI models, and pause coworkers. Members can chat with coworkers and approve their own requests.'
-                          : 'View workspace members and their roles. Contact a workspace admin to add members or change permissions.'}
+                          ? 'Assign fine-grained workspace roles (Owner, Admin, Security Admin, Auditor, Team Admin, Member, Viewer) enforced by Grantbound policy.'
+                          : 'View workspace members, roles, and teams. Contact a workspace admin to add members or change permissions.'}
                       </div>
                     </div>
                     {isAdmin ? (
@@ -4033,13 +4148,16 @@ export function App() {
                           <th>Name</th>
                           <th>Email</th>
                           <th>Role</th>
+                          <th>Teams</th>
                           <th>Status</th>
                           {isAdmin && <th>Actions</th>}
                         </tr>
                       </thead>
                       <tbody>
                         {state.users.map((u) => {
-                          const uIsAdmin = u.roles.includes('admin');
+                          const roleOrder = ['owner', 'admin', 'security_admin', 'auditor', 'team_admin', 'viewer', 'member'];
+                          const primaryRole = roleOrder.find((r) => u.roles.includes(r)) ?? 'member';
+                          const isElevated = ['owner', 'admin', 'security_admin'].includes(primaryRole);
                           const isSelf = u.id === userId;
                           return (
                             <tr key={u.id}>
@@ -4051,31 +4169,50 @@ export function App() {
                                   </span>
                                 )}
                               </td>
-                              <td>{u.email}</td>
+                              <td>{u.email || <span style={{ color: '#9ca3af' }}>Hidden</span>}</td>
                               <td>
                                 {isAdmin ? (
                                   <select
                                     className="field-select"
                                     style={{ padding: '4px 8px', fontSize: 12 }}
-                                    value={uIsAdmin ? 'admin' : 'member'}
+                                    value={primaryRole}
                                     disabled={busy || isSelf}
                                     onChange={(e) => {
-                                      const nextRole = e.target.value === 'admin' ? ['admin', 'member'] : ['member'];
+                                      const picked = e.target.value;
+                                      const nextRoles = picked === 'owner' || picked === 'admin' ? [picked, 'member'] : [picked];
                                       void updateUser(
                                         u.id,
-                                        { roles: nextRole },
-                                        `Updated ${u.displayName}'s role to ${e.target.value === 'admin' ? 'Admin' : 'Member'}.`,
+                                        { roles: nextRoles },
+                                        `Updated ${u.displayName}'s role to ${picked.replace(/_/g, ' ')}.`,
                                       );
                                     }}
                                   >
+                                    <option value="owner">Owner</option>
                                     <option value="admin">Admin</option>
+                                    <option value="security_admin">Security Admin</option>
+                                    <option value="auditor">Auditor (Read-Only)</option>
+                                    <option value="team_admin">Team Admin</option>
                                     <option value="member">Member</option>
+                                    <option value="viewer">Viewer (Read-Only)</option>
                                   </select>
                                 ) : (
-                                  <span className={`pill ${uIsAdmin ? 'pill-blue' : 'pill-slate'}`}>
-                                    {uIsAdmin ? 'Admin' : 'Member'}
+                                  <span className={`pill ${isElevated ? 'pill-blue' : 'pill-slate'}`}>
+                                    {primaryRole.replace(/_/g, ' ')}
                                   </span>
                                 )}
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                  {(u.groups ?? []).length === 0 ? (
+                                    <span style={{ fontSize: 11.5, color: '#9ca3af' }}>—</span>
+                                  ) : (
+                                    u.groups.map((g) => (
+                                      <span key={g} className="pill pill-slate" style={{ fontSize: 11 }}>
+                                        @{g}
+                                      </span>
+                                    ))
+                                  )}
+                                </div>
                               </td>
                               <td>
                                 <span className={`pill ${u.active ? 'pill-green' : 'pill-red'}`}>
@@ -4111,6 +4248,25 @@ export function App() {
                     </table>
                   </div>
                 </section>
+
+                <Suspense fallback={<div className="panel" style={{ padding: 18, color: '#64748b' }}>Loading teams, role matrix, and effective permission inspector…</div>}>
+                  <TeamsAndAccessView
+                    activeUser={activeUser}
+                    users={state.users}
+                    groups={state.groups ?? []}
+                    bots={state.bots}
+                    channels={state.channels}
+                    shares={state.shares ?? []}
+                    roleDefinitions={state.roleDefinitions ?? []}
+                    isAdmin={isAdmin}
+                    canManageGroups={canManageGroups}
+                    canReadOrgAudit={canReadOrgAudit}
+                    onRefresh={async () => {
+                      if (userId) await refreshState(userId);
+                    }}
+                    onNotify={notify}
+                  />
+                </Suspense>
               </div>
             )}
 
@@ -4530,11 +4686,12 @@ export function App() {
                     <select
                       className="field-select"
                       value={chanApprovalPolicy}
-                      onChange={(e) => setChanApprovalPolicy(e.target.value as 'any_member' | 'admins_only' | 'actor_only')}
+                      onChange={(e) => setChanApprovalPolicy(e.target.value as 'any_member' | 'admins_only' | 'actor_only' | 'group_only')}
                     >
                       <option value="any_member">Any channel member</option>
-                      <option value="admins_only">Workspace admins only</option>
+                      <option value="admins_only">Workspace / security admins only</option>
                       <option value="actor_only">Only the person who asked</option>
+                      <option value="group_only">Designated approver team only</option>
                     </select>
                   </label>
                   <label className="field-label">
@@ -4549,6 +4706,32 @@ export function App() {
                     </select>
                   </label>
                 </div>
+
+                {chanApprovalPolicy === 'group_only' && (
+                  <label className="field-label">
+                    Approver Team
+                    {(state.groups ?? []).length > 0 ? (
+                      <select
+                        className="field-select"
+                        value={chanApproverGroupId}
+                        onChange={(e) => setChanApproverGroupId(e.target.value)}
+                      >
+                        {(state.groups ?? []).map((g) => (
+                          <option key={g.id} value={g.slug}>
+                            {g.name} (@{g.slug})
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        className="field-input"
+                        placeholder="e.g. engineering or ops-approvers"
+                        value={chanApproverGroupId}
+                        onChange={(e) => setChanApproverGroupId(e.target.value)}
+                      />
+                    )}
+                  </label>
+                )}
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
                   <input
@@ -5029,13 +5212,14 @@ export function App() {
                 />
               </label>
               <label className="field-label">
-                Initial Password (optional, 6+ characters)
+                Initial Password (required, 8+ characters)
                 <input
                   className="field-input"
                   type="password"
-                  minLength={6}
+                  required
+                  minLength={8}
                   autoComplete="new-password"
-                  placeholder="Leave blank to let them set it on first sign-in"
+                  placeholder="Minimum 8 characters"
                   value={newUserPassword}
                   onChange={(e) => setNewUserPassword(e.target.value)}
                 />
@@ -5045,17 +5229,22 @@ export function App() {
                 <select
                   className="field-select"
                   value={newUserRole}
-                  onChange={(e) => setNewUserRole(e.target.value as 'member' | 'admin')}
+                  onChange={(e) => setNewUserRole(e.target.value)}
                 >
-                  <option value="member">Member (chat &amp; approve own requests)</option>
+                  <option value="member">Member (chat, create personal coworkers, approve own requests)</option>
+                  <option value="team_admin">Team Admin (manage teams/groups &amp; share coworkers)</option>
+                  <option value="security_admin">Security Admin (policies, kill switches, approvals, audit)</option>
+                  <option value="auditor">Auditor (read-only org-wide audit logs &amp; SIEM exports)</option>
+                  <option value="viewer">Viewer (read-only access to assigned channels)</option>
                   <option value="admin">Admin (full workspace management)</option>
+                  <option value="owner">Owner (full workspace &amp; billing/ownership authority)</option>
                 </select>
               </label>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setCreateUserOpen(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>
+                <button type="submit" className="btn btn-primary" disabled={busy || newUserPassword.trim().length < 8}>
                   Add Team Member
                 </button>
               </div>

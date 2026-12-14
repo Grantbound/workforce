@@ -11,6 +11,161 @@ export type ChannelKind = 'direct' | 'shared_bot' | 'group_multi_bot';
 export type MemoryScope = 'personal' | 'channel' | 'org';
 export type MemoryStatus = 'pending_review' | 'approved' | 'paused' | 'expired';
 
+export type WorkforceRole =
+  | 'owner'
+  | 'admin'
+  | 'security_admin'
+  | 'auditor'
+  | 'team_admin'
+  | 'member'
+  | 'viewer';
+
+export interface RoleDefinition {
+  id: WorkforceRole;
+  label: string;
+  description: string;
+  scope: 'org' | 'team' | 'personal';
+  canManageUsers: boolean;
+  canManageGroups: boolean;
+  canManageSecurity: boolean;
+  canReadOrgAudit: boolean;
+  canWriteWorkspace: boolean;
+  canApproveAllChannels: boolean;
+}
+
+export const WORKFORCE_ROLE_DEFINITIONS: readonly RoleDefinition[] = [
+  {
+    id: 'owner',
+    label: 'Owner',
+    description: 'Full organization authority including billing, backups, kill switch, users, roles, and policies.',
+    scope: 'org',
+    canManageUsers: true,
+    canManageGroups: true,
+    canManageSecurity: true,
+    canReadOrgAudit: true,
+    canWriteWorkspace: true,
+    canApproveAllChannels: true,
+  },
+  {
+    id: 'admin',
+    label: 'Admin',
+    description: 'Workspace administrator managing teammates, teams, specialist coworkers, connectors, bridges, and policies.',
+    scope: 'org',
+    canManageUsers: true,
+    canManageGroups: true,
+    canManageSecurity: true,
+    canReadOrgAudit: true,
+    canWriteWorkspace: true,
+    canApproveAllChannels: true,
+  },
+  {
+    id: 'security_admin',
+    label: 'Security Admin',
+    description: 'Controls emergency kill switches, policy rules, approvals, DLP, secrets metadata, and SIEM audit exports.',
+    scope: 'org',
+    canManageUsers: false,
+    canManageGroups: false,
+    canManageSecurity: true,
+    canReadOrgAudit: true,
+    canWriteWorkspace: true,
+    canApproveAllChannels: true,
+  },
+  {
+    id: 'auditor',
+    label: 'Auditor',
+    description: 'Read-only compliance access across organization audit trails, hash-chain verification, SIEM exports, and effective permissions.',
+    scope: 'org',
+    canManageUsers: false,
+    canManageGroups: false,
+    canManageSecurity: false,
+    canReadOrgAudit: true,
+    canWriteWorkspace: false,
+    canApproveAllChannels: false,
+  },
+  {
+    id: 'team_admin',
+    label: 'Team Admin',
+    description: 'Manages assigned teams/groups, team channels, shared coworkers, and team approval workflows.',
+    scope: 'team',
+    canManageUsers: false,
+    canManageGroups: true,
+    canManageSecurity: false,
+    canReadOrgAudit: false,
+    canWriteWorkspace: true,
+    canApproveAllChannels: false,
+  },
+  {
+    id: 'member',
+    label: 'Member',
+    description: 'Creates personal coworkers, joins channels, runs routines, and approves actions within their channels.',
+    scope: 'personal',
+    canManageUsers: false,
+    canManageGroups: false,
+    canManageSecurity: false,
+    canReadOrgAudit: false,
+    canWriteWorkspace: true,
+    canApproveAllChannels: false,
+  },
+  {
+    id: 'viewer',
+    label: 'Viewer',
+    description: 'Read-only participant in assigned channels and shared coworkers. Cannot run mutating commands or create coworkers.',
+    scope: 'personal',
+    canManageUsers: false,
+    canManageGroups: false,
+    canManageSecurity: false,
+    canReadOrgAudit: false,
+    canWriteWorkspace: false,
+    canApproveAllChannels: false,
+  },
+] as const;
+
+export interface WorkforceGroup {
+  id: string;
+  orgId: string;
+  name: string;
+  slug: string;
+  description?: string;
+  memberUserIds: string[];
+  adminUserIds: string[];
+  createdByUserId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserSessionInfo {
+  tokenHashPrefix: string;
+  userId: string;
+  orgId: string;
+  createdAt: string;
+  expiresAt: string;
+  current?: boolean;
+}
+
+export interface EffectiveCapabilityDecision {
+  capability: string;
+  resource: string;
+  risk: string;
+  effect: 'allow' | 'prepare_confirm' | 'human_review' | 'denied';
+  reasonCode: string;
+  blockedByChannelCeiling: boolean;
+  guardrailEscalated: boolean;
+}
+
+export interface EffectivePermissionReport {
+  userId: string;
+  userRoles: string[];
+  userGroups: string[];
+  botId?: string;
+  channelId?: string;
+  guardrailArmed: boolean;
+  botAccess: { allowed: boolean; reason: string };
+  channelAccess: { allowed: boolean; reason: string };
+  canApproveInChannel: { allowed: boolean; reason: string };
+  controlPlane: Record<string, { allowed: boolean; reasonCode: string }>;
+  capabilities: EffectiveCapabilityDecision[];
+}
+
 export interface WorkforceUser {
   id: string;
   orgId: string;
@@ -51,12 +206,14 @@ export interface BotShare {
   createdAt: string;
 }
 
-export type ChannelApprovalPolicy = 'any_member' | 'admins_only' | 'actor_only';
+export type ChannelApprovalPolicy = 'any_member' | 'admins_only' | 'actor_only' | 'group_only';
 export type ChannelMemoryPolicy = 'channel' | 'none';
 
 export interface ChannelPermissions {
   /** Who is authorized to approve coworker actions in this channel */
   approvalPolicy: ChannelApprovalPolicy;
+  /** Optional group/team slug or ID authorized to approve actions in this channel (used with group_only or delegated routing) */
+  approverGroupId?: string;
   /** Optional channel-scoped capability ceiling; empty/omitted inherits each coworker's allowed capabilities */
   allowedCapabilities?: string[];
   /** Whether coworkers may hand off work to other coworkers (@mentions / bot.handoff) in this channel */
@@ -200,7 +357,9 @@ export interface WorkforceEvent {
     | 'computer_updated'
     | 'checkpoint_reverted'
     | 'audit_logged'
-    | 'agui_event';
+    | 'agui_event'
+    | 'user_revoked'
+    | 'group_updated';
   payload: Record<string, unknown>;
   at: string;
 }

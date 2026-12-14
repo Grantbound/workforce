@@ -1134,6 +1134,12 @@ async function main(): Promise<void> {
     });
 
     engine.routines.start(15_000);
+    const maintenanceTimer = setInterval(() => {
+      engine.supervisor.cullIdle(10 * 60_000);
+      engine.store.pruneExpiredSessions();
+    }, 5 * 60_000);
+    maintenanceTimer.unref();
+
     if (!process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
       engine.bridges.startAllSocketBridges();
     }
@@ -1152,6 +1158,25 @@ async function main(): Promise<void> {
         console.log(`First-run setup ready — open http://${host}:${port} to configure your admin account, AI model, and Setup Architect.`);
       }
     });
+
+    let shuttingDown = false;
+    const shutdown = (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`\nReceived ${signal} — shutting down Grantbound Workforce gracefully...`);
+      clearInterval(maintenanceTimer);
+      engine.routines.stop();
+      server.close(() => {
+        engine.close();
+        process.exit(0);
+      });
+      setTimeout(() => {
+        engine.close();
+        process.exit(0);
+      }, 8_000).unref();
+    };
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
     return;
   }
 

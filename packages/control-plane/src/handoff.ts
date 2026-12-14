@@ -89,12 +89,15 @@ export async function executeTypedBotHandoff(
   const actor = engine.store.getUser(req.actorUserId, engine.orgId);
   const fromBot = engine.store.getBot(req.fromBotId, engine.orgId);
   const targetBot = engine.store.getBot(req.targetBotId, engine.orgId);
+  const botsInChannel =
+    channel.botIds.includes(req.fromBotId) && channel.botIds.includes(req.targetBotId);
   if (
     !actor ||
     !actor.active ||
     !channel.memberUserIds.includes(actor.id) ||
     !fromBot ||
     !targetBot ||
+    !botsInChannel ||
     !engine.store.canUserAccessBot(actor, fromBot) ||
     !engine.store.canUserAccessBot(actor, targetBot)
   ) {
@@ -108,7 +111,7 @@ export async function executeTypedBotHandoff(
       guardrailTriggered: inheritedGuardrail,
       capability: 'bot.handoff',
       decision: 'denied',
-      summary: `Refused bot.handoff: target bot unavailable or not visible to actor`,
+      summary: `Refused bot.handoff: target bot unavailable, not in channel, or not visible to actor`,
     });
     return { allowed: false, reason: 'HANDOFF_TARGET_UNAVAILABLE', inheritedGuardrail };
   }

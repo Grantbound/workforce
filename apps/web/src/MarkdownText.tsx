@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 
 function isSafeHref(href: string): boolean {
   const trimmed = href.trim().toLowerCase();
@@ -57,7 +57,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-export function MarkdownText(props: { content: string }) {
+function MarkdownTextInner(props: { content: string }) {
   const lines = props.content.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -241,3 +241,5 @@ export function MarkdownText(props: { content: string }) {
 
   return <div className="md-root">{blocks}</div>;
 }
+
+export const MarkdownText = memo(MarkdownTextInner);
