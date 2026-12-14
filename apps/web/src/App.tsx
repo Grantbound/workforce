@@ -1,9 +1,10 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import './styles.css';
 import { MarkdownText } from './MarkdownText';
 import { ModelProviderForm, SetupWizard, type ProviderDraft } from './SetupWizard';
 import { usePwa } from './usePwa';
-import type { GroupView, RoleDefinitionView } from './components/TeamsAndAccessView';
+import { AuditAndSpendView } from './components/AuditAndSpendView';
+import { TeamsAndAccessView, type GroupView, type RoleDefinitionView } from './components/TeamsAndAccessView';
 import {
   cleanDirectChannelName,
   formatApprovalFields,
@@ -17,13 +18,6 @@ import {
   formatWebAccess,
   getCapabilityMeta,
 } from './friendly';
-
-const TeamsAndAccessView = lazy(() =>
-  import('./components/TeamsAndAccessView').then((m) => ({ default: m.TeamsAndAccessView })),
-);
-const AuditAndSpendView = lazy(() =>
-  import('./components/AuditAndSpendView').then((m) => ({ default: m.AuditAndSpendView })),
-);
 
 interface User {
   id: string;
@@ -4261,6 +4255,10 @@ export function App() {
                     isAdmin={isAdmin}
                     canManageGroups={canManageGroups}
                     canReadOrgAudit={canReadOrgAudit}
+                    onEditBot={(botId) => {
+                      const found = state.bots.find((b) => b.id === botId);
+                      if (found) openEditBotModal(found);
+                    }}
                     onRefresh={async () => {
                       if (userId) await refreshState(userId);
                     }}
