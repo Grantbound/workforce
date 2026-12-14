@@ -68,6 +68,9 @@ interface SimpleBot {
   name: string;
   kind: 'personal' | 'specialist';
   ownerUserId: string;
+  allowedCapabilities?: string[];
+  egressPolicy?: string;
+  dailyBudgetUsd?: number;
 }
 
 interface SimpleChannel {
@@ -94,6 +97,7 @@ interface Props {
   isAdmin: boolean;
   canManageGroups: boolean;
   canReadOrgAudit: boolean;
+  onEditBot?: (botId: string) => void;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -110,6 +114,7 @@ export function TeamsAndAccessView(props: Props) {
     isAdmin,
     canManageGroups,
     canReadOrgAudit,
+    onEditBot,
     onRefresh,
     onNotify,
   } = props;
@@ -303,6 +308,106 @@ export function TeamsAndAccessView(props: Props) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      {/* 0. Coworker Permissions & Sharing */}
+      <div className="panel-card">
+        <div className="panel-title-row">
+          <div>
+            <h3>Coworker Permissions &amp; Sharing</h3>
+            <p className="panel-desc">
+              Configure what actions each AI coworker is allowed to take, which websites it can visit, its daily budget, and which teammates or teams can access it.
+            </p>
+          </div>
+          <span className="pill">{bots.length} coworkers</span>
+        </div>
+
+        <div className="table-scroll" style={{ marginTop: 10 }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Coworker</th>
+                <th>Allowed Actions</th>
+                <th>Web Access &amp; Budget</th>
+                <th>Shared With</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {bots.map((b) => {
+                const botShares = shares.filter((s) => s.botId === b.id);
+                const caps = b.allowedCapabilities ?? [];
+                const canEdit = Boolean(onEditBot) && (isAdmin || b.ownerUserId === activeUser.id);
+                return (
+                  <tr key={b.id}>
+                    <td>
+                      <strong>{b.name}</strong>
+                      <div style={{ fontSize: 11.5, color: '#64748b' }}>
+                        {b.kind === 'specialist' ? 'Shared Specialist' : 'Personal'}
+                      </div>
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {caps.slice(0, 4).map((c) => (
+                          <span key={c} className="pill" style={{ fontSize: 10.5 }}>
+                            {getCapabilityMeta(c).shortLabel}
+                          </span>
+                        ))}
+                        {caps.length > 4 && (
+                          <span className="pill pill-blue" style={{ fontSize: 10.5 }}>
+                            +{caps.length - 4} more
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <div style={{ fontSize: 12 }}>
+                        {b.egressPolicy === 'deny_all'
+                          ? 'No internet'
+                          : b.egressPolicy === 'internal_only'
+                            ? 'Internal only'
+                            : 'Allowlist only'}
+                      </div>
+                      <div style={{ fontSize: 11, color: '#64748b' }}>
+                        ${(b.dailyBudgetUsd ?? 5).toFixed(2)}/day cap
+                      </div>
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {botShares.length === 0 ? (
+                          <span className="pill" style={{ fontSize: 10.5 }}>Private</span>
+                        ) : (
+                          botShares.map((s) => (
+                            <span key={s.id} className="pill pill-blue" style={{ fontSize: 10.5 }}>
+                              {s.targetType === 'org'
+                                ? 'Everyone'
+                                : s.targetType === 'group'
+                                  ? `@${s.targetId}`
+                                  : userById.get(s.targetId)?.displayName ?? s.targetId}
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      {canEdit ? (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => onEditBot?.(b.id)}
+                        >
+                          Edit Permissions
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: 11.5, color: '#9ca3af' }}>Owner / Admin</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       {/* 1. Teams & Groups Management */}
       <div className="panel-card">
         <div className="panel-title-row">
@@ -357,7 +462,7 @@ export function TeamsAndAccessView(props: Props) {
                       </button>
                     )}
                     {isAdmin && g.slug !== 'all-employees' && (
-                      <button type="button" className="btn-ghost btn-sm" onClick={() => void handleDeleteGroup(g)}>
+                      <button type="button" className="btn-danger-outline btn-sm" onClick={() => void handleDeleteGroup(g)}>
                         Delete
                       </button>
                     )}

@@ -337,10 +337,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, result.status, result.body);
       }
 
-      // 4. Static Web UI & PWA Assets (GET only, non-API/SCIM/MCP paths, cached with ETag + gzip)
+      // 4. Static Web UI & PWA Assets (GET/HEAD only, non-API/SCIM/MCP paths, cached with ETag + gzip)
       const isApiOrMcpRoute =
         pathname.startsWith('/api/') || pathname.startsWith('/scim/') || pathname === '/mcp';
-      if (!isApiOrMcpRoute && staticRoot && method === 'GET') {
+      if (!isApiOrMcpRoute && staticRoot && (method === 'GET' || method === 'HEAD')) {
         const serveCachedFile = (realPath: string, rel: string) => {
           const asset = loadStaticAsset(realPath);
           const headers: Record<string, string> = {
@@ -365,11 +365,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           if (asset.gz && /\bgzip\b/i.test(acceptEncoding)) {
             headers['Content-Encoding'] = 'gzip';
             res.writeHead(200, headers);
-            res.end(asset.gz);
+            res.end(method === 'HEAD' ? undefined : asset.gz);
             return;
           }
           res.writeHead(200, headers);
-          res.end(asset.raw);
+          res.end(method === 'HEAD' ? undefined : asset.raw);
         };
 
         const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
