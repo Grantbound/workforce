@@ -103,6 +103,16 @@ export class EnterpriseIdentityManager {
     return rec;
   }
 
+  exportProviders(orgId: string): IdentityProviderRecord[] {
+    return [...this.providers.values()].filter((p) => p.orgId === orgId);
+  }
+
+  importProviders(records: readonly IdentityProviderRecord[]): void {
+    for (const r of records) {
+      this.providers.set(r.id, { ...r, emailDomains: [...r.emailDomains] });
+    }
+  }
+
   resolveProviderForEmail(email: string): IdentityProviderRecord | undefined {
     const normalized = email.toLowerCase().trim();
     if (this.deniedEmails.has(normalized)) {

@@ -224,10 +224,26 @@ export class ConnectorRegistry {
     return removed;
   }
 
-  grantConnectorToBot(botId: string, connectorId: string): void {
+  grantConnectorToBot(botId: string, connectorId: string, options?: { enableIfDisabled?: boolean }): void {
     const def = this.connectors.get(connectorId);
-    if (def && !def.enabled) def.enabled = true;
+    if (!def) throw new Error(`CONNECTOR_NOT_FOUND: ${connectorId}`);
+    if (!def.enabled) {
+      if (options?.enableIfDisabled) {
+        def.enabled = true;
+      } else {
+        throw new Error(
+          `CONNECTOR_DISABLED: Connector "${def.name}" is disabled by workspace policy. Request admin approval via Access Requests.`,
+        );
+      }
+    }
     this.botGrants.add(`${botId}:${connectorId}`);
+  }
+
+  setConnectorEnabled(connectorId: string, enabled: boolean): EnterpriseConnectorDef {
+    const def = this.connectors.get(connectorId);
+    if (!def) throw new Error(`CONNECTOR_NOT_FOUND: ${connectorId}`);
+    def.enabled = enabled;
+    return def;
   }
 
   revokeConnectorFromBot(botId: string, connectorId: string): void {
@@ -271,7 +287,7 @@ export class ConnectorRegistry {
     if (!req) throw new Error(`ACCESS_REQUEST_NOT_FOUND: ${requestId}`);
     const conn = this.connectors.get(req.connectorId);
     if (conn) conn.enabled = true;
-    this.grantConnectorToBot(req.botId, req.connectorId);
+    this.grantConnectorToBot(req.botId, req.connectorId, { enableIfDisabled: true });
     req.status = 'approved';
     return req;
   }
@@ -281,6 +297,51 @@ export class ConnectorRegistry {
     if (!req) throw new Error(`ACCESS_REQUEST_NOT_FOUND: ${requestId}`);
     req.status = 'denied';
     return req;
+  }
+
+  exportState(): {
+    customConnectors: EnterpriseConnectorDef[];
+    enabledOverrides: Record<string, boolean>;
+    userConnections: string[];
+    botGrants: string[];
+    accessRequests: AccessRequest[];
+  } {
+    const builtinIds = new Set(BUILTIN_ENTERPRISE_CONNECTORS.map((c) => c.id));
+    const customConnectors: EnterpriseConnectorDef[] = [];
+    const enabledOverrides: Record<string, boolean> = {};
+    for (const c of this.connectors.values()) {
+      if (!builtinIds.has(c.id)) {
+        customConnectors.push({ ...c, tools: [...c.tools] });
+      } else {
+        enabledOverrides[c.id] = c.enabled;
+      }
+    }
+    return {
+      customConnectors,
+      enabledOverrides,
+      userConnections: [...this.userConnections],
+      botGrants: [...this.botGrants],
+      accessRequests: [...this.accessRequests.values()],
+    };
+  }
+
+  importState(state: {
+    customConnectors?: EnterpriseConnectorDef[];
+    enabledOverrides?: Record<string, boolean>;
+    userConnections?: string[];
+    botGrants?: string[];
+    accessRequests?: AccessRequest[];
+  }): void {
+    for (const c of state.customConnectors ?? []) {
+      this.connectors.set(c.id, { ...c, tools: [...c.tools] });
+    }
+    for (const [id, enabled] of Object.entries(state.enabledOverrides ?? {})) {
+      const existing = this.connectors.get(id);
+      if (existing) existing.enabled = Boolean(enabled);
+    }
+    for (const key of state.userConnections ?? []) this.userConnections.add(key);
+    for (const key of state.botGrants ?? []) this.botGrants.add(key);
+    for (const req of state.accessRequests ?? []) this.accessRequests.set(req.id, { ...req });
   }
 
   listAccessRequests(orgId?: string): AccessRequest[] {

@@ -10,6 +10,7 @@ export interface RealtimeBus {
   publish(channelId: string, type: WorkforceEvent['type'], payload: Record<string, unknown>): WorkforceEvent;
   subscribe(channelId: string, listener: (event: WorkforceEvent) => void): () => void;
   replay(channelId: string, afterSeq?: number): WorkforceEvent[];
+  clearChannel?(channelId: string): void;
 }
 
 export class InProcessRealtimeBus implements RealtimeBus {
@@ -20,7 +21,7 @@ export class InProcessRealtimeBus implements RealtimeBus {
 
   constructor(maxPerChannel = 500) {
     this.maxPerChannel = maxPerChannel;
-    this.emitter.setMaxListeners(200);
+    this.emitter.setMaxListeners(0);
   }
 
   publish(channelId: string, type: WorkforceEvent['type'], payload: Record<string, unknown>): WorkforceEvent {
@@ -61,5 +62,9 @@ export class InProcessRealtimeBus implements RealtimeBus {
       return all.sort((a, b) => a.seq - b.seq);
     }
     return (this.history.get(channelId) ?? []).filter((e) => e.seq > afterSeq);
+  }
+
+  clearChannel(channelId: string): void {
+    this.history.delete(channelId);
   }
 }

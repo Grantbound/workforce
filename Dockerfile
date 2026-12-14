@@ -5,7 +5,8 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY vendor ./vendor
 COPY packages ./packages
 COPY apps ./apps
-RUN npm ci && npm run build
+RUN npm ci --allow-git=all --allow-remote=all && npm run build && npm prune --omit=dev \
+  && rm -rf packages/*/src packages/*/test apps/web/src e2e
 
 FROM node:22-alpine AS runner
 WORKDIR /app

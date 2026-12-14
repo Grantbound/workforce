@@ -21,8 +21,28 @@ import type {
   MessagingBridgeProvider,
   PendingApproval,
   PersistedCheckpoint,
+  UserSessionInfo,
+  WorkforceGroup,
   WorkforceUser,
 } from './types.js';
+
+export interface PersistedRoutineRecord {
+  id: string;
+  orgId: string;
+  name: string;
+  botId: string;
+  channelId: string;
+  ownerUserId: string;
+  triggerKind: 'interval' | 'webhook';
+  intervalMs?: number;
+  webhookSecret?: string;
+  prompt: string;
+  enabled: boolean;
+  maxDailyUsd: number;
+  lastRunAt?: string;
+  nextRunAt?: string;
+  createdAt: string;
+}
 
 export interface PersistedModelEndpoint {
   id: string;
@@ -43,6 +63,7 @@ export interface WorkforceBackupSnapshot {
   orgId: string;
   exportedAt: string;
   users: WorkforceUser[];
+  groups?: WorkforceGroup[];
   bots: BotProfile[];
   shares: BotShare[];
   channels: Channel[];
@@ -58,13 +79,21 @@ export interface WorkforceBackupSnapshot {
  */
 export class WorkforceStore {
   readonly db: DatabaseSync;
+  private auditChainCache = new Map<string, { valid: boolean; checked: number; lastSeq: number }>();
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -64000;
+    `);
     this.migrate();
   }
 
@@ -79,6 +108,19 @@ export class WorkforceStore {
         groups_json TEXT NOT NULL,
         active INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_groups (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        description TEXT,
+        member_user_ids_json TEXT NOT NULL DEFAULT '[]',
+        admin_user_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_by_user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS ws_bots (
@@ -253,6 +295,7 @@ export class WorkforceStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
       CREATE TABLE IF NOT EXISTS ws_sessions (
         token_hash TEXT PRIMARY KEY,
         org_id TEXT NOT NULL,
@@ -260,6 +303,58 @@ export class WorkforceStore {
         expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS ws_routines (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        trigger_kind TEXT NOT NULL,
+        interval_ms INTEGER,
+        webhook_secret TEXT,
+        prompt TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        max_daily_usd REAL NOT NULL DEFAULT 2.0,
+        last_run_at TEXT,
+        next_run_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_kv_state (
+        org_id TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (org_id, namespace)
+      );
+
+      -- Secondary indexes for high-performance multi-user & audit queries
+      CREATE INDEX IF NOT EXISTS idx_ws_users_org_email ON ws_users (org_id, lower(email));
+      CREATE INDEX IF NOT EXISTS idx_ws_groups_org_slug ON ws_groups (org_id, slug);
+      CREATE INDEX IF NOT EXISTS idx_ws_bots_org_owner ON ws_bots (org_id, owner_user_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_bot_shares_org_bot ON ws_bot_shares (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_channels_org_created ON ws_channels (org_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_ws_messages_channel_created ON ws_messages (channel_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_messages_org ON ws_messages (org_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_ws_approvals_org_status ON ws_pending_approvals (org_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_approvals_channel ON ws_pending_approvals (org_id, channel_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_approvals_bot ON ws_pending_approvals (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_memories_org_scope ON ws_memories (org_id, scope, status);
+      CREATE INDEX IF NOT EXISTS idx_ws_memories_bot ON ws_memories (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_checkpoints_org_created ON ws_checkpoints (org_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_seq ON ws_audit_events (org_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_actor ON ws_audit_events (org_id, actor_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_bot ON ws_audit_events (org_id, bot_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_channel ON ws_audit_events (org_id, channel_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_decision ON ws_audit_events (org_id, decision, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_sessions_user ON ws_sessions (org_id, user_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_sessions_expires ON ws_sessions (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_ws_routines_org_bot ON ws_routines (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_routines_org_owner ON ws_routines (org_id, owner_user_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_bridges_org_bot ON ws_messaging_bridges (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_models_org ON ws_model_endpoints (org_id, is_default DESC);
     `);
     this.ensureColumn('ws_users', 'password_hash', 'TEXT');
     this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -376,6 +471,95 @@ export class WorkforceStore {
     this.db.prepare('DELETE FROM ws_sessions WHERE user_id = ? AND token_hash != ?').run(userId, keepTokenHash);
   }
 
+  listUserSessions(orgId: string, userId: string, currentTokenHash?: string): UserSessionInfo[] {
+    const nowIso = new Date().toISOString();
+    const rows = this.db
+      .prepare('SELECT token_hash, org_id, user_id, created_at, expires_at FROM ws_sessions WHERE org_id = ? AND user_id = ? AND expires_at > ? ORDER BY created_at DESC')
+      .all(orgId, userId, nowIso) as Record<string, unknown>[];
+    return rows.map((r) => {
+      const fullHash = String(r.token_hash);
+      return {
+        tokenHashPrefix: fullHash.slice(0, 12),
+        userId: String(r.user_id),
+        orgId: String(r.org_id),
+        createdAt: String(r.created_at),
+        expiresAt: String(r.expires_at),
+        current: currentTokenHash ? fullHash === currentTokenHash : false,
+      };
+    });
+  }
+
+  revokeUserSessionByPrefix(orgId: string, userId: string, prefix: string): number {
+    if (!prefix || prefix.length < 8) return 0;
+    const info = this.db
+      .prepare('DELETE FROM ws_sessions WHERE org_id = ? AND user_id = ? AND substr(token_hash, 1, ?) = ?')
+      .run(orgId, userId, prefix.length, prefix);
+    return Number(info.changes);
+  }
+
+  pruneExpiredSessions(nowIso = new Date().toISOString()): number {
+    const info = this.db.prepare('DELETE FROM ws_sessions WHERE expires_at <= ?').run(nowIso);
+    return Number(info.changes);
+  }
+
+  // --- Teams / Groups ---
+  saveGroup(group: WorkforceGroup): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_groups
+         (id, org_id, name, slug, description, member_user_ids_json, admin_user_ids_json, created_by_user_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        group.id,
+        group.orgId,
+        group.name,
+        group.slug,
+        group.description ?? null,
+        JSON.stringify(group.memberUserIds),
+        JSON.stringify(group.adminUserIds),
+        group.createdByUserId,
+        group.createdAt,
+        group.updatedAt,
+      );
+  }
+
+  getGroup(groupId: string, orgId?: string): WorkforceGroup | undefined {
+    const row = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_groups WHERE (id = ? OR slug = ?) AND org_id = ?').get(groupId, groupId, orgId)
+        : this.db.prepare('SELECT * FROM ws_groups WHERE id = ? OR slug = ?').get(groupId, groupId)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapGroup(row) : undefined;
+  }
+
+  listGroups(orgId: string): WorkforceGroup[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_groups WHERE org_id = ? ORDER BY name ASC')
+      .all(orgId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapGroup(r));
+  }
+
+  deleteGroup(orgId: string, groupId: string): boolean {
+    const info = this.db.prepare('DELETE FROM ws_groups WHERE org_id = ? AND (id = ? OR slug = ?)').run(orgId, groupId, groupId);
+    return Number(info.changes) > 0;
+  }
+
+  private mapGroup(r: Record<string, unknown>): WorkforceGroup {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      name: String(r.name),
+      slug: String(r.slug),
+      description: r.description ? String(r.description) : undefined,
+      memberUserIds: JSON.parse(String(r.member_user_ids_json ?? '[]')) as string[],
+      adminUserIds: JSON.parse(String(r.admin_user_ids_json ?? '[]')) as string[],
+      createdByUserId: String(r.created_by_user_id),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
   private mapUser(r: Record<string, unknown>): WorkforceUser {
     return {
       id: String(r.id),
@@ -440,6 +624,8 @@ export class WorkforceStore {
 
   deleteBot(orgId: string, botId: string): boolean {
     this.db.prepare('DELETE FROM ws_bot_shares WHERE org_id = ? AND bot_id = ?').run(orgId, botId);
+    this.db.prepare('DELETE FROM ws_pending_approvals WHERE org_id = ? AND bot_id = ? AND status = ?').run(orgId, botId, 'pending');
+    this.db.prepare('DELETE FROM ws_routines WHERE org_id = ? AND bot_id = ?').run(orgId, botId);
     const info = this.db.prepare('DELETE FROM ws_bots WHERE org_id = ? AND id = ?').run(orgId, botId);
     return Number(info.changes) > 0;
   }
@@ -526,17 +712,47 @@ export class WorkforceStore {
     }));
   }
 
-  canUserAccessBot(user: WorkforceUser, bot: BotProfile): boolean {
-    if (user.orgId !== bot.orgId) return false;
-    if (bot.ownerUserId === user.id) return true;
-    if (user.roles.includes('admin')) return true;
-    const shares = this.listBotShares(bot.orgId, bot.id);
-    return shares.some(
-      (s) =>
-        (s.targetType === 'org' && s.targetId === user.orgId) ||
-        (s.targetType === 'user' && s.targetId === user.id) ||
-        (s.targetType === 'group' && user.groups.includes(s.targetId)),
-    );
+  listBotSharesByBotMap(orgId: string): Map<string, BotShare[]> {
+    const map = new Map<string, BotShare[]>();
+    for (const share of this.listBotShares(orgId)) {
+      const list = map.get(share.botId);
+      if (list) list.push(share);
+      else map.set(share.botId, [share]);
+    }
+    return map;
+  }
+
+  explainUserBotAccess(
+    user: WorkforceUser,
+    bot: BotProfile,
+    preloadedShares?: readonly BotShare[],
+  ): { allowed: boolean; reason: string } {
+    if (user.orgId !== bot.orgId) return { allowed: false, reason: 'ORG_MISMATCH' };
+    if (!user.active) return { allowed: false, reason: 'USER_INACTIVE' };
+    if (bot.ownerUserId === user.id) return { allowed: true, reason: 'OWNER' };
+    if (user.roles.includes('owner') || user.roles.includes('admin')) {
+      return { allowed: true, reason: 'ORG_ADMIN' };
+    }
+    if (user.roles.includes('security_admin')) {
+      return { allowed: true, reason: 'SECURITY_ADMIN' };
+    }
+    const shares = preloadedShares ?? this.listBotShares(bot.orgId, bot.id);
+    for (const s of shares) {
+      if (s.targetType === 'org' && s.targetId === user.orgId) {
+        return { allowed: true, reason: 'SHARED_WITH_ORG' };
+      }
+      if (s.targetType === 'user' && s.targetId === user.id) {
+        return { allowed: true, reason: 'SHARED_WITH_USER' };
+      }
+      if (s.targetType === 'group' && user.groups.includes(s.targetId)) {
+        return { allowed: true, reason: `SHARED_WITH_GROUP:${s.targetId}` };
+      }
+    }
+    return { allowed: false, reason: 'NOT_SHARED' };
+  }
+
+  canUserAccessBot(user: WorkforceUser, bot: BotProfile, preloadedShares?: readonly BotShare[]): boolean {
+    return this.explainUserBotAccess(user, bot, preloadedShares).allowed;
   }
 
   // --- Channels & Messages ---
@@ -564,6 +780,8 @@ export class WorkforceStore {
   deleteChannel(orgId: string, channelId: string): boolean {
     this.db.prepare('DELETE FROM ws_messages WHERE org_id = ? AND channel_id = ?').run(orgId, channelId);
     this.db.prepare('DELETE FROM ws_channel_guardrails WHERE org_id = ? AND channel_id = ?').run(orgId, channelId);
+    this.db.prepare('DELETE FROM ws_pending_approvals WHERE org_id = ? AND channel_id = ? AND status = ?').run(orgId, channelId, 'pending');
+    this.db.prepare('DELETE FROM ws_routines WHERE org_id = ? AND channel_id = ?').run(orgId, channelId);
     const info = this.db.prepare('DELETE FROM ws_channels WHERE org_id = ? AND id = ?').run(orgId, channelId);
     return Number(info.changes) > 0;
   }
@@ -597,7 +815,12 @@ export class WorkforceStore {
         if (obj && typeof obj === 'object' && Object.keys(obj).length > 0) {
           parsedPerms = {
             approvalPolicy:
-              obj.approvalPolicy === 'admins_only' || obj.approvalPolicy === 'actor_only' ? obj.approvalPolicy : 'any_member',
+              obj.approvalPolicy === 'admins_only' ||
+              obj.approvalPolicy === 'actor_only' ||
+              obj.approvalPolicy === 'group_only'
+                ? obj.approvalPolicy
+                : 'any_member',
+            approverGroupId: typeof obj.approverGroupId === 'string' && obj.approverGroupId.trim() ? obj.approverGroupId.trim() : undefined,
             allowedCapabilities: Array.isArray(obj.allowedCapabilities) ? obj.allowedCapabilities : undefined,
             allowBotHandoffs: obj.allowBotHandoffs !== false,
             memoryScope: obj.memoryScope === 'none' ? 'none' : 'channel',
@@ -641,10 +864,20 @@ export class WorkforceStore {
       );
   }
 
-  listMessages(channelId: string, limit = 100): ChannelMessage[] {
-    const rows = this.db
-      .prepare('SELECT * FROM ws_messages WHERE channel_id = ? ORDER BY created_at ASC LIMIT ?')
-      .all(channelId, limit) as Record<string, unknown>[];
+  listMessages(channelId: string, limit = 100, beforeCreatedAt?: string): ChannelMessage[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = (
+      beforeCreatedAt
+        ? this.db
+            .prepare(
+              'SELECT * FROM ws_messages WHERE channel_id = ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+            )
+            .all(channelId, beforeCreatedAt, safeLimit)
+        : this.db
+            .prepare('SELECT * FROM ws_messages WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+            .all(channelId, safeLimit)
+    ) as Record<string, unknown>[];
+    rows.reverse();
     return rows.map((r) => ({
       id: String(r.id),
       orgId: String(r.org_id),
@@ -965,8 +1198,16 @@ export class WorkforceStore {
         );
       this.db.exec('COMMIT');
 
+      const seq = Number(info.lastInsertRowid);
+      const cached = this.auditChainCache.get(ev.orgId);
+      if (cached && cached.valid) {
+        this.auditChainCache.set(ev.orgId, { valid: true, checked: cached.checked + 1, lastSeq: seq });
+      } else {
+        this.auditChainCache.delete(ev.orgId);
+      }
+
       return {
-        seq: Number(info.lastInsertRowid),
+        seq,
         id,
         orgId: ev.orgId,
         channelId: ev.channelId,
@@ -990,11 +1231,8 @@ export class WorkforceStore {
     }
   }
 
-  listAuditEvents(orgId: string, limit = 100): AuditEvent[] {
-    const rows = this.db
-      .prepare('SELECT * FROM ws_audit_events WHERE org_id = ? ORDER BY seq DESC LIMIT ?')
-      .all(orgId, limit) as Record<string, unknown>[];
-    return rows.map((r) => ({
+  private mapAuditRow(r: Record<string, unknown>): AuditEvent {
+    return {
       seq: Number(r.seq),
       id: String(r.id),
       orgId: String(r.org_id),
@@ -1012,7 +1250,94 @@ export class WorkforceStore {
       prevHash: String(r.prev_hash),
       eventHash: String(r.event_hash),
       createdAt: String(r.created_at),
-    }));
+    };
+  }
+
+  listAuditEvents(orgId: string, limit = 100): AuditEvent[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_audit_events WHERE org_id = ? ORDER BY seq DESC LIMIT ?')
+      .all(orgId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapAuditRow(r));
+  }
+
+  queryAuditEvents(
+    orgId: string,
+    filters: {
+      actorId?: string;
+      botId?: string;
+      channelId?: string;
+      decision?: string;
+      initiatorKind?: string;
+      guardrailOnly?: boolean;
+      q?: string;
+      beforeSeq?: number;
+      limit?: number;
+    } = {},
+  ): { events: AuditEvent[]; hasMore: boolean; nextBeforeSeq?: number } {
+    const clauses = ['org_id = ?'];
+    const params: Array<string | number> = [orgId];
+    if (filters.actorId) {
+      clauses.push('actor_id = ?');
+      params.push(filters.actorId);
+    }
+    if (filters.botId) {
+      clauses.push('bot_id = ?');
+      params.push(filters.botId);
+    }
+    if (filters.channelId) {
+      clauses.push('channel_id = ?');
+      params.push(filters.channelId);
+    }
+    if (filters.decision) {
+      clauses.push('decision = ?');
+      params.push(filters.decision);
+    }
+    if (filters.initiatorKind) {
+      clauses.push('initiator_kind = ?');
+      params.push(filters.initiatorKind);
+    }
+    if (filters.guardrailOnly) {
+      clauses.push('guardrail_triggered = 1');
+    }
+    if (filters.q && filters.q.trim()) {
+      clauses.push('(summary LIKE ? OR capability LIKE ? OR actor_id LIKE ?)');
+      const pat = `%${filters.q.trim()}%`;
+      params.push(pat, pat, pat);
+    }
+    if (filters.beforeSeq && Number.isFinite(filters.beforeSeq)) {
+      clauses.push('seq < ?');
+      params.push(filters.beforeSeq);
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(filters.limit ?? 50)));
+    params.push(limit + 1);
+    const rows = this.db
+      .prepare(`SELECT * FROM ws_audit_events WHERE ${clauses.join(' AND ')} ORDER BY seq DESC LIMIT ?`)
+      .all(...params) as Record<string, unknown>[];
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const events = sliced.map((r) => this.mapAuditRow(r));
+    return {
+      events,
+      hasMore,
+      nextBeforeSeq: hasMore && events.length > 0 ? events[events.length - 1]!.seq : undefined,
+    };
+  }
+
+  /**
+   * Fast O(1) audit chain summary using the cached cryptographic verification state.
+   * Performs full verification only once on cold boot; subsequent appends advance the counter incrementally.
+   */
+  getAuditChainSummary(orgId: string): { valid: boolean; checked: number } {
+    const head = this.db
+      .prepare('SELECT COUNT(*) as cnt, COALESCE(MAX(seq), 0) as max_seq FROM ws_audit_events WHERE org_id = ?')
+      .get(orgId) as { cnt: number; max_seq: number } | undefined;
+    const count = Number(head?.cnt ?? 0);
+    const maxSeq = Number(head?.max_seq ?? 0);
+    const cached = this.auditChainCache.get(orgId);
+    if (cached && cached.checked === count && cached.lastSeq === maxSeq) {
+      return { valid: cached.valid, checked: cached.checked };
+    }
+    return this.verifyAuditChain(orgId);
   }
 
   verifyAuditChain(orgId: string): { valid: boolean; checked: number } {
@@ -1020,8 +1345,13 @@ export class WorkforceStore {
       .prepare('SELECT * FROM ws_audit_events WHERE org_id = ? ORDER BY seq ASC')
       .all(orgId) as Record<string, unknown>[];
     let expectedPrev = 'GENESIS';
+    let lastSeq = 0;
     for (const r of rows) {
-      if (String(r.prev_hash) !== expectedPrev) return { valid: false, checked: rows.length };
+      lastSeq = Number(r.seq);
+      if (String(r.prev_hash) !== expectedPrev) {
+        this.auditChainCache.set(orgId, { valid: false, checked: rows.length, lastSeq });
+        return { valid: false, checked: rows.length };
+      }
       const canonical = JSON.stringify({
         id: String(r.id),
         orgId: String(r.org_id),
@@ -1039,10 +1369,91 @@ export class WorkforceStore {
         createdAt: String(r.created_at),
       });
       const computed = createHash('sha256').update(`${expectedPrev}|${canonical}`).digest('hex');
-      if (computed !== String(r.event_hash)) return { valid: false, checked: rows.length };
+      if (computed !== String(r.event_hash)) {
+        this.auditChainCache.set(orgId, { valid: false, checked: rows.length, lastSeq });
+        return { valid: false, checked: rows.length };
+      }
       expectedPrev = computed;
     }
+    this.auditChainCache.set(orgId, { valid: true, checked: rows.length, lastSeq });
     return { valid: true, checked: rows.length };
+  }
+
+  // --- Persisted Routines ---
+  saveRoutine(r: PersistedRoutineRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_routines
+         (id, org_id, name, bot_id, channel_id, owner_user_id, trigger_kind, interval_ms, webhook_secret,
+          prompt, enabled, max_daily_usd, last_run_at, next_run_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        r.id,
+        r.orgId,
+        r.name,
+        r.botId,
+        r.channelId,
+        r.ownerUserId,
+        r.triggerKind,
+        r.intervalMs ?? null,
+        r.webhookSecret ?? null,
+        r.prompt,
+        r.enabled ? 1 : 0,
+        r.maxDailyUsd,
+        r.lastRunAt ?? null,
+        r.nextRunAt ?? null,
+        r.createdAt,
+      );
+  }
+
+  listRoutines(orgId: string): PersistedRoutineRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ws_routines WHERE org_id = ? ORDER BY created_at ASC')
+      .all(orgId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      name: String(r.name),
+      botId: String(r.bot_id),
+      channelId: String(r.channel_id),
+      ownerUserId: String(r.owner_user_id),
+      triggerKind: String(r.trigger_kind) as 'interval' | 'webhook',
+      intervalMs: r.interval_ms !== null && r.interval_ms !== undefined ? Number(r.interval_ms) : undefined,
+      webhookSecret: r.webhook_secret ? String(r.webhook_secret) : undefined,
+      prompt: String(r.prompt),
+      enabled: Number(r.enabled) === 1,
+      maxDailyUsd: Number(r.max_daily_usd),
+      lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
+      nextRunAt: r.next_run_at ? String(r.next_run_at) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  deleteRoutine(orgId: string, routineId: string): void {
+    this.db.prepare('DELETE FROM ws_routines WHERE org_id = ? AND id = ?').run(orgId, routineId);
+  }
+
+  // --- Generic Persisted Org KV State (connectors, IdPs, etc.) ---
+  saveKvState(orgId: string, namespace: string, value: unknown): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ws_kv_state (org_id, namespace, value_json, updated_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(orgId, namespace, JSON.stringify(value), new Date().toISOString());
+  }
+
+  getKvState<T>(orgId: string, namespace: string): T | undefined {
+    const row = this.db
+      .prepare('SELECT value_json FROM ws_kv_state WHERE org_id = ? AND namespace = ?')
+      .get(orgId, namespace) as { value_json?: string } | undefined;
+    if (!row?.value_json) return undefined;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return undefined;
+    }
   }
 
   exportSnapshot(orgId: string): WorkforceBackupSnapshot {
@@ -1050,6 +1461,7 @@ export class WorkforceStore {
       orgId,
       exportedAt: new Date().toISOString(),
       users: this.listUsers(orgId),
+      groups: this.listGroups(orgId),
       bots: this.listBots(orgId),
       shares: this.listBotShares(orgId),
       channels: (
@@ -1081,6 +1493,7 @@ export class WorkforceStore {
 
   importSnapshot(snap: WorkforceBackupSnapshot): void {
     for (const u of snap.users) this.upsertUser(u);
+    for (const g of snap.groups ?? []) this.saveGroup(g);
     for (const b of snap.bots) this.saveBot(b);
     for (const s of snap.shares) this.saveBotShare(s);
     for (const c of snap.channels) this.saveChannel(c);

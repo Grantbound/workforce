@@ -16,7 +16,16 @@ import {
 import type { ComputerSupervisor } from '@grantbound/workforce-computer-supervisor';
 import type { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
 import type { BotWorkspaceSandbox } from './sandbox.js';
-import type { BotProfile, CredentialKind, InitiatorKind, SignedRunAssertion, WorkforceUser } from './types.js';
+import type {
+  BotProfile,
+  Channel,
+  CredentialKind,
+  EffectiveCapabilityDecision,
+  EffectivePermissionReport,
+  InitiatorKind,
+  SignedRunAssertion,
+  WorkforceUser,
+} from './types.js';
 
 export interface SetupCapabilityHandlers {
   createBot: (input: {
@@ -623,8 +632,9 @@ export class GrantboundKernel {
 
     // Priority-50 External-Input Guardrail:
     // Whenever a run has read untrusted external input (context.externalInputGuardrail === true),
-    // any state-mutating or outbound capability escalates to mandatory human_review,
-    // overriding Priority 20–30 workspace/bot allowlists.
+    // any ALREADY-PERMITTED state-mutating or outbound capability escalates to mandatory human_review,
+    // overriding Priority 20–30 workspace/bot allowlists WITHOUT ever widening authority to capabilities
+    // not present in subject.attributes.allowedCapabilities.
     for (const capId of GUARDRAIL_ESCALATED_CAPS) {
       this.gb.policy.allow({
         id: `gb.sys.p50.external_input_guardrail.${capId}`,
@@ -632,28 +642,80 @@ export class GrantboundKernel {
         operation: 'execute',
         resource: { id: capId },
         priority: 50,
-        conditions: [{ field: 'context.externalInputGuardrail', op: 'eq', value: true }],
+        conditions: [
+          { field: 'context.externalInputGuardrail', op: 'eq', value: true },
+          { field: 'subject.attributes.allowedCapabilities', op: 'contains', value: capId },
+        ],
         obligations: [{ type: 'require_confirmation', mode: 'human_review' }, { type: 'write_receipt' }],
       });
     }
 
-    // Control-Plane Administrative Authorization Policies (Invariant 1: @grantbound/core is sole boundary)
+    // Control-Plane Multi-Role RBAC Authorization Policies (Invariant 1: @grantbound/core is sole boundary)
+    // 1. Org Administration (owner, admin)
+    for (const adminRole of ['owner', 'admin'] as const) {
+      this.gb.policy.allow({
+        id: `gb.sys.cp.admin_only.${adminRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.admin.*' },
+        priority: 30,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: adminRole }],
+      });
+      this.gb.policy.allow({
+        id: `gb.sys.cp.owner_or_admin.${adminRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.owner.*' },
+        priority: 30,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: adminRole }],
+      });
+    }
+
+    // 2. Security Administration (owner, admin, security_admin)
+    for (const secRole of ['owner', 'admin', 'security_admin'] as const) {
+      this.gb.policy.allow({
+        id: `gb.sys.cp.security.${secRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.security.*' },
+        priority: 30,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: secRole }],
+      });
+    }
+
+    // 3. Organization-wide Read-Only Audit & Compliance (owner, admin, security_admin, auditor)
+    for (const auditRole of ['owner', 'admin', 'security_admin', 'auditor'] as const) {
+      this.gb.policy.allow({
+        id: `gb.sys.cp.audit.${auditRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.audit.*' },
+        priority: 30,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: auditRole }],
+      });
+    }
+
+    // 4. Team / Group Management (owner, admin, team_admin, or designated group admin)
+    for (const teamRole of ['owner', 'admin', 'team_admin'] as const) {
+      this.gb.policy.allow({
+        id: `gb.sys.cp.team.${teamRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.team.*' },
+        priority: 30,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: teamRole }],
+      });
+    }
     this.gb.policy.allow({
-      id: 'gb.sys.cp.admin_only',
+      id: 'gb.sys.cp.team.group_admin',
       principal: { type: 'user' },
       operation: 'execute',
-      resource: { id: 'cp.admin.*' },
-      priority: 30,
-      conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'admin' }],
+      resource: { id: 'cp.team.*' },
+      priority: 25,
+      conditions: [{ field: 'context.isGroupAdmin', op: 'eq', value: true }],
     });
-    this.gb.policy.allow({
-      id: 'gb.sys.cp.owner_or_admin.admin',
-      principal: { type: 'user' },
-      operation: 'execute',
-      resource: { id: 'cp.owner.*' },
-      priority: 30,
-      conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'admin' }],
-    });
+
+    // 5. Resource Owner Management (non-read-only owner)
     this.gb.policy.allow({
       id: 'gb.sys.cp.owner_or_admin.owner',
       principal: { type: 'user' },
@@ -662,6 +724,42 @@ export class GrantboundKernel {
       priority: 25,
       conditions: [{ field: 'context.isResourceOwner', op: 'eq', value: true }],
     });
+
+    // 6. Standard Workspace Write Access (excludes pure viewer / pure auditor roles)
+    for (const writeRole of ['owner', 'admin', 'security_admin', 'team_admin', 'member'] as const) {
+      this.gb.policy.allow({
+        id: `gb.sys.cp.member_write.${writeRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.member.*' },
+        priority: 25,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: writeRole }],
+      });
+    }
+  }
+
+  isOrgAdmin(user: WorkforceUser): boolean {
+    return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.admin.access' }).allowed;
+  }
+
+  isSecurityAdmin(user: WorkforceUser): boolean {
+    return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.security.access' }).allowed;
+  }
+
+  canReadOrgAudit(user: WorkforceUser): boolean {
+    return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.audit.read' }).allowed;
+  }
+
+  canManageGroups(user: WorkforceUser, isGroupAdmin = false): boolean {
+    return this.authorizeControlPlaneActionSync({
+      actor: user,
+      resourceId: 'cp.team.manage',
+      context: { isGroupAdmin },
+    }).allowed;
+  }
+
+  canWriteWorkspace(user: WorkforceUser): boolean {
+    return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.member.write' }).allowed;
   }
 
   async authorizeControlPlaneAction(params: {
@@ -724,6 +822,7 @@ export class GrantboundKernel {
         orgId: bot.orgId,
         botId: bot.id,
         botKind: bot.kind,
+        allowedCapabilities: bot.allowedCapabilities,
         actorUserId: actorUser.id,
         actorGroups: actorUser.groups,
         actorRoles: actorUser.roles,
@@ -802,6 +901,135 @@ export class GrantboundKernel {
       }
     }
     return rows;
+  }
+
+  async inspectEffectivePermissions(params: {
+    user: WorkforceUser;
+    bot?: BotProfile;
+    botAccess: { allowed: boolean; reason: string };
+    channel?: Channel;
+    channelAccess: { allowed: boolean; reason: string };
+    canApproveInChannel: { allowed: boolean; reason: string };
+    guardrailArmed: boolean;
+  }): Promise<EffectivePermissionReport> {
+    const cpResources = [
+      'cp.admin.users',
+      'cp.admin.bridges',
+      'cp.admin.connectors_mcp',
+      'cp.security.kill_org',
+      'cp.security.policies',
+      'cp.audit.read',
+      'cp.team.manage',
+      'cp.member.write',
+      'cp.owner.bot_manage',
+    ];
+    const controlPlane: Record<string, { allowed: boolean; reasonCode: string }> = {};
+    for (const resId of cpResources) {
+      controlPlane[resId] = this.authorizeControlPlaneActionSync({
+        actor: params.user,
+        resourceId: resId,
+        isResourceOwner: Boolean(params.bot && params.bot.ownerUserId === params.user.id),
+      });
+    }
+
+    const capabilities: EffectiveCapabilityDecision[] = [];
+    if (params.bot) {
+      const channelCeiling = params.channel?.permissions?.allowedCapabilities;
+      const requireAllWrites = Boolean(params.channel?.permissions?.requireApprovalForAllWrites);
+      const userCanWrite = this.canWriteWorkspace(params.user);
+      for (const capId of CORE_CAPABILITY_IDS) {
+        const res = this.gb.getResource(capId);
+        const risk = res && 'risk' in res ? String(res.risk) : 'low';
+        const resource = capId.startsWith('workspace_')
+          ? 'Sandbox FS'
+          : capId.startsWith('computer_')
+            ? 'Isolated Computer'
+            : capId.startsWith('connector_')
+              ? 'Enterprise Connectors'
+              : 'Mail / External';
+        const blockedByChannelCeiling = Boolean(
+          channelCeiling && channelCeiling.length > 0 && !channelCeiling.includes(capId),
+        );
+        if (!params.botAccess.allowed) {
+          capabilities.push({
+            capability: capId,
+            resource,
+            risk,
+            effect: 'denied',
+            reasonCode: 'BOT_ACCESS_DENIED',
+            blockedByChannelCeiling: false,
+            guardrailEscalated: false,
+          });
+          continue;
+        }
+        if (!userCanWrite) {
+          capabilities.push({
+            capability: capId,
+            resource,
+            risk,
+            effect: 'denied',
+            reasonCode: 'READ_ONLY_ROLE',
+            blockedByChannelCeiling: false,
+            guardrailEscalated: false,
+          });
+          continue;
+        }
+        if (blockedByChannelCeiling) {
+          capabilities.push({
+            capability: capId,
+            resource,
+            risk,
+            effect: 'denied',
+            reasonCode: 'CHANNEL_CAPABILITY_CEILING',
+            blockedByChannelCeiling: true,
+            guardrailEscalated: false,
+          });
+          continue;
+        }
+        const sim = await this.simulatePolicy({
+          bot: params.bot,
+          actorUser: params.user,
+          capability: capId,
+          initiatorKind: 'person',
+          externalInputGuardrail: params.guardrailArmed,
+        });
+        const guardrailEscalated =
+          params.guardrailArmed && GUARDRAIL_ESCALATED_CAPS.has(capId) && sim.effect === 'allow';
+        let effect: EffectiveCapabilityDecision['effect'] = 'denied';
+        if (sim.effect === 'allow') {
+          if (guardrailEscalated) {
+            effect = 'human_review';
+          } else if (sim.requiresHumanApproval || (requireAllWrites && GUARDRAIL_ESCALATED_CAPS.has(capId))) {
+            effect = 'prepare_confirm';
+          } else {
+            effect = 'allow';
+          }
+        }
+        capabilities.push({
+          capability: capId,
+          resource,
+          risk,
+          effect,
+          reasonCode: guardrailEscalated ? 'PRIORITY_50_GUARDRAIL_ESCALATED' : sim.reasonCode,
+          blockedByChannelCeiling: false,
+          guardrailEscalated,
+        });
+      }
+    }
+
+    return {
+      userId: params.user.id,
+      userRoles: params.user.roles,
+      userGroups: params.user.groups,
+      botId: params.bot?.id,
+      channelId: params.channel?.id,
+      guardrailArmed: params.guardrailArmed,
+      botAccess: params.botAccess,
+      channelAccess: params.channelAccess,
+      canApproveInChannel: params.canApproveInChannel,
+      controlPlane,
+      capabilities,
+    };
   }
 
   async simulatePolicy(params: {

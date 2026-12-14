@@ -72,10 +72,18 @@ export class ComputerAgentRuntime {
   };
   private readonly terminalHistory: TerminalEntry[] = [];
   private readonly activityLog: ComputerActivityEntry[] = [];
+  private static readonly MAX_ACTIVITY_ENTRIES = 500;
 
   constructor(computerToken: string, initialPolicy: EgressPolicyConfig = { mode: 'deny_all', allowlistHosts: [] }) {
     this.computerToken = computerToken;
     this.egressPolicy = initialPolicy;
+  }
+
+  private pushActivity(entry: ComputerActivityEntry): void {
+    this.activityLog.push(entry);
+    if (this.activityLog.length > ComputerAgentRuntime.MAX_ACTIVITY_ENTRIES) {
+      this.activityLog.splice(0, this.activityLog.length - ComputerAgentRuntime.MAX_ACTIVITY_ENTRIES);
+    }
   }
 
   verifyToken(provided: string): boolean {
@@ -86,7 +94,7 @@ export class ComputerAgentRuntime {
   setEgressPolicy(token: string, policy: EgressPolicyConfig): void {
     if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
     this.egressPolicy = policy;
-    this.activityLog.push({
+    this.pushActivity({
       at: new Date().toISOString(),
       kind: 'policy_updated',
       summary: `Egress policy set to ${policy.mode} (${policy.allowlistHosts.join(', ') || 'none'})`,
@@ -97,7 +105,7 @@ export class ComputerAgentRuntime {
     if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
     const decision = evaluateEgressUrl(url, this.egressPolicy);
     if (!decision.allowed) {
-      this.activityLog.push({
+      this.pushActivity({
         at: new Date().toISOString(),
         kind: 'egress_blocked',
         summary: `Blocked ${url} (${decision.reason})`,
@@ -116,7 +124,7 @@ export class ComputerAgentRuntime {
         `Host allowlist match: ${decision.reason}`,
       ],
     };
-    this.activityLog.push({
+    this.pushActivity({
       at: this.currentPage.lastUpdatedAt,
       kind: 'navigate',
       summary: `Navigated to ${url} [${trust}]`,
@@ -152,7 +160,7 @@ export class ComputerAgentRuntime {
     };
     this.terminalHistory.push(entry);
     if (this.terminalHistory.length > 50) this.terminalHistory.shift();
-    this.activityLog.push({
+    this.pushActivity({
       at: entry.at,
       kind: 'shell',
       summary: `Executed PTY command: ${trimmed.slice(0, 60)}`,
