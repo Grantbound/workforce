@@ -2,7 +2,12 @@ import { createInterface } from 'node:readline';
 import { detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
 import { exportAuditCsv } from './siem.js';
 import type { WorkforceEngine } from './runtime.js';
-import type { InitiatorKind } from './types.js';
+import type { InitiatorKind, WorkforceUser } from './types.js';
+
+export interface McpExecutionContext {
+  actorUser?: WorkforceUser;
+  localCli?: boolean;
+}
 
 export interface McpToolDefinition {
   name: string;
@@ -255,7 +260,7 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
     description: 'Approve or deny a pending Grantbound approval request using its HMAC inputHash and actionToken.',
     inputSchema: {
       type: 'object',
-      required: ['requestId', 'decision'],
+      required: ['requestId', 'decision', 'actionToken', 'inputHash'],
       properties: {
         requestId: { type: 'string' },
         decision: { type: 'string', enum: ['approve', 'deny'] },
@@ -543,23 +548,48 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
   },
 ];
 
-function resolveDefaultUserId(engine: WorkforceEngine, provided?: unknown): string {
+function resolveActorUserId(engine: WorkforceEngine, context: McpExecutionContext | undefined, provided?: unknown): string {
+  if (context?.actorUser) return context.actorUser.id;
+  if (!context?.localCli) {
+    throw new Error('MCP_UNAUTHENTICATED: Authenticated session required.');
+  }
   if (typeof provided === 'string' && provided.trim()) return provided.trim();
   const first = engine.store.listUsers(engine.orgId)[0];
   if (!first) throw new Error('NO_USERS_CONFIGURED: Add a user first with workforce_add_user.');
   return first.id;
 }
 
+async function assertAdminMcp(engine: WorkforceEngine, context: McpExecutionContext | undefined, resourceId: string): Promise<void> {
+  if (context?.localCli && !context.actorUser) return;
+  const actor = context?.actorUser;
+  if (!actor) throw new Error('MCP_UNAUTHENTICATED: Authenticated session required.');
+  const authz = await engine.kernel.authorizeControlPlaneAction({ actor, resourceId });
+  if (!authz.allowed) {
+    throw new Error(`MCP_FORBIDDEN: Admin role required for "${resourceId}" (${authz.reasonCode}).`);
+  }
+}
+
 export async function executeWorkforceMcpTool(
   engine: WorkforceEngine,
   name: string,
   args: Record<string, unknown> = {},
+  context?: McpExecutionContext,
 ): Promise<unknown> {
+  if (!context?.localCli && !context?.actorUser) {
+    throw new Error('MCP_UNAUTHENTICATED: Authenticated session required.');
+  }
+  const sessionUser = context?.actorUser;
+  const isAdmin = !sessionUser || sessionUser.roles.includes('admin');
+
   switch (name) {
     case 'workforce_status': {
       const users = engine.store.listUsers(engine.orgId);
-      const bots = engine.store.listBots(engine.orgId);
-      const pendingApprovals = engine.store.listPendingApprovals(engine.orgId, 'pending');
+      const bots = sessionUser
+        ? engine.store.listBots(engine.orgId).filter((b) => engine.store.canUserAccessBot(sessionUser, b))
+        : engine.store.listBots(engine.orgId);
+      const pendingApprovals = engine.store
+        .listPendingApprovals(engine.orgId, 'pending')
+        .filter((ap) => !sessionUser || engine.canUserApprove(sessionUser, ap));
       return {
         orgId: engine.orgId,
         usersCount: users.length,
@@ -575,6 +605,7 @@ export async function executeWorkforceMcpTool(
       return { users: engine.store.listUsers(engine.orgId) };
 
     case 'workforce_add_user': {
+      await assertAdminMcp(engine, context, 'cp.admin.users');
       const role = args.role === 'admin' ? 'admin' : 'member';
       const user = engine.createUser({
         displayName: String(args.displayName),
@@ -586,8 +617,9 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_update_user': {
+      await assertAdminMcp(engine, context, 'cp.admin.users');
       const uid = String(args.userId);
-      const existing = engine.store.getUser(uid);
+      const existing = engine.store.getUser(uid, engine.orgId);
       if (!existing) throw new Error(`USER_NOT_FOUND: ${uid}`);
       const roles =
         args.role === 'admin'
@@ -603,15 +635,20 @@ export async function executeWorkforceMcpTool(
         active: args.active !== undefined ? Boolean(args.active) : existing.active,
       };
       engine.store.upsertUser(updated);
-      if (!updated.active) engine.connectors.revokeAllUserConnections(updated.id);
+      if (!updated.active) {
+        engine.connectors.revokeAllUserConnections(updated.id);
+        engine.store.deleteSessionsForUser(updated.id);
+      }
       return { user: updated };
     }
 
-    case 'workforce_list_bots':
-      return { bots: engine.store.listBots(engine.orgId) };
+    case 'workforce_list_bots': {
+      const bots = engine.store.listBots(engine.orgId);
+      return { bots: sessionUser ? bots.filter((b) => engine.store.canUserAccessBot(sessionUser, b)) : bots };
+    }
 
     case 'workforce_create_bot': {
-      const ownerUserId = resolveDefaultUserId(engine, args.ownerUserId);
+      const ownerUserId = resolveActorUserId(engine, context, args.ownerUserId);
       const bot = engine.createBot({
         name: String(args.name),
         kind: 'specialist',
@@ -635,28 +672,31 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_provision_setup_architect': {
-      const ownerUserId = resolveDefaultUserId(engine, args.ownerUserId);
+      await assertAdminMcp(engine, context, 'cp.admin.setup_architect');
+      const ownerUserId = resolveActorUserId(engine, context, args.ownerUserId);
       return engine.provisionSetupArchitect(ownerUserId);
     }
 
     case 'workforce_pause_bot': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       return engine.killBot(String(args.botId), actorUserId);
     }
 
     case 'workforce_resume_bot': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       engine.unfreezeBot(String(args.botId), actorUserId);
       return { resumed: true, botId: String(args.botId) };
     }
 
     case 'workforce_pause_all_bots': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      await assertAdminMcp(engine, context, 'cp.admin.kill_org');
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       return engine.killOrg(actorUserId);
     }
 
     case 'workforce_resume_all_bots': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      await assertAdminMcp(engine, context, 'cp.admin.resume_all');
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       const bots = engine.store.listBots(engine.orgId);
       for (const b of bots) {
         if (b.frozen) engine.unfreezeBot(b.id, actorUserId);
@@ -665,7 +705,7 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_update_bot': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       const bot = engine.updateBot(String(args.botId), actorUserId, {
         name: typeof args.name === 'string' ? args.name : undefined,
         rolePrompt: typeof args.rolePrompt === 'string' ? args.rolePrompt : undefined,
@@ -688,12 +728,12 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_delete_bot': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       return { removed: engine.deleteBot(String(args.botId), actorUserId) };
     }
 
     case 'workforce_share_bot': {
-      const grantedByUserId = resolveDefaultUserId(engine, args.grantedByUserId);
+      const grantedByUserId = resolveActorUserId(engine, context, args.grantedByUserId);
       const share = engine.shareBot({
         botId: String(args.botId),
         grantedByUserId,
@@ -704,17 +744,17 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_revoke_bot_share': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       return { removed: engine.revokeBotShare(String(args.shareId), actorUserId) };
     }
 
     case 'workforce_list_channels': {
-      const uid = resolveDefaultUserId(engine, args.userId);
+      const uid = resolveActorUserId(engine, context, args.userId);
       return { channels: engine.store.listChannelsForUser(engine.orgId, uid) };
     }
 
     case 'workforce_create_channel': {
-      const createdByUserId = resolveDefaultUserId(engine, args.createdByUserId);
+      const createdByUserId = resolveActorUserId(engine, context, args.createdByUserId);
       const memberUserIds = Array.isArray(args.memberUserIds)
         ? (args.memberUserIds as string[])
         : engine.store.listUsers(engine.orgId).map((u) => u.id);
@@ -737,7 +777,7 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_update_channel': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       const channel = engine.updateChannel(String(args.channelId), actorUserId, {
         name: typeof args.name === 'string' ? args.name : undefined,
         description:
@@ -753,40 +793,65 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_delete_channel': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       return { removed: engine.deleteChannel(String(args.channelId), actorUserId) };
     }
 
     case 'workforce_send_message': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
-      return engine.sendMessage({
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
+      const res = await engine.sendMessage({
         channelId: String(args.channelId),
         actorUserId,
         content: String(args.content),
       });
+      if (sessionUser) {
+        return {
+          ...res,
+          pendingApprovals: res.pendingApprovals.map((ap) => engine.presentApprovalForUser(sessionUser, ap)),
+        };
+      }
+      return res;
     }
 
     case 'workforce_list_messages': {
+      const channelId = String(args.channelId);
+      if (sessionUser) {
+        const ch = engine.store.getChannel(channelId, engine.orgId);
+        if (!ch || !ch.memberUserIds.includes(sessionUser.id)) {
+          throw new Error('CHANNEL_ACCESS_DENIED: You are not a member of this channel.');
+        }
+      }
       const limit = typeof args.limit === 'number' ? args.limit : 50;
-      return { messages: engine.store.listMessages(String(args.channelId), limit) };
+      return { messages: engine.store.listMessages(channelId, limit) };
     }
 
     case 'workforce_list_approvals': {
       const st = args.status === 'pending' || args.status === 'approved' || args.status === 'denied' ? args.status : undefined;
-      return { approvals: engine.store.listPendingApprovals(engine.orgId, st) };
+      const all = engine.store.listPendingApprovals(engine.orgId, st);
+      if (sessionUser) {
+        return {
+          approvals: all
+            .filter((ap) => engine.canUserApprove(sessionUser, ap))
+            .map((ap) => engine.presentApprovalForUser(sessionUser, ap)),
+        };
+      }
+      return { approvals: all };
     }
 
     case 'workforce_resolve_approval': {
-      const requestId = String(args.requestId);
-      const ap = engine.store.getPendingApproval(requestId);
-      if (!ap) throw new Error(`APPROVAL_NOT_FOUND: ${requestId}`);
-      const approverUserId = resolveDefaultUserId(engine, args.approverUserId);
+      const requestId = String(args.requestId ?? '').trim();
+      const actionToken = typeof args.actionToken === 'string' ? args.actionToken.trim() : '';
+      const inputHash = typeof args.inputHash === 'string' ? args.inputHash.trim() : '';
+      if (!requestId || !actionToken || !inputHash) {
+        throw new Error('MISSING_APPROVAL_PROOF: requestId, actionToken, and inputHash are strictly required.');
+      }
+      const approverUserId = resolveActorUserId(engine, context, args.approverUserId);
       return engine.resolveApproval({
         requestId,
         approverUserId,
         decision: args.decision === 'deny' ? 'deny' : 'approve',
-        actionToken: typeof args.actionToken === 'string' && args.actionToken ? args.actionToken : ap.actionToken,
-        inputHash: typeof args.inputHash === 'string' && args.inputHash ? args.inputHash : ap.inputHash,
+        actionToken,
+        inputHash,
       });
     }
 
@@ -794,6 +859,7 @@ export async function executeWorkforceMcpTool(
       return { models: engine.modelRouter.listEndpoints() };
 
     case 'workforce_add_model': {
+      await assertAdminMcp(engine, context, 'cp.admin.models');
       const endpoint = engine.configureModelEndpoint({
         id: typeof args.id === 'string' ? args.id : undefined,
         label: typeof args.label === 'string' ? args.label : `${String(args.provider)} (${String(args.model)})`,
@@ -808,21 +874,29 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_set_default_model': {
+      await assertAdminMcp(engine, context, 'cp.admin.models');
       engine.setDefaultModelEndpoint(String(args.endpointId));
       return { defaultEndpointId: String(args.endpointId) };
     }
 
     case 'workforce_remove_model': {
+      await assertAdminMcp(engine, context, 'cp.admin.models');
       const removed = engine.removeModelEndpoint(String(args.endpointId));
       return { removed };
     }
 
-    case 'workforce_detect_local_models':
+    case 'workforce_detect_local_models': {
+      await assertAdminMcp(engine, context, 'cp.admin.models');
       return detectLocalProviders();
+    }
 
     case 'workforce_list_connectors': {
-      const uid = engine.store.listUsers(engine.orgId).length > 0 ? resolveDefaultUserId(engine, args.userId) : undefined;
-      const bots = engine.store.listBots(engine.orgId);
+      const uid =
+        sessionUser?.id ??
+        (engine.store.listUsers(engine.orgId).length > 0 ? resolveActorUserId(engine, context, args.userId) : undefined);
+      const bots = engine.store
+        .listBots(engine.orgId)
+        .filter((b) => !sessionUser || engine.store.canUserAccessBot(sessionUser, b));
       return {
         connectors: engine.connectors.listConnectors().map((c) => ({
           ...c,
@@ -835,19 +909,21 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_connect_app': {
-      const uid = resolveDefaultUserId(engine, args.userId);
+      const uid = resolveActorUserId(engine, context, args.userId);
       const cid = String(args.connectorId);
       engine.connectors.connectUserOAuth(uid, cid);
       if (args.grantAllBots !== false) {
         for (const b of engine.store.listBots(engine.orgId)) {
-          engine.connectors.grantConnectorToBot(b.id, cid);
+          if (isAdmin || b.ownerUserId === uid) {
+            engine.connectors.grantConnectorToBot(b.id, cid);
+          }
         }
       }
       return { connected: true, userId: uid, connectorId: cid };
     }
 
     case 'workforce_disconnect_app': {
-      const uid = resolveDefaultUserId(engine, args.userId);
+      const uid = resolveActorUserId(engine, context, args.userId);
       engine.connectors.disconnectUserOAuth(uid, String(args.connectorId));
       return { disconnected: true, userId: uid, connectorId: String(args.connectorId) };
     }
@@ -855,6 +931,15 @@ export async function executeWorkforceMcpTool(
     case 'workforce_grant_connector': {
       const botId = String(args.botId);
       const connectorId = String(args.connectorId);
+      const bot = engine.store.getBot(botId, engine.orgId);
+      if (sessionUser) {
+        const authz = await engine.kernel.authorizeControlPlaneAction({
+          actor: sessionUser,
+          resourceId: 'cp.owner.connector_grant',
+          isResourceOwner: Boolean(bot && bot.ownerUserId === sessionUser.id),
+        });
+        if (!authz.allowed) throw new Error('CONNECTOR_GRANT_DENIED: Only the bot owner or an admin may change grants.');
+      }
       const granted = Boolean(args.granted);
       if (granted) engine.connectors.grantConnectorToBot(botId, connectorId);
       else engine.connectors.revokeConnectorFromBot(botId, connectorId);
@@ -862,6 +947,7 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_register_mcp_server': {
+      await assertAdminMcp(engine, context, 'cp.admin.connectors_mcp');
       const id = String(args.id).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
       const connector = engine.connectors.registerCustomMcpServer({
         id,
@@ -881,16 +967,32 @@ export async function executeWorkforceMcpTool(
       return { connector };
     }
 
-    case 'workforce_list_routines':
-      return { routines: engine.routines.listRoutines() };
+    case 'workforce_list_routines': {
+      const all = engine.routines.listRoutines();
+      if (!sessionUser || isAdmin) return { routines: all };
+      const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+      return { routines: all.filter((r) => r.ownerUserId === sessionUser.id || myChIds.has(r.channelId)) };
+    }
 
     case 'workforce_create_routine': {
-      const ownerUserId = resolveDefaultUserId(engine, args.ownerUserId);
+      const ownerUserId = resolveActorUserId(engine, context, args.ownerUserId);
+      const botId = String(args.botId);
+      const channelId = String(args.channelId);
+      if (sessionUser) {
+        const bot = engine.store.getBot(botId, engine.orgId);
+        const ch = engine.store.getChannel(channelId, engine.orgId);
+        if (!bot || !engine.store.canUserAccessBot(sessionUser, bot)) {
+          throw new Error('BOT_ACCESS_DENIED: Cannot create routine for inaccessible bot.');
+        }
+        if (!ch || !ch.memberUserIds.includes(sessionUser.id)) {
+          throw new Error('CHANNEL_ACCESS_DENIED: Cannot create routine in inaccessible channel.');
+        }
+      }
       const intervalMs = Math.max(60_000, Math.round((Number(args.intervalMinutes) || 60) * 60_000));
       const routine = engine.routines.registerRoutine({
         name: String(args.name),
-        botId: String(args.botId),
-        channelId: String(args.channelId),
+        botId,
+        channelId,
         ownerUserId,
         triggerKind: 'interval',
         intervalMs,
@@ -900,29 +1002,69 @@ export async function executeWorkforceMcpTool(
       return { routine };
     }
 
-    case 'workforce_run_routine':
-      return engine.routines.fireRoutine(String(args.routineId));
-
-    case 'workforce_toggle_routine': {
-      engine.routines.setEnabled(String(args.routineId), Boolean(args.enabled));
-      return { routineId: String(args.routineId), enabled: Boolean(args.enabled) };
+    case 'workforce_run_routine': {
+      const rid = String(args.routineId);
+      const r = engine.routines.getRoutine(rid);
+      if (sessionUser && r) {
+        const authz = await engine.kernel.authorizeControlPlaneAction({
+          actor: sessionUser,
+          resourceId: 'cp.owner.routine_manage',
+          isResourceOwner: r.ownerUserId === sessionUser.id,
+        });
+        if (!authz.allowed) throw new Error('ROUTINE_RUN_DENIED: Only the routine owner or an admin may run this routine.');
+      }
+      return engine.routines.fireRoutine(rid);
     }
 
-    case 'workforce_list_memories':
-      return { memories: engine.store.listMemories(engine.orgId) };
+    case 'workforce_toggle_routine': {
+      const rid = String(args.routineId);
+      const r = engine.routines.getRoutine(rid);
+      if (sessionUser && r) {
+        const authz = await engine.kernel.authorizeControlPlaneAction({
+          actor: sessionUser,
+          resourceId: 'cp.owner.routine_manage',
+          isResourceOwner: r.ownerUserId === sessionUser.id,
+        });
+        if (!authz.allowed) throw new Error('ROUTINE_TOGGLE_DENIED: Only the routine owner or an admin may toggle this routine.');
+      }
+      engine.routines.setEnabled(rid, Boolean(args.enabled));
+      return { routineId: rid, enabled: Boolean(args.enabled) };
+    }
 
-    case 'workforce_review_memory':
+    case 'workforce_list_memories': {
+      const all = engine.store.listMemories(engine.orgId);
+      if (!sessionUser) return { memories: all };
+      const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
       return {
-        memory: engine.reviewMemory(String(args.memoryId), args.status as 'approved' | 'paused' | 'expired'),
+        memories: all.filter((m) => {
+          if (m.scope === 'personal') return m.ownerUserId === sessionUser.id;
+          if (m.scope === 'channel') return Boolean(m.channelId && myChIds.has(m.channelId));
+          return true;
+        }),
       };
+    }
 
-    case 'workforce_policy_matrix':
-      return { policyMatrix: engine.kernel.getPolicyMatrix(engine.store.listBots(engine.orgId)) };
+    case 'workforce_review_memory': {
+      const actorUserId = sessionUser ? sessionUser.id : undefined;
+      return {
+        memory: engine.reviewMemory(String(args.memoryId), args.status as 'approved' | 'paused' | 'expired', actorUserId),
+      };
+    }
+
+    case 'workforce_policy_matrix': {
+      const bots = engine.store
+        .listBots(engine.orgId)
+        .filter((b) => !sessionUser || engine.store.canUserAccessBot(sessionUser, b));
+      return { policyMatrix: engine.kernel.getPolicyMatrix(bots) };
+    }
 
     case 'workforce_simulate_policy': {
-      const bot = engine.store.getBot(String(args.botId));
-      const actor = engine.store.getUser(resolveDefaultUserId(engine, args.actorUserId));
+      const bot = engine.store.getBot(String(args.botId), engine.orgId);
+      const actor = engine.store.getUser(resolveActorUserId(engine, context, args.actorUserId), engine.orgId);
       if (!bot || !actor) throw new Error('BOT_OR_USER_NOT_FOUND');
+      if (sessionUser && !engine.store.canUserAccessBot(sessionUser, bot)) {
+        throw new Error('BOT_ACCESS_DENIED');
+      }
       const simulation = await engine.kernel.simulatePolicy({
         bot,
         actorUser: actor,
@@ -935,39 +1077,56 @@ export async function executeWorkforceMcpTool(
 
     case 'workforce_list_audit_events': {
       const limit = typeof args.limit === 'number' ? args.limit : 100;
-      return { events: engine.store.listAuditEvents(engine.orgId, limit) };
+      const all = engine.store.listAuditEvents(engine.orgId, limit);
+      if (!sessionUser || isAdmin) return { events: all };
+      const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+      return { events: all.filter((ev) => ev.actorId === sessionUser.id || (ev.channelId && myChIds.has(ev.channelId))) };
     }
 
     case 'workforce_verify_audit_chain':
       return engine.store.verifyAuditChain(engine.orgId);
 
     case 'workforce_export_audit_csv': {
+      await assertAdminMcp(engine, context, 'cp.admin.audit_export');
       const limit = typeof args.limit === 'number' ? args.limit : 500;
       return { csv: exportAuditCsv(engine.store.listAuditEvents(engine.orgId, limit)) };
     }
 
     case 'workforce_revert_checkpoint': {
-      const actorUserId = resolveDefaultUserId(engine, args.actorUserId);
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       return engine.revertCheckpoint(String(args.checkpointId), actorUserId);
     }
 
-    case 'workforce_list_computers':
-      return { computers: engine.supervisor.listSnapshots(engine.orgId) };
+    case 'workforce_list_computers': {
+      const all = engine.supervisor.listSnapshots(engine.orgId);
+      if (!sessionUser || isAdmin) return { computers: all };
+      const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+      return {
+        computers: all.filter(
+          (c) =>
+            c.scopeKey === `user_${sessionUser.id}` ||
+            (c.scopeKey.startsWith('channel_') && myChIds.has(c.scopeKey.slice('channel_'.length))),
+        ),
+      };
+    }
 
     case 'workforce_take_computer_control': {
-      const uid = resolveDefaultUserId(engine, args.userId);
+      const uid = resolveActorUserId(engine, context, args.userId);
       return { computer: engine.takeComputerControl(String(args.botId), String(args.scopeKey), uid) };
     }
 
     case 'workforce_release_computer_control': {
-      const uid = resolveDefaultUserId(engine, args.userId);
+      const uid = resolveActorUserId(engine, context, args.userId);
       return { computer: engine.releaseComputerControl(String(args.botId), String(args.scopeKey), uid) };
     }
 
-    case 'workforce_list_bridges':
+    case 'workforce_list_bridges': {
+      await assertAdminMcp(engine, context, 'cp.admin.bridges');
       return { bridges: engine.bridges.listSnapshots() };
+    }
 
     case 'workforce_configure_bridge': {
+      await assertAdminMcp(engine, context, 'cp.admin.bridges');
       const bridge = engine.bridges.configureBridge({
         id: typeof args.id === 'string' ? args.id : undefined,
         provider: args.provider === 'teams' ? 'teams' : 'slack',
@@ -988,6 +1147,7 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_update_bridge': {
+      await assertAdminMcp(engine, context, 'cp.admin.bridges');
       const bridge = engine.bridges.updateBridge(String(args.bridgeId), {
         enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
         botId: typeof args.botId === 'string' ? args.botId : undefined,
@@ -1000,15 +1160,21 @@ export async function executeWorkforceMcpTool(
       return { bridge };
     }
 
-    case 'workforce_remove_bridge':
+    case 'workforce_remove_bridge': {
+      await assertAdminMcp(engine, context, 'cp.admin.bridges');
       return { removed: engine.bridges.deleteBridge(String(args.bridgeId)) };
+    }
 
     default:
       throw new Error(`UNKNOWN_MCP_TOOL: ${name}`);
   }
 }
 
-export async function handleMcpJsonRpc(engine: WorkforceEngine, req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+export async function handleMcpJsonRpc(
+  engine: WorkforceEngine,
+  req: JsonRpcRequest,
+  context?: McpExecutionContext,
+): Promise<JsonRpcResponse | null> {
   const id = req.id ?? null;
   try {
     switch (req.method) {
@@ -1034,7 +1200,7 @@ export async function handleMcpJsonRpc(engine: WorkforceEngine, req: JsonRpcRequ
         const toolArgs = (params.arguments && typeof params.arguments === 'object'
           ? params.arguments
           : {}) as Record<string, unknown>;
-        const data = await executeWorkforceMcpTool(engine, toolName, toolArgs);
+        const data = await executeWorkforceMcpTool(engine, toolName, toolArgs, context);
         return {
           jsonrpc: '2.0',
           id,
@@ -1073,7 +1239,7 @@ export function serveMcpStdio(engine: WorkforceEngine): void {
     if (!trimmed) return;
     try {
       const parsed = JSON.parse(trimmed) as JsonRpcRequest;
-      const response = await handleMcpJsonRpc(engine, parsed);
+      const response = await handleMcpJsonRpc(engine, parsed, { localCli: true });
       if (response) {
         process.stdout.write(`${JSON.stringify(response)}\n`);
       }

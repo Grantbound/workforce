@@ -107,10 +107,35 @@ export const SETUP_CAPABILITY_IDS = [
   'workforce_add_user',
 ] as const;
 
+export const CONTROL_PLANE_ADMIN_ACTIONS = [
+  'cp.admin.users',
+  'cp.admin.kill_org',
+  'cp.admin.resume_all',
+  'cp.admin.models',
+  'cp.admin.bridges',
+  'cp.admin.idp',
+  'cp.admin.backup',
+  'cp.admin.audit_export',
+  'cp.admin.connectors_approve',
+  'cp.admin.connectors_mcp',
+  'cp.admin.setup_architect',
+] as const;
+
+export const CONTROL_PLANE_OWNER_ACTIONS = [
+  'cp.owner.bot_manage',
+  'cp.owner.channel_manage',
+  'cp.owner.memory_review',
+  'cp.owner.checkpoint_revert',
+  'cp.owner.kill_bot',
+  'cp.owner.routine_manage',
+  'cp.owner.connector_grant',
+] as const;
+
 const GUARDRAIL_ESCALATED_CAPS = new Set([
   'workspace_write',
   'workspace_delete',
   'mail_send',
+  'computer_navigate',
   'computer_shell',
   'connector_invoke',
   ...SETUP_CAPABILITY_IDS,
@@ -611,6 +636,83 @@ export class GrantboundKernel {
         obligations: [{ type: 'require_confirmation', mode: 'human_review' }, { type: 'write_receipt' }],
       });
     }
+
+    // Control-Plane Administrative Authorization Policies (Invariant 1: @grantbound/core is sole boundary)
+    this.gb.policy.allow({
+      id: 'gb.sys.cp.admin_only',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.admin.*' },
+      priority: 30,
+      conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'admin' }],
+    });
+    this.gb.policy.allow({
+      id: 'gb.sys.cp.owner_or_admin.admin',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.owner.*' },
+      priority: 30,
+      conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'admin' }],
+    });
+    this.gb.policy.allow({
+      id: 'gb.sys.cp.owner_or_admin.owner',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.owner.*' },
+      priority: 25,
+      conditions: [{ field: 'context.isResourceOwner', op: 'eq', value: true }],
+    });
+  }
+
+  async authorizeControlPlaneAction(params: {
+    actor: WorkforceUser;
+    resourceId: string;
+    isResourceOwner?: boolean;
+    context?: Record<string, unknown>;
+  }): Promise<{ allowed: boolean; reasonCode: string }> {
+    if (!params.actor.active) {
+      return { allowed: false, reasonCode: 'ACTOR_INACTIVE' };
+    }
+    const decision = await this.gb.authorize({
+      subject: this.userSubject(params.actor),
+      operation: 'execute',
+      resource: { id: params.resourceId },
+      purpose: 'control_plane_action',
+      context: {
+        orgId: params.actor.orgId,
+        isResourceOwner: Boolean(params.isResourceOwner),
+        ...(params.context ?? {}),
+      },
+    });
+    return { allowed: decision.effect === 'allow', reasonCode: decision.reasonCode };
+  }
+
+  authorizeControlPlaneActionSync(params: {
+    actor: WorkforceUser;
+    resourceId: string;
+    isResourceOwner?: boolean;
+    context?: Record<string, unknown>;
+  }): { allowed: boolean; reasonCode: string } {
+    if (!params.actor.active) {
+      return { allowed: false, reasonCode: 'ACTOR_INACTIVE' };
+    }
+    const req = {
+      subject: this.userSubject(params.actor),
+      operation: 'execute' as const,
+      resource: { id: params.resourceId },
+      purpose: 'control_plane_action',
+      context: {
+        orgId: params.actor.orgId,
+        isResourceOwner: Boolean(params.isResourceOwner),
+        ...(params.context ?? {}),
+      },
+    };
+    const matched = this.gb.policy.matching(req);
+    const priority = matched[0]?.priority;
+    const effective = priority === undefined ? [] : matched.filter((r) => r.priority === priority);
+    const denied = effective.some((r) => r.effect === 'deny');
+    const allowed = !denied && effective.some((r) => r.effect === 'allow');
+    return { allowed, reasonCode: denied ? 'EXPLICIT_DENY' : allowed ? 'ALLOWED' : 'NO_MATCHING_ALLOW' };
   }
 
   botSubject(bot: BotProfile, actorUser: WorkforceUser): Subject {
@@ -659,7 +761,7 @@ export class GrantboundKernel {
       const policy: PolicyInput = {
         id: `bot.${bot.id}.allow.${capId}`,
         principal: { id: principalId },
-        operation: ['discover', 'execute'],
+        operation: ['discover', 'execute', 'delegate'],
         resource: { id: capId },
         priority: 20,
         obligations: [{ type: 'write_receipt' }],

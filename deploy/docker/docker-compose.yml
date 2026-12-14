@@ -18,7 +18,7 @@ services:
       - data
 
   minio:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -30,7 +30,13 @@ services:
       - data
 
   control-plane:
-    image: node:22-alpine
+    image: ${GRANTBOUND_IMAGE:-ghcr.io/grantbound/workforce-control-plane:0.1.0}
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
     working_dir: /app
     command: ["node", "packages/control-plane/dist/src/cli.js", "serve", "--port", "4110"]
@@ -40,14 +46,17 @@ services:
       HOST: "0.0.0.0"
       PORT: "4110"
       GRANTBOUND_DATA_DIR: /data
+      GRANTBOUND_MASTER_KEY: ${GRANTBOUND_MASTER_KEY:?set GRANTBOUND_MASTER_KEY}
+      GRANTBOUND_SCIM_TOKEN: ${GRANTBOUND_SCIM_TOKEN:-}
       DATABASE_URL: postgres://grantbound:${POSTGRES_PASSWORD}@postgres:5432/grantbound_workforce
       S3_ENDPOINT: http://minio:9000
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     volumes:
-      - ../../:/app:ro
       - cp_data:/data
+    tmpfs:
+      - /tmp
     depends_on:
       - postgres
       - minio

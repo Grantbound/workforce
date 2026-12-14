@@ -45,15 +45,21 @@ export function toOcsfEvent(ev: AuditEvent): Record<string, unknown> {
  */
 export function toCefLine(ev: AuditEvent): string {
   const severity = ev.decision === 'killed' ? 8 : ev.guardrailTriggered ? 6 : ev.decision === 'denied' ? 5 : 2;
-  const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/=/g, '\\=');
+  const esc = (s: string) =>
+    s
+      .replace(/\\/g, '\\\\')
+      .replace(/\|/g, '\\|')
+      .replace(/=/g, '\\=')
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n');
   return `CEF:0|Grantbound|Workforce|1.0|${esc(ev.capability)}|${esc(ev.decision)}|${severity}|suser=${esc(ev.actorId)} cs1Label=initiatorKind cs1=${esc(ev.initiatorKind)} cs2Label=guardrailTriggered cs2=${String(ev.guardrailTriggered)} msg=${esc(ev.summary)}`;
 }
 
 /**
- * Sanitizes CSV cells against spreadsheet formula injection (`=`, `+`, `-`, `@`).
+ * Sanitizes CSV cells against spreadsheet formula injection (`=`, `+`, `-`, `@`, including after leading whitespace/tabs/CR).
  */
 export function sanitizeCsvCell(value: string): string {
-  const safe = /^[=+\-@]/.test(value) ? `'${value}` : value;
+  const safe = /^[\s\t\r\n]*[=+\-@]/.test(value) ? `'${value}` : value;
   if (/[",\r\n]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
   }

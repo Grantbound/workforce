@@ -12,6 +12,7 @@ export interface BotComputerRecord {
   botId: string;
   scopeKey: string;
   driver: SandboxDriverKind;
+  isolationMode: 'hardware' | 'simulated';
   status: 'running' | 'suspended' | 'stopped';
   egressPolicy: EgressPolicyConfig;
   controlledByUserId?: string;
@@ -81,6 +82,7 @@ export class ComputerSupervisor {
       botId: params.botId,
       scopeKey: params.scopeKey,
       driver: this.driver,
+      isolationMode: 'simulated',
       status: 'running',
       egressPolicy: params.egressPolicy,
       lastActivityAt: now,

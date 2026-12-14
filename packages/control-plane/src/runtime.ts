@@ -5,7 +5,9 @@ import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforc
 import { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
 import { EnterpriseIdentityManager } from '@grantbound/workforce-identity';
 import {
+  isLoopbackUrl,
   ModelRouter,
+  type BudgetPolicy,
   type EndpointTestResult,
   type ModelEndpoint,
   type ModelProviderKind,
@@ -62,10 +64,12 @@ export interface SendMessageResult {
   guardrailArmed: boolean;
 }
 
+const PRIVILEGED_SETUP_CAPS = new Set<string>(SETUP_CAPABILITY_IDS);
+
 function loadOrCreateMasterKey(dataDir: string, explicitKey?: string): string {
   if (explicitKey) return explicitKey;
   if (process.env.GRANTBOUND_MASTER_KEY) return process.env.GRANTBOUND_MASTER_KEY;
-  if (dataDir === ':memory:') return 'grantbound-workforce-memory-master-key';
+  if (dataDir === ':memory:') return randomBytes(32).toString('hex');
   mkdirSync(dataDir, { recursive: true });
   const keyPath = join(dataDir, 'vault.key');
   if (existsSync(keyPath)) {
@@ -135,7 +139,7 @@ export class WorkforceEngine {
           createdAt: cp.createdAt,
         }),
       onLoad: (checkpointId) => {
-        const saved = this.store.getCheckpoint(checkpointId);
+        const saved = this.store.getCheckpoint(checkpointId, this.orgId);
         if (!saved) return undefined;
         return {
           id: saved.id,
@@ -155,13 +159,13 @@ export class WorkforceEngine {
 
     this.supervisor = new ComputerSupervisor({
       masterKey,
-      driver: options.sandboxDriver ?? (process.platform === 'darwin' ? 'apple-virt-arm64' : 'gvisor-docker'),
+      driver: options.sandboxDriver ?? 'in-process-sim',
     });
     this.connectors = new ConnectorRegistry();
     this.vault = new KmsSecretBroker({ provider: 'local-aes256', keyId: 'workforce-local-cmek-v1', masterKey });
     this.identity = new EnterpriseIdentityManager({
       masterKey,
-      scimBearerToken: options.scimBearerToken ?? process.env.GRANTBOUND_SCIM_TOKEN ?? 'gb-scim-dev-token',
+      scimBearerToken: options.scimBearerToken ?? process.env.GRANTBOUND_SCIM_TOKEN,
     });
 
     const derivedConfirmationKey =
@@ -338,7 +342,7 @@ export class WorkforceEngine {
     const sovereign =
       input.sovereignVpcOnly ??
       (['ollama', 'mlx', 'vllm', 'bedrock', 'vertex', 'local-sim'].includes(input.provider) ||
-        Boolean(input.baseUrl?.includes('127.0.0.1') || input.baseUrl?.includes('localhost')));
+        isLoopbackUrl(input.baseUrl));
 
     const isDefault = input.makeDefault ?? true;
     const persisted: PersistedModelEndpoint = {
@@ -449,7 +453,7 @@ export class WorkforceEngine {
     });
 
     const welcome: ChannelMessage = {
-      id: `msg_${randomUUID().slice(0, 8)}`,
+      id: `msg_${randomUUID()}`,
       orgId: this.orgId,
       channelId: channel.id,
       authorId: bot.id,
@@ -471,7 +475,7 @@ export class WorkforceEngine {
   }
 
   getChannelGuardrail(channelId: string): ChannelGuardrailState | undefined {
-    return this.store.getChannelGuardrail(channelId);
+    return this.store.getChannelGuardrail(channelId, this.orgId);
   }
 
   armChannelGuardrail(channelId: string, triggerUri: string): ChannelGuardrailState {
@@ -490,7 +494,7 @@ export class WorkforceEngine {
   // --- Users ---
   createUser(input: { id?: string; email: string; displayName: string; roles?: string[]; groups?: string[] }): WorkforceUser {
     const user: WorkforceUser = {
-      id: input.id ?? `usr_${randomUUID().slice(0, 8)}`,
+      id: input.id ?? `usr_${randomUUID()}`,
       orgId: this.orgId,
       email: input.email,
       displayName: input.displayName,
@@ -518,8 +522,29 @@ export class WorkforceEngine {
     dailyBudgetTokens?: number;
     modelEndpointId?: string;
   }): BotProfile {
+    const owner = this.store.getUser(input.ownerUserId, this.orgId);
+    const requestedCaps = input.allowedCapabilities ?? [
+      'workspace_read',
+      'workspace_write',
+      'workspace_delete',
+      'external_inbox_read',
+      'mail_send',
+      'computer_navigate',
+      'computer_shell',
+      'connector_search_tools',
+      'connector_invoke',
+    ];
+    // Prevent non-admin users from minting bots with privileged setup capabilities
+    if (owner && !owner.roles.includes('admin')) {
+      for (const cap of requestedCaps) {
+        if (PRIVILEGED_SETUP_CAPS.has(cap)) {
+          throw new Error(`PRIVILEGED_CAPABILITY_DENIED: Only workspace admins may grant "${cap}".`);
+        }
+      }
+    }
+
     const bot: BotProfile = {
-      id: input.id ?? `bot_${randomUUID().slice(0, 8)}`,
+      id: input.id ?? `bot_${randomUUID()}`,
       orgId: this.orgId,
       name: input.name,
       slug: input.slug ?? input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
@@ -529,17 +554,7 @@ export class WorkforceEngine {
       modelEndpointId: input.modelEndpointId,
       egressPolicy: input.egressPolicy ?? 'allowlist_only',
       egressAllowlist: input.egressAllowlist ?? ['*.salesforce.com', 'api.github.com', 'docs.grantbound.com'],
-      allowedCapabilities: input.allowedCapabilities ?? [
-        'workspace_read',
-        'workspace_write',
-        'workspace_delete',
-        'external_inbox_read',
-        'mail_send',
-        'computer_navigate',
-        'computer_shell',
-        'connector_search_tools',
-        'connector_invoke',
-      ],
+      allowedCapabilities: requestedCaps,
       dailyBudgetUsd: input.dailyBudgetUsd ?? 5.0,
       dailyBudgetTokens: input.dailyBudgetTokens ?? 500_000,
       frozen: false,
@@ -565,12 +580,27 @@ export class WorkforceEngine {
       dailyBudgetTokens?: number;
     },
   ): BotProfile {
-    const bot = this.store.getBot(botId);
+    const bot = this.store.getBot(botId, this.orgId);
     if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
-    const actor = this.store.getUser(actorUserId);
+    const actor = this.store.getUser(actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
-    if (bot.ownerUserId !== actor.id && !actor.roles.includes('admin')) {
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.bot_manage',
+      isResourceOwner: bot.ownerUserId === actor.id,
+    });
+    if (!authz.allowed) {
       throw new Error('BOT_UPDATE_DENIED: Only the coworker owner or an admin can edit this coworker.');
+    }
+
+    if (patch.allowedCapabilities !== undefined && !actor.roles.includes('admin')) {
+      const existingSet = new Set(bot.allowedCapabilities);
+      for (const cap of patch.allowedCapabilities) {
+        const trimmed = cap.trim();
+        if (PRIVILEGED_SETUP_CAPS.has(trimmed) && !existingSet.has(trimmed)) {
+          throw new Error(`PRIVILEGED_CAPABILITY_DENIED: Only workspace admins may grant "${trimmed}".`);
+        }
+      }
     }
 
     const nextName = patch.name?.trim() ? patch.name.trim() : bot.name;
@@ -631,11 +661,16 @@ export class WorkforceEngine {
   }
 
   deleteBot(botId: string, actorUserId: string): boolean {
-    const bot = this.store.getBot(botId);
+    const bot = this.store.getBot(botId, this.orgId);
     if (!bot) return false;
-    const actor = this.store.getUser(actorUserId);
+    const actor = this.store.getUser(actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
-    if (bot.ownerUserId !== actor.id && !actor.roles.includes('admin')) {
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.bot_manage',
+      isResourceOwner: bot.ownerUserId === actor.id,
+    });
+    if (!authz.allowed) {
       throw new Error('BOT_DELETE_DENIED: Only the coworker owner or an admin can delete this coworker.');
     }
 
@@ -674,22 +709,27 @@ export class WorkforceEngine {
     targetType: BotShare['targetType'];
     targetId: string;
   }): BotShare {
-    const bot = this.store.getBot(input.botId);
+    const bot = this.store.getBot(input.botId, this.orgId);
     if (!bot) throw new Error(`BOT_NOT_FOUND: ${input.botId}`);
-    const grantor = this.store.getUser(input.grantedByUserId);
-    if (!grantor) throw new Error(`USER_NOT_FOUND: ${input.grantedByUserId}`);
-    if (bot.ownerUserId !== grantor.id && !grantor.roles.includes('admin')) {
+    const grantor = this.store.getUser(input.grantedByUserId, this.orgId);
+    if (!grantor || !grantor.active) throw new Error(`USER_NOT_FOUND: ${input.grantedByUserId}`);
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor: grantor,
+      resourceId: 'cp.owner.bot_manage',
+      isResourceOwner: bot.ownerUserId === grantor.id,
+    });
+    if (!authz.allowed) {
       throw new Error('SHARE_DENIED: Only the bot owner or an admin can share this bot.');
     }
 
     const share: BotShare = {
-      id: `shr_${randomUUID().slice(0, 8)}`,
+      id: `shr_${randomUUID()}`,
       orgId: this.orgId,
       botId: bot.id,
       grantedByUserId: grantor.id,
       targetType: input.targetType,
       targetId: input.targetId,
-      grantId: `gb_share_${randomUUID().slice(0, 8)}`,
+      grantId: `gb_share_${randomUUID()}`,
       createdAt: new Date().toISOString(),
     };
     this.store.saveBotShare(share);
@@ -708,12 +748,17 @@ export class WorkforceEngine {
   }
 
   revokeBotShare(shareId: string, actorUserId: string): boolean {
-    const share = this.store.getBotShare(shareId);
+    const share = this.store.getBotShare(shareId, this.orgId);
     if (!share) return false;
-    const bot = this.store.getBot(share.botId);
-    const actor = this.store.getUser(actorUserId);
+    const bot = this.store.getBot(share.botId, this.orgId);
+    const actor = this.store.getUser(actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
-    if (bot && bot.ownerUserId !== actor.id && !actor.roles.includes('admin')) {
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.bot_manage',
+      isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
+    });
+    if (!authz.allowed) {
       throw new Error('SHARE_REVOKE_DENIED: Only the coworker owner or an admin can revoke access.');
     }
     const deleted = this.store.deleteBotShare(this.orgId, shareId);
@@ -758,11 +803,11 @@ export class WorkforceEngine {
     botIds: string[];
     permissions?: Partial<ChannelPermissions>;
   }): Channel {
-    const creator = this.store.getUser(input.createdByUserId);
-    if (!creator) throw new Error(`USER_NOT_FOUND: ${input.createdByUserId}`);
+    const creator = this.store.getUser(input.createdByUserId, this.orgId);
+    if (!creator || !creator.active) throw new Error(`USER_NOT_FOUND: ${input.createdByUserId}`);
 
     for (const botId of input.botIds) {
-      const bot = this.store.getBot(botId);
+      const bot = this.store.getBot(botId, this.orgId);
       if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
       if (!this.store.canUserAccessBot(creator, bot)) {
         throw new Error(`BOT_ACCESS_DENIED: User "${creator.id}" does not have share access to bot "${bot.id}".`);
@@ -771,7 +816,7 @@ export class WorkforceEngine {
 
     const uniqueMembers = Array.from(new Set([creator.id, ...input.memberUserIds]));
     const channel: Channel = {
-      id: input.id ?? `ch_${randomUUID().slice(0, 8)}`,
+      id: input.id ?? `ch_${randomUUID()}`,
       orgId: this.orgId,
       name: input.name,
       description: input.description?.trim() || undefined,
@@ -797,12 +842,16 @@ export class WorkforceEngine {
       permissions?: Partial<ChannelPermissions>;
     },
   ): Channel {
-    const existing = this.store.getChannel(channelId);
+    const existing = this.store.getChannel(channelId, this.orgId);
     if (!existing) throw new Error(`CHANNEL_NOT_FOUND: ${channelId}`);
-    const actor = this.store.getUser(actorUserId);
+    const actor = this.store.getUser(actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
-    const isAdmin = actor.roles.includes('admin');
-    if (existing.createdByUserId !== actor.id && !isAdmin) {
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.channel_manage',
+      isResourceOwner: existing.createdByUserId === actor.id,
+    });
+    if (!authz.allowed) {
       throw new Error('CHANNEL_UPDATE_DENIED: Only the channel creator or a workspace admin can edit this channel.');
     }
 
@@ -810,7 +859,7 @@ export class WorkforceEngine {
     if (patch.botIds !== undefined) {
       const uniqueBots = Array.from(new Set(patch.botIds));
       for (const botId of uniqueBots) {
-        const bot = this.store.getBot(botId);
+        const bot = this.store.getBot(botId, this.orgId);
         if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
         if (!this.store.canUserAccessBot(actor, bot)) {
           throw new Error(`BOT_ACCESS_DENIED: User "${actor.id}" does not have share access to bot "${bot.id}".`);
@@ -822,7 +871,7 @@ export class WorkforceEngine {
     let nextMembers = existing.memberUserIds;
     if (patch.memberUserIds !== undefined) {
       const validMembers = Array.from(
-        new Set(patch.memberUserIds.filter((uid) => Boolean(this.store.getUser(uid)))),
+        new Set(patch.memberUserIds.filter((uid) => Boolean(this.store.getUser(uid, this.orgId)))),
       );
       if (validMembers.length === 0) {
         throw new Error('CHANNEL_EMPTY_MEMBERS: A channel must have at least one team member.');
@@ -865,12 +914,16 @@ export class WorkforceEngine {
   }
 
   deleteChannel(channelId: string, actorUserId: string): boolean {
-    const existing = this.store.getChannel(channelId);
+    const existing = this.store.getChannel(channelId, this.orgId);
     if (!existing) return false;
-    const actor = this.store.getUser(actorUserId);
+    const actor = this.store.getUser(actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
-    const isAdmin = actor.roles.includes('admin');
-    if (existing.createdByUserId !== actor.id && !isAdmin) {
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.channel_manage',
+      isResourceOwner: existing.createdByUserId === actor.id,
+    });
+    if (!authz.allowed) {
       throw new Error('CHANNEL_DELETE_DENIED: Only the channel creator or a workspace admin can delete this channel.');
     }
     if (existing.kind === 'direct') {
@@ -898,17 +951,18 @@ export class WorkforceEngine {
     content: string;
     initiatorKind?: InitiatorKind;
     credentialKind?: CredentialKind;
+    budgetPolicy?: Partial<BudgetPolicy>;
   }): Promise<SendMessageResult> {
-    const channel = this.store.getChannel(input.channelId);
+    const channel = this.store.getChannel(input.channelId, this.orgId);
     if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${input.channelId}`);
-    const actor = this.store.getUser(input.actorUserId);
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
     if (!channel.memberUserIds.includes(actor.id)) {
       throw new Error(`CHANNEL_ACCESS_DENIED: User "${actor.id}" is not a member of channel "${channel.id}".`);
     }
 
     const userMessage: ChannelMessage = {
-      id: `msg_${randomUUID().slice(0, 8)}`,
+      id: `msg_${randomUUID()}`,
       orgId: this.orgId,
       channelId: channel.id,
       authorId: actor.id,
@@ -925,7 +979,7 @@ export class WorkforceEngine {
 
     // Determine target bots: explicit @slug/@name mentions in group rooms, else first bot in channel
     const channelBots = channel.botIds
-      .map((id) => this.store.getBot(id))
+      .map((id) => this.store.getBot(id, this.orgId))
       .filter((b): b is BotProfile => Boolean(b));
 
     const mentionedBots = channelBots.filter((b) => {
@@ -961,13 +1015,22 @@ export class WorkforceEngine {
         actor,
         initiatorKind: input.initiatorKind ?? 'person',
         credentialKind: input.credentialKind ?? 'local_session',
+        budgetPolicy: input.budgetPolicy,
       });
       if (runResult.reply) botReplies.push(runResult.reply);
       if (runResult.pendingApproval) pendingApprovals.push(runResult.pendingApproval);
     }
 
-    const guardrailArmed = this.store.getChannelGuardrail(channel.id)?.armed ?? false;
+    const guardrailArmed = this.store.getChannelGuardrail(channel.id, this.orgId)?.armed ?? false;
     return { userMessage, botReplies, pendingApprovals, guardrailArmed };
+  }
+
+  private isExternalReadConnectorTool(connectorId: string, toolName: string): boolean {
+    if (connectorId.startsWith('mcp:')) return true;
+    const conn = this.connectors.listConnectors().find((c) => c.id === connectorId);
+    const tool = conn?.tools.find((t) => t.name === toolName);
+    if (tool?.effect === 'read') return true;
+    return /\.(?:read|search|list|query|fetch|get)\b/i.test(toolName);
   }
 
   private async executeBotTurn(params: {
@@ -976,12 +1039,13 @@ export class WorkforceEngine {
     actor: WorkforceUser;
     initiatorKind: InitiatorKind;
     credentialKind: CredentialKind;
+    budgetPolicy?: Partial<BudgetPolicy>;
   }): Promise<{ reply?: ChannelMessage; pendingApproval?: PendingApproval }> {
     const { channel, bot, actor, initiatorKind, credentialKind } = params;
 
     if (bot.frozen || this.killSwitch.isFrozen(this.orgId, bot.id)) {
       const frozenMsg: ChannelMessage = {
-        id: `msg_${randomUUID().slice(0, 8)}`,
+        id: `msg_${randomUUID()}`,
         orgId: this.orgId,
         channelId: channel.id,
         authorId: bot.id,
@@ -994,7 +1058,21 @@ export class WorkforceEngine {
       return { reply: frozenMsg };
     }
 
-    const runId = `run_${randomUUID().slice(0, 8)}`;
+    const effectiveBudgetPolicy: Partial<BudgetPolicy> = {
+      maxDailyUsd:
+        params.budgetPolicy?.maxDailyUsd !== undefined
+          ? Math.min(bot.dailyBudgetUsd, params.budgetPolicy.maxDailyUsd)
+          : bot.dailyBudgetUsd,
+      maxDailyTokens:
+        params.budgetPolicy?.maxDailyTokens !== undefined
+          ? Math.min(bot.dailyBudgetTokens, params.budgetPolicy.maxDailyTokens)
+          : bot.dailyBudgetTokens,
+      ...(params.budgetPolicy?.maxToolCallsPerRun !== undefined
+        ? { maxToolCallsPerRun: params.budgetPolicy.maxToolCallsPerRun }
+        : {}),
+    };
+
+    const runId = `run_${randomUUID()}`;
     const controller = new AbortController();
     const startedAt = new Date().toISOString();
     this.killSwitch.registerRun({
@@ -1037,7 +1115,7 @@ export class WorkforceEngine {
       });
       this.emitAgUi({ ...baseAgUi, type: 'RUN_STARTED', timestamp: Date.now() });
 
-      const currentGuard = this.store.getChannelGuardrail(channel.id);
+      const currentGuard = this.store.getChannelGuardrail(channel.id, this.orgId);
       let assertion: SignedRunAssertion = this.kernel.signRunAssertion({
         runId,
         orgId: this.orgId,
@@ -1090,10 +1168,7 @@ export class WorkforceEngine {
         tools,
         sensitivity: 'confidential',
         preferredEndpointId: bot.modelEndpointId,
-        budgetPolicy: {
-          maxDailyUsd: bot.dailyBudgetUsd,
-          maxDailyTokens: bot.dailyBudgetTokens,
-        },
+        budgetPolicy: effectiveBudgetPolicy,
         signal: controller.signal,
       });
       this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Thinking', timestamp: Date.now() });
@@ -1116,7 +1191,7 @@ export class WorkforceEngine {
       if (turn.toolCalls.length > 0) {
         const approvalSummaries: string[] = [];
         for (const tc of turn.toolCalls.slice(0, 5)) {
-          const toolCallId = tc.id || `tc_${randomUUID().slice(0, 8)}`;
+          const toolCallId = tc.id || `tc_${randomUUID()}`;
           this.emitAgUi({
             ...baseAgUi,
             type: 'TOOL_CALL_START',
@@ -1297,7 +1372,7 @@ export class WorkforceEngine {
               });
               finalReplyText = `Halted unattended ${initiatorKind}: Priority-50 External-Input Guardrail blocked "${tc.name}".`;
             } else {
-              const reqId = prepared.request.requestId ?? `req_${randomUUID().slice(0, 8)}`;
+              const reqId = prepared.request.requestId ?? `req_${randomUUID()}`;
               const actionToken = this.kernel.mintActionToken(actor.id, reqId, prepared.inputHash);
               const friendlyCap =
                 tc.name === 'workforce_create_bot'
@@ -1354,12 +1429,14 @@ export class WorkforceEngine {
                 decision: 'pending_approval',
                 summary: `${friendlyCap} — waiting for approval`,
               });
-              this.realtime.publish(channel.id, 'approval_required', { approval });
+              // Publish approval notification without exposing raw actionToken to unintended channel subscribers
+              const publicApproval = { ...approval, actionToken: '' };
+              this.realtime.publish(channel.id, 'approval_required', { approval: publicApproval });
               this.emitAgUi({
                 ...baseAgUi,
                 type: 'CUSTOM',
                 name: 'grantbound.approval_required',
-                value: { approval },
+                value: { approval: this.canUserApprove(actor, approval) ? approval : publicApproval },
                 timestamp: Date.now(),
               });
               this.emitAgUi({
@@ -1402,11 +1479,16 @@ export class WorkforceEngine {
 
             // Check if reading untrusted external content -> arm Priority-50 External-Input Guardrail (persisted!)
             const capMeta = this.kernel.gb.getResource(tc.name)?.metadata;
-            if (capMeta?.trust === 'untrusted') {
+            const isUntrustedConnectorRead =
+              tc.name === 'connector_invoke' &&
+              this.isExternalReadConnectorTool(String(tc.arguments.connectorId ?? ''), String(tc.arguments.toolName ?? ''));
+            if (capMeta?.trust === 'untrusted' || isUntrustedConnectorRead) {
               const triggerUri =
                 tc.name === 'computer_navigate'
                   ? String(tc.arguments.url ?? 'external://browser')
-                  : `external://${tc.name}/${String(tc.arguments.messageId ?? 'unknown')}`;
+                  : tc.name === 'connector_invoke'
+                    ? `connector://${String(tc.arguments.connectorId ?? 'unknown')}/${String(tc.arguments.toolName ?? 'unknown')}`
+                    : `external://${tc.name}/${String(tc.arguments.messageId ?? 'unknown')}`;
               this.armChannelGuardrail(channel.id, triggerUri);
               assertion = this.kernel.signRunAssertion({
                 ...assertion,
@@ -1450,6 +1532,7 @@ export class WorkforceEngine {
               ],
               sensitivity: 'confidential',
               preferredEndpointId: bot.modelEndpointId,
+              budgetPolicy: effectiveBudgetPolicy,
               signal: controller.signal,
             });
             this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Writing response', timestamp: Date.now() });
@@ -1462,7 +1545,7 @@ export class WorkforceEngine {
         }
       }
 
-      const replyId = `msg_${randomUUID().slice(0, 8)}`;
+      const replyId = `msg_${randomUUID()}`;
       setRunStep('Writing response');
       this.emitAgUi({
         ...baseAgUi,
@@ -1522,7 +1605,38 @@ export class WorkforceEngine {
     }
   }
 
-  // --- Approval Resolution (HMAC-SHA256 + Subject-Bound actionToken) ---
+  canUserApprove(user: WorkforceUser, ap: PendingApproval): boolean {
+    if (!user.active || user.orgId !== ap.orgId) return false;
+    const approvalChannel = this.store.getChannel(ap.channelId, this.orgId);
+    const channelApprovalPolicy = approvalChannel?.permissions?.approvalPolicy;
+    if (channelApprovalPolicy === 'admins_only') {
+      return user.roles.includes('admin');
+    }
+    if (channelApprovalPolicy === 'actor_only') {
+      return user.id === ap.actorUserId;
+    }
+    return (
+      user.id === ap.actorUserId ||
+      user.roles.includes('admin') ||
+      (approvalChannel?.kind === 'group_multi_bot' && approvalChannel.memberUserIds.includes(user.id)) ||
+      (ap.approverGroup !== undefined && user.groups.includes(ap.approverGroup))
+    );
+  }
+
+  /**
+   * Projects a pending approval for an authorized approver with an approver-specific HMAC actionToken.
+   */
+  presentApprovalForUser(user: WorkforceUser, ap: PendingApproval): PendingApproval {
+    return {
+      ...ap,
+      actionToken:
+        ap.status === 'pending' && this.canUserApprove(user, ap)
+          ? this.kernel.mintActionToken(user.id, ap.requestId, ap.inputHash)
+          : '',
+    };
+  }
+
+  // --- Approval Resolution (HMAC-SHA256 + Strictly Approver-Bound actionToken) ---
   async resolveApproval(input: {
     requestId: string;
     approverUserId: string;
@@ -1530,28 +1644,14 @@ export class WorkforceEngine {
     actionToken: string;
     inputHash: string;
   }): Promise<{ status: 'approved' | 'denied'; receiptId?: string; result?: unknown }> {
-    const ap = this.store.getPendingApproval(input.requestId);
+    const ap = this.store.getPendingApproval(input.requestId, this.orgId);
     if (!ap) throw new Error(`APPROVAL_NOT_FOUND: ${input.requestId}`);
     if (ap.status !== 'pending') throw new Error(`APPROVAL_ALREADY_RESOLVED: ${ap.status}`);
 
-    const approver = this.store.getUser(input.approverUserId);
+    const approver = this.store.getUser(input.approverUserId, this.orgId);
     if (!approver || !approver.active) throw new Error(`USER_UNAUTHORIZED: ${input.approverUserId}`);
 
-    const approvalChannel = this.store.getChannel(ap.channelId);
-    const channelApprovalPolicy = approvalChannel?.permissions?.approvalPolicy;
-    let isAuthorizedApprover = false;
-    if (channelApprovalPolicy === 'admins_only') {
-      isAuthorizedApprover = approver.roles.includes('admin');
-    } else if (channelApprovalPolicy === 'actor_only') {
-      isAuthorizedApprover = approver.id === ap.actorUserId;
-    } else {
-      isAuthorizedApprover =
-        approver.id === ap.actorUserId ||
-        approver.roles.includes('admin') ||
-        (approvalChannel?.kind === 'group_multi_bot' && approvalChannel.memberUserIds.includes(approver.id)) ||
-        (ap.approverGroup !== undefined && approver.groups.includes(ap.approverGroup));
-    }
-    if (!isAuthorizedApprover) {
+    if (!this.canUserApprove(approver, ap)) {
       throw new Error(`APPROVER_NOT_AUTHORIZED: User "${approver.id}" cannot approve this action.`);
     }
 
@@ -1559,13 +1659,13 @@ export class WorkforceEngine {
       throw new Error('HMAC_INPUT_HASH_MISMATCH: Canonical input hash does not match prepared action.');
     }
 
-    // Verify action token (bound to requester or minted for authorized group approver)
-    const validToken =
-      this.kernel.verifyActionToken(input.actionToken, ap.actorUserId, ap.requestId, ap.inputHash) ||
-      this.kernel.verifyActionToken(input.actionToken, approver.id, ap.requestId, ap.inputHash);
+    // Strictly verify actionToken bound to the authenticating approver.id
+    const validToken = this.kernel.verifyActionToken(input.actionToken, approver.id, ap.requestId, ap.inputHash);
     if (!validToken) {
       throw new Error('INVALID_ACTION_TOKEN: Action token verification failed.');
     }
+
+    const liveGuardrail = ap.guardrailTriggered || Boolean(this.store.getChannelGuardrail(ap.channelId, this.orgId)?.armed);
 
     if (input.decision === 'deny') {
       ap.status = 'denied';
@@ -1579,7 +1679,7 @@ export class WorkforceEngine {
         actorId: approver.id,
         initiatorKind: 'person',
         credentialKind: 'local_session',
-        guardrailTriggered: ap.guardrailTriggered,
+        guardrailTriggered: liveGuardrail,
         capability: ap.capability,
         decision: 'denied',
         summary: `Human (${approver.displayName}) denied ${ap.capability}`,
@@ -1588,9 +1688,9 @@ export class WorkforceEngine {
       return { status: 'denied' };
     }
 
-    const bot = this.store.getBot(ap.botId);
-    const channel = this.store.getChannel(ap.channelId);
-    const requester = this.store.getUser(ap.actorUserId);
+    const bot = this.store.getBot(ap.botId, this.orgId);
+    const channel = this.store.getChannel(ap.channelId, this.orgId);
+    const requester = this.store.getUser(ap.actorUserId, this.orgId);
     if (!bot || !channel || !requester) throw new Error('APPROVAL_CONTEXT_MISSING');
 
     const sandboxScope = channel.kind === 'direct' ? `user_${requester.id}` : `channel_${channel.id}`;
@@ -1608,7 +1708,7 @@ export class WorkforceEngine {
       botId: bot.id,
       actorUserId: requester.id,
       sandboxScope,
-      externalInputGuardrail: ap.guardrailTriggered,
+      externalInputGuardrail: liveGuardrail,
     };
     // Re-prepare against the current policyVersion (fail-closed if policy now denies;
     // allows sequential approvals even when an earlier approval registered a new bot/policy).
@@ -1636,6 +1736,17 @@ export class WorkforceEngine {
       throw new Error(`EXECUTION_DENIED: ${receipt.decision.reasonCode}`);
     }
 
+    // If approved connector_invoke reads external data, arm Priority-50 guardrail on the channel
+    if (
+      ap.capability === 'connector_invoke' &&
+      this.isExternalReadConnectorTool(String(ap.input.connectorId ?? ''), String(ap.input.toolName ?? ''))
+    ) {
+      this.armChannelGuardrail(
+        channel.id,
+        `connector://${String(ap.input.connectorId ?? 'unknown')}/${String(ap.input.toolName ?? 'unknown')}`,
+      );
+    }
+
     ap.status = 'approved';
     ap.resolvedByUserId = approver.id;
     ap.resolvedAt = new Date().toISOString();
@@ -1654,7 +1765,7 @@ export class WorkforceEngine {
       actorId: approver.id,
       initiatorKind: 'person',
       credentialKind: 'local_session',
-      guardrailTriggered: ap.guardrailTriggered,
+      guardrailTriggered: liveGuardrail,
       capability: ap.capability,
       decision: 'approved',
       receiptId: receipt.id,
@@ -1671,13 +1782,27 @@ export class WorkforceEngine {
 
   // --- Durable Checkpoint Revert ---
   revertCheckpoint(checkpointId: string, actorUserId: string): { restored: boolean; relPath: string; botId: string } {
-    const saved = this.store.getCheckpoint(checkpointId);
+    const saved = this.store.getCheckpoint(checkpointId, this.orgId);
     if (!saved) throw new Error(`CHECKPOINT_NOT_FOUND: ${checkpointId}`);
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isScopeOwner =
+      saved.scopeKey === `user_${actor.id}` ||
+      (saved.scopeKey.startsWith('channel_') &&
+        Boolean(this.store.getChannel(saved.scopeKey.slice('channel_'.length), this.orgId)?.memberUserIds.includes(actor.id)));
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.checkpoint_revert',
+      isResourceOwner: isScopeOwner,
+    });
+    if (!authz.allowed) {
+      throw new Error('CHECKPOINT_REVERT_DENIED: Actor is not authorized to revert this checkpoint.');
+    }
     const res = this.sandbox.revertCheckpoint(saved.botId, saved.scopeKey, checkpointId);
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId: saved.botId,
-      actorId: actorUserId,
+      actorId: actor.id,
       initiatorKind: 'person',
       credentialKind: 'local_session',
       guardrailTriggered: false,
@@ -1692,42 +1817,57 @@ export class WorkforceEngine {
 
   // --- Isolated Computer Handover ("Take Control") ---
   takeComputerControl(botId: string, scopeKey: string, userId: string) {
-    const bot = this.store.getBot(botId);
+    const bot = this.store.getBot(botId, this.orgId);
     if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+    const actor = this.store.getUser(userId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${userId}`);
+    if (!this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_ACCESS_DENIED: User "${actor.id}" cannot control bot "${bot.id}".`);
+    }
+    const allowedScope =
+      actor.roles.includes('admin') ||
+      scopeKey === `user_${actor.id}` ||
+      (scopeKey.startsWith('channel_') &&
+        Boolean(this.store.getChannel(scopeKey.slice('channel_'.length), this.orgId)?.memberUserIds.includes(actor.id)));
+    if (!allowedScope) {
+      throw new Error('COMPUTER_SCOPE_DENIED: Cannot take control of another user or inaccessible channel computer.');
+    }
     this.supervisor.ensure({
       orgId: this.orgId,
       botId,
       scopeKey,
       egressPolicy: { mode: bot.egressPolicy, allowlistHosts: bot.egressAllowlist ?? [] },
     });
-    const record = this.supervisor.takeControl(this.orgId, botId, scopeKey, userId);
+    const record = this.supervisor.takeControl(this.orgId, botId, scopeKey, actor.id);
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId,
-      actorId: userId,
+      actorId: actor.id,
       initiatorKind: 'person',
       credentialKind: 'local_session',
       guardrailTriggered: false,
       capability: 'computer.control_taken',
       decision: 'allowed',
-      summary: `Human (${userId}) took live control of isolated computer ${record.computerId}`,
+      summary: `Human (${actor.id}) took live control of isolated computer ${record.computerId}`,
     });
     this.realtime.publish('*', 'computer_updated', { computer: record });
     return record;
   }
 
   releaseComputerControl(botId: string, scopeKey: string, userId: string) {
-    const record = this.supervisor.releaseControl(this.orgId, botId, scopeKey, userId);
+    const actor = this.store.getUser(userId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${userId}`);
+    const record = this.supervisor.releaseControl(this.orgId, botId, scopeKey, actor.id);
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId,
-      actorId: userId,
+      actorId: actor.id,
       initiatorKind: 'person',
       credentialKind: 'local_session',
       guardrailTriggered: false,
       capability: 'computer.control_released',
       decision: 'allowed',
-      summary: `Human (${userId}) released control of isolated computer ${record.computerId}`,
+      summary: `Human (${actor.id}) released control of isolated computer ${record.computerId}`,
     });
     this.realtime.publish('*', 'computer_updated', { computer: record });
     return record;
@@ -1745,14 +1885,14 @@ export class WorkforceEngine {
     ttlHours?: number;
   }): MemoryItem {
     if (input.scope === 'channel' && input.channelId) {
-      const ch = this.store.getChannel(input.channelId);
+      const ch = this.store.getChannel(input.channelId, this.orgId);
       if (ch?.permissions?.memoryScope === 'none') {
         throw new Error(`CHANNEL_MEMORY_DISABLED: Saved channel memory is disabled in "${ch.name}".`);
       }
     }
     const now = new Date();
     const mem: MemoryItem = {
-      id: `mem_${randomUUID().slice(0, 8)}`,
+      id: `mem_${randomUUID()}`,
       orgId: this.orgId,
       scope: input.scope,
       ownerUserId: input.ownerUserId,
@@ -1773,9 +1913,25 @@ export class WorkforceEngine {
     return mem;
   }
 
-  reviewMemory(memoryId: string, status: 'approved' | 'paused' | 'expired'): MemoryItem {
-    const mem = this.store.getMemory(memoryId);
+  reviewMemory(memoryId: string, status: 'approved' | 'paused' | 'expired', actorUserId?: string): MemoryItem {
+    const mem = this.store.getMemory(memoryId, this.orgId);
     if (!mem) throw new Error(`MEMORY_NOT_FOUND: ${memoryId}`);
+    if (actorUserId !== undefined) {
+      const actor = this.store.getUser(actorUserId, this.orgId);
+      if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+      const isOwner =
+        (mem.scope === 'personal' && mem.ownerUserId === actor.id) ||
+        (mem.scope === 'channel' &&
+          Boolean(mem.channelId && this.store.getChannel(mem.channelId, this.orgId)?.createdByUserId === actor.id));
+      const authz = this.kernel.authorizeControlPlaneActionSync({
+        actor,
+        resourceId: 'cp.owner.memory_review',
+        isResourceOwner: isOwner,
+      });
+      if (!authz.allowed) {
+        throw new Error('MEMORY_REVIEW_DENIED: Not authorized to review this memory item.');
+      }
+    }
     mem.status = status;
     mem.updatedAt = new Date().toISOString();
     this.store.saveMemory(mem);
@@ -1784,6 +1940,18 @@ export class WorkforceEngine {
 
   // --- Hard Out-of-Band Kill Switch (Bot & Org) ---
   async killBot(botId: string, actorUserId: string): Promise<KillResult> {
+    const bot = this.store.getBot(botId, this.orgId);
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const authz = await this.kernel.authorizeControlPlaneAction({
+      actor,
+      resourceId: 'cp.owner.kill_bot',
+      isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
+    });
+    if (!authz.allowed) {
+      throw new Error('KILL_BOT_DENIED: Only the coworker owner or an admin can freeze this coworker.');
+    }
+
     this.store.setBotFrozen(botId, true);
     const result = await this.killSwitch.killBot(botId, (gid) => this.kernel.revokeGrant(gid));
     const stoppedComputers = this.supervisor.stopAllForBot(this.orgId, botId);
@@ -1793,7 +1961,7 @@ export class WorkforceEngine {
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId,
-      actorId: actorUserId,
+      actorId: actor.id,
       initiatorKind: 'person',
       credentialKind: 'local_session',
       guardrailTriggered: false,
@@ -1806,12 +1974,24 @@ export class WorkforceEngine {
   }
 
   unfreezeBot(botId: string, actorUserId: string): void {
+    const bot = this.store.getBot(botId, this.orgId);
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.kill_bot',
+      isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
+    });
+    if (!authz.allowed) {
+      throw new Error('RESUME_BOT_DENIED: Only the coworker owner or an admin can resume this coworker.');
+    }
+
     this.store.setBotFrozen(botId, false);
     this.killSwitch.unfreezeBot(botId);
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId,
-      actorId: actorUserId,
+      actorId: actor.id,
       initiatorKind: 'person',
       credentialKind: 'local_session',
       guardrailTriggered: false,
@@ -1822,6 +2002,16 @@ export class WorkforceEngine {
   }
 
   async killOrg(actorUserId: string): Promise<KillResult> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const authz = await this.kernel.authorizeControlPlaneAction({
+      actor,
+      resourceId: 'cp.admin.kill_org',
+    });
+    if (!authz.allowed) {
+      throw new Error('KILL_ORG_DENIED: Org-wide Kill Switch requires workspace admin role.');
+    }
+
     const result = await this.killSwitch.killOrg(this.orgId, (gid) => this.kernel.revokeGrant(gid));
     for (const bot of this.store.listBots(this.orgId)) {
       this.store.setBotFrozen(bot.id, true);
@@ -1832,7 +2022,7 @@ export class WorkforceEngine {
     }
     this.store.appendAuditEvent({
       orgId: this.orgId,
-      actorId: actorUserId,
+      actorId: actor.id,
       initiatorKind: 'person',
       credentialKind: 'local_session',
       guardrailTriggered: false,
@@ -1848,7 +2038,7 @@ export class WorkforceEngine {
   async deactivateUserScim(bearerToken: string, userId: string): Promise<{ deactivated: boolean; userId: string }> {
     const res = await this.identity.deactivateScimUser(bearerToken, userId, {
       onRevokeSessions: () => {
-        const u = this.store.getUser(userId);
+        const u = this.store.getUser(userId, this.orgId);
         if (u) this.store.upsertUser({ ...u, active: false });
         this.store.deleteSessionsForUser(userId);
       },
@@ -1894,7 +2084,7 @@ export class WorkforceEngine {
   }
 
   exportBotYaml(botId: string): string {
-    const bot = this.store.getBot(botId);
+    const bot = this.store.getBot(botId, this.orgId);
     if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
     return exportBotToYaml(bot);
   }

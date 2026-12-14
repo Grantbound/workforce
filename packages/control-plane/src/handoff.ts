@@ -25,20 +25,30 @@ export interface TypedHandoffResult {
 
 export const HANDOFF_MAX_DEPTH = 3;
 
+// Server-tracked active handoff depth per org:channel so callers cannot reset depth to 0 during nested handoffs.
+const activeChannelHandoffDepth = new Map<string, number>();
+
 /**
  * Typed Multi-Bot Handoff (`bot.handoff`) & Safe Exit (`human.ask`).
  * Enforces four Control Plane invariants (never trusted to the LLM):
- * 1. Visibility check: actor must have access to targetBotId.
- * 2. Depth ceiling: refuses when `currentDepth >= HANDOFF_MAX_DEPTH`.
- * 3. Attenuated `@grantbound/core` delegation grant (`maxDepth: 0`, revoked immediately on completion).
- * 4. Transitive Priority-50 External-Input Guardrail propagation.
+ * 1. Visibility check: actor must have access to targetBotId and be a member of channelId.
+ * 2. Depth ceiling: refuses when `effectiveDepth >= HANDOFF_MAX_DEPTH`.
+ * 3. Attenuated `@grantbound/core` delegation grant (`maxDepth: 0`, fail-closed, revoked immediately on completion).
+ * 4. Transitive Priority-50 External-Input Guardrail propagation (cannot be stripped by caller).
  */
 export async function executeTypedBotHandoff(
   engine: WorkforceEngine,
   req: TypedHandoffRequest,
 ): Promise<TypedHandoffResult> {
-  const depth = req.currentDepth ?? 0;
-  const inheritedGuardrail = Boolean(req.externalInputGuardrail);
+  const depthKey = `${engine.orgId}:${req.channelId}`;
+  const trackedDepth = activeChannelHandoffDepth.get(depthKey) ?? 0;
+  const requestedDepth = typeof req.currentDepth === 'number' && Number.isFinite(req.currentDepth) && req.currentDepth >= 0
+    ? Math.floor(req.currentDepth)
+    : 0;
+  const depth = Math.max(trackedDepth, requestedDepth);
+
+  const liveChannelGuardrail = Boolean(engine.store.getChannelGuardrail(req.channelId, engine.orgId)?.armed);
+  const inheritedGuardrail = Boolean(req.externalInputGuardrail) || liveChannelGuardrail;
 
   if (depth >= HANDOFF_MAX_DEPTH) {
     engine.store.appendAuditEvent({
@@ -56,8 +66,11 @@ export async function executeTypedBotHandoff(
     return { allowed: false, reason: 'HANDOFF_MAX_DEPTH_EXCEEDED', inheritedGuardrail };
   }
 
-  const channel = engine.store.getChannel(req.channelId);
-  if (channel?.permissions && channel.permissions.allowBotHandoffs === false) {
+  const channel = engine.store.getChannel(req.channelId, engine.orgId);
+  if (!channel) {
+    return { allowed: false, reason: 'CHANNEL_NOT_FOUND', inheritedGuardrail };
+  }
+  if (channel.permissions && channel.permissions.allowBotHandoffs === false) {
     engine.store.appendAuditEvent({
       orgId: engine.orgId,
       channelId: req.channelId,
@@ -73,10 +86,18 @@ export async function executeTypedBotHandoff(
     return { allowed: false, reason: 'HANDOFF_DISABLED_IN_CHANNEL', inheritedGuardrail };
   }
 
-  const actor = engine.store.getUser(req.actorUserId);
-  const fromBot = engine.store.getBot(req.fromBotId);
-  const targetBot = engine.store.getBot(req.targetBotId);
-  if (!actor || !fromBot || !targetBot || !engine.store.canUserAccessBot(actor, targetBot)) {
+  const actor = engine.store.getUser(req.actorUserId, engine.orgId);
+  const fromBot = engine.store.getBot(req.fromBotId, engine.orgId);
+  const targetBot = engine.store.getBot(req.targetBotId, engine.orgId);
+  if (
+    !actor ||
+    !actor.active ||
+    !channel.memberUserIds.includes(actor.id) ||
+    !fromBot ||
+    !targetBot ||
+    !engine.store.canUserAccessBot(actor, fromBot) ||
+    !engine.store.canUserAccessBot(actor, targetBot)
+  ) {
     engine.store.appendAuditEvent({
       orgId: engine.orgId,
       channelId: req.channelId,
@@ -94,8 +115,25 @@ export async function executeTypedBotHandoff(
 
   const fromSub = engine.kernel.botSubject(fromBot, actor);
   const toSub = engine.kernel.botSubject(targetBot, actor);
-  let grantId = `dlg_handoff_${randomUUID().slice(0, 8)}`;
-  const sharedCap = fromBot.allowedCapabilities[0] ?? 'workspace_read';
+  const sharedCap = fromBot.allowedCapabilities.find((c) => targetBot.allowedCapabilities.includes(c))
+    ?? fromBot.allowedCapabilities[0];
+  if (!sharedCap) {
+    engine.store.appendAuditEvent({
+      orgId: engine.orgId,
+      channelId: req.channelId,
+      botId: req.fromBotId,
+      actorId: req.actorUserId,
+      initiatorKind: 'handoff',
+      credentialKind: 'system',
+      guardrailTriggered: inheritedGuardrail,
+      capability: 'bot.handoff',
+      decision: 'denied',
+      summary: `Refused bot.handoff: source bot "${fromBot.id}" has no delegatable capabilities`,
+    });
+    return { allowed: false, reason: 'DELEGATION_GRANT_DENIED', inheritedGuardrail };
+  }
+
+  let grantId: string;
   try {
     const grant = await engine.kernel.issueDelegationGrant({
       fromSubject: fromSub,
@@ -105,8 +143,20 @@ export async function executeTypedBotHandoff(
       ttlMs: 5 * 60_000,
     });
     grantId = grant.id;
-  } catch {
-    // Fallback if @grantbound/core rejects delegation for non-delegatable capability
+  } catch (err) {
+    engine.store.appendAuditEvent({
+      orgId: engine.orgId,
+      channelId: req.channelId,
+      botId: req.fromBotId,
+      actorId: req.actorUserId,
+      initiatorKind: 'handoff',
+      credentialKind: 'system',
+      guardrailTriggered: inheritedGuardrail,
+      capability: 'bot.handoff',
+      decision: 'denied',
+      summary: `Refused bot.handoff: @grantbound/core rejected delegation (${err instanceof Error ? err.message : String(err)})`,
+    });
+    return { allowed: false, reason: 'DELEGATION_GRANT_DENIED', inheritedGuardrail };
   }
 
   // Transitive Priority-50 External-Input Guardrail propagation
@@ -114,6 +164,7 @@ export async function executeTypedBotHandoff(
     engine.armChannelGuardrail(req.channelId, req.guardrailTriggerUri ?? `handoff://${fromBot.slug}->${targetBot.slug}`);
   }
 
+  activeChannelHandoffDepth.set(depthKey, depth + 1);
   try {
     const prompt = [
       `@${targetBot.slug} [Handoff from ${fromBot.name} | depth=${depth + 1} | guardrail=${inheritedGuardrail}]`,
@@ -152,6 +203,11 @@ export async function executeTypedBotHandoff(
       inheritedGuardrail,
     };
   } finally {
+    if (trackedDepth === 0) {
+      activeChannelHandoffDepth.delete(depthKey);
+    } else {
+      activeChannelHandoffDepth.set(depthKey, trackedDepth);
+    }
     await engine.kernel.revokeGrant(grantId).catch(() => {});
   }
 }
@@ -164,9 +220,9 @@ export function askHumanEscalation(
   engine: WorkforceEngine,
   input: { channelId: string; botId: string; actorUserId: string; question: string; reason: string },
 ): ChannelMessage {
-  const bot = engine.store.getBot(input.botId);
+  const bot = engine.store.getBot(input.botId, engine.orgId);
   const msg: ChannelMessage = {
-    id: `msg_${randomUUID().slice(0, 8)}`,
+    id: `msg_${randomUUID()}`,
     orgId: engine.orgId,
     channelId: input.channelId,
     authorId: input.botId,

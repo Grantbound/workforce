@@ -45,7 +45,7 @@ export class RoutineScheduler {
   }): RoutineDefinition {
     const now = new Date();
     const routine: RoutineDefinition = {
-      id: input.id ?? `rt_${randomUUID().slice(0, 8)}`,
+      id: input.id ?? `rt_${randomUUID()}`,
       orgId: this.engine.orgId,
       name: input.name,
       botId: input.botId,
@@ -56,7 +56,7 @@ export class RoutineScheduler {
       webhookSecret: input.webhookSecret,
       prompt: input.prompt,
       enabled: true,
-      maxDailyUsd: input.maxDailyUsd ?? 2.0,
+      maxDailyUsd: Number.isFinite(input.maxDailyUsd) && (input.maxDailyUsd ?? 0) > 0 ? input.maxDailyUsd! : 2.0,
       nextRunAt:
         input.triggerKind === 'interval' && input.intervalMs
           ? new Date(now.getTime() + input.intervalMs).toISOString()
@@ -65,6 +65,10 @@ export class RoutineScheduler {
     };
     this.routines.set(routine.id, routine);
     return routine;
+  }
+
+  getRoutine(routineId: string): RoutineDefinition | undefined {
+    return this.routines.get(routineId);
   }
 
   listRoutines(): RoutineDefinition[] {
@@ -85,6 +89,11 @@ export class RoutineScheduler {
       return { fired: false, reason: 'BOT_FROZEN_BY_KILL_SWITCH' };
     }
 
+    // Invariant 2: Any webhook-triggered routine carries untrusted external input and MUST arm Priority-50 BEFORE execution.
+    if (r.triggerKind === 'webhook' || webhookPayload !== undefined) {
+      this.engine.armChannelGuardrail(r.channelId, `webhook://${r.id}`);
+    }
+
     const content = webhookPayload ? `${r.prompt}\n\nWebhook payload:\n${webhookPayload}` : r.prompt;
     await this.engine.sendMessage({
       channelId: r.channelId,
@@ -92,6 +101,7 @@ export class RoutineScheduler {
       content,
       initiatorKind: r.triggerKind === 'webhook' ? 'webhook' : 'routine',
       credentialKind: 'system',
+      budgetPolicy: { maxDailyUsd: r.maxDailyUsd },
     });
 
     const now = new Date();

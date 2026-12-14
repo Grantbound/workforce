@@ -1,29 +1,43 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
+import { SETUP_CAPABILITY_IDS } from './kernel.js';
 import type { BotProfile } from './types.js';
 
 export interface EncryptedBackupEnvelope {
   format: 'grantbound-workforce-backup-v1';
   algorithm: 'aes-256-gcm';
+  kdf?: 'scrypt-v1';
+  saltBase64?: string;
   ivBase64: string;
   authTagBase64: string;
   ciphertextBase64: string;
   createdAt: string;
 }
 
-function deriveKey(passphraseOrKey: string): Buffer {
+const BACKUP_AAD = Buffer.from('grantbound-workforce-backup-v1', 'utf8');
+const PRIVILEGED_SETUP_CAPS = new Set<string>(SETUP_CAPABILITY_IDS);
+
+function deriveLegacySha256Key(passphraseOrKey: string): Buffer {
   return createHash('sha256').update(passphraseOrKey).digest();
 }
 
+function deriveScryptKey(passphraseOrKey: string, salt: Buffer): Buffer {
+  return scryptSync(passphraseOrKey, salt, 32);
+}
+
 export function encryptBackupPayload(payload: unknown, masterKey: string): EncryptedBackupEnvelope {
-  const key = deriveKey(masterKey);
+  const salt = randomBytes(16);
+  const key = deriveScryptKey(masterKey, salt);
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(BACKUP_AAD);
   const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return {
     format: 'grantbound-workforce-backup-v1',
     algorithm: 'aes-256-gcm',
+    kdf: 'scrypt-v1',
+    saltBase64: salt.toString('base64'),
     ivBase64: iv.toString('base64'),
     authTagBase64: authTag.toString('base64'),
     ciphertextBase64: encrypted.toString('base64'),
@@ -35,11 +49,21 @@ export function decryptBackupPayload<T = unknown>(envelope: EncryptedBackupEnvel
   if (envelope.format !== 'grantbound-workforce-backup-v1') {
     throw new Error(`UNSUPPORTED_BACKUP_FORMAT: ${envelope.format}`);
   }
-  const key = deriveKey(masterKey);
   const iv = Buffer.from(envelope.ivBase64, 'base64');
   const authTag = Buffer.from(envelope.authTagBase64, 'base64');
   const ciphertext = Buffer.from(envelope.ciphertextBase64, 'base64');
+
+  let key: Buffer;
+  const useScrypt = envelope.kdf === 'scrypt-v1' && Boolean(envelope.saltBase64);
+  if (useScrypt) {
+    key = deriveScryptKey(masterKey, Buffer.from(envelope.saltBase64!, 'base64'));
+  } else {
+    key = deriveLegacySha256Key(masterKey);
+  }
   const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  if (useScrypt) {
+    decipher.setAAD(BACKUP_AAD);
+  }
   decipher.setAuthTag(authTag);
   const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   return JSON.parse(decrypted.toString('utf8')) as T;
@@ -85,10 +109,54 @@ export function exportBotToYaml(bot: BotProfile): string {
   return lines.join('\n') + '\n';
 }
 
+function validateAndSanitizeBotBundle(bundle: PortableBotBundle): PortableBotBundle {
+  const name = String(bundle.metadata?.name ?? '').trim();
+  const slug = String(bundle.metadata?.slug ?? '').trim();
+  const botKind = bundle.metadata?.botKind;
+  if (!name || !slug) {
+    throw new Error('INVALID_BOT_YAML: metadata.name and metadata.slug are required.');
+  }
+  if (botKind !== 'personal' && botKind !== 'specialist') {
+    throw new Error(`INVALID_BOT_YAML: invalid botKind "${String(botKind)}".`);
+  }
+  const egressPolicy = bundle.spec?.egressPolicy;
+  if (egressPolicy !== 'deny_all' && egressPolicy !== 'allowlist_only' && egressPolicy !== 'internal_only') {
+    throw new Error(`INVALID_BOT_YAML: invalid egressPolicy "${String(egressPolicy)}".`);
+  }
+  const dailyBudgetUsd = Number(bundle.spec?.dailyBudgetUsd);
+  const dailyBudgetTokens = Number(bundle.spec?.dailyBudgetTokens);
+  if (!Number.isFinite(dailyBudgetUsd) || dailyBudgetUsd <= 0) {
+    throw new Error('INVALID_BOT_YAML: dailyBudgetUsd must be a finite positive number.');
+  }
+  if (!Number.isFinite(dailyBudgetTokens) || dailyBudgetTokens <= 0) {
+    throw new Error('INVALID_BOT_YAML: dailyBudgetTokens must be a finite positive number.');
+  }
+  const rawCaps = Array.isArray(bundle.spec?.allowedCapabilities) ? bundle.spec.allowedCapabilities : [];
+  const sanitizedCaps = Array.from(
+    new Set(
+      rawCaps
+        .map((c) => String(c).trim())
+        .filter((c) => c.length > 0 && !PRIVILEGED_SETUP_CAPS.has(c)),
+    ),
+  );
+  return {
+    apiVersion: 'grantbound.workforce/v1',
+    kind: 'BotTemplate',
+    metadata: { name, slug, botKind },
+    spec: {
+      rolePrompt: String(bundle.spec?.rolePrompt ?? '').trim() || 'You are a helpful AI coworker.',
+      egressPolicy,
+      dailyBudgetUsd,
+      dailyBudgetTokens,
+      allowedCapabilities: sanitizedCaps,
+    },
+  };
+}
+
 export function parseBotYaml(raw: string): PortableBotBundle {
   const trimmed = raw.trim();
   if (trimmed.startsWith('{')) {
-    return JSON.parse(trimmed) as PortableBotBundle;
+    return validateAndSanitizeBotBundle(JSON.parse(trimmed) as PortableBotBundle);
   }
   const getScalar = (key: string): string => {
     const match = trimmed.match(new RegExp(`^\\s*${key}:\\s*(.+)$`, 'm'));
@@ -106,7 +174,7 @@ export function parseBotYaml(raw: string): PortableBotBundle {
       return val.startsWith('"') ? (JSON.parse(val) as string) : val;
     });
 
-  return {
+  return validateAndSanitizeBotBundle({
     apiVersion: 'grantbound.workforce/v1',
     kind: 'BotTemplate',
     metadata: {
@@ -121,5 +189,5 @@ export function parseBotYaml(raw: string): PortableBotBundle {
       dailyBudgetTokens: Number(getScalar('dailyBudgetTokens')),
       allowedCapabilities,
     },
-  };
+  });
 }

@@ -4,7 +4,21 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { generateSessionToken, SESSION_COOKIE_NAME } from '../src/auth.js';
 import { PostgresNotifyRealtimeBus, WorkforceEngine, createWorkforceServer } from '../src/index.js';
+
+function mintSessionCookie(engine: WorkforceEngine, userId: string): string {
+  const { token, tokenHash } = generateSessionToken();
+  const now = new Date();
+  engine.store.saveSession({
+    tokenHash,
+    orgId: engine.orgId,
+    userId,
+    expiresAt: new Date(now.getTime() + 3600_000).toISOString(),
+    createdAt: now.toISOString(),
+  });
+  return `${SESSION_COOKIE_NAME}=${token}`;
+}
 
 async function startTestServer(engine: WorkforceEngine) {
   const server = createWorkforceServer({ engine });
@@ -73,6 +87,7 @@ test('Dry-Run Policy Simulator evaluates Grantbound deny-by-default and Priority
   const engine = new WorkforceEngine({ dataDir: ':memory:', orgId: 'acme' });
   try {
     const alice = engine.createUser({ id: 'usr_alice', email: 'alice@acme.local', displayName: 'Alice', roles: ['admin'] });
+    const aliceCookie = mintSessionCookie(engine, alice.id);
     const bot = engine.createBot({
       id: 'bot_sim',
       name: 'Sim Bot',
@@ -85,10 +100,9 @@ test('Dry-Run Policy Simulator evaluates Grantbound deny-by-default and Priority
       // 1. Routine + workspace_write + armed guardrail -> HALTED
       const r1 = await fetch(`${srv.baseUrl}/api/v1/orgs/acme/policies/simulate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({
           botId: bot.id,
-          actorUserId: alice.id,
           capability: 'workspace_write',
           initiatorKind: 'routine',
           externalInputGuardrail: true,
@@ -102,10 +116,9 @@ test('Dry-Run Policy Simulator evaluates Grantbound deny-by-default and Priority
       // 2. Ungranted capability mail_send -> DENIED by denyByDefault()
       const r2 = await fetch(`${srv.baseUrl}/api/v1/orgs/acme/policies/simulate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({
           botId: bot.id,
-          actorUserId: alice.id,
           capability: 'mail_send',
           initiatorKind: 'person',
           externalInputGuardrail: false,
@@ -125,6 +138,7 @@ test('Isolated Computer Take Control lock blocks bot navigation and releases cle
   const engine = new WorkforceEngine({ dataDir: ':memory:', orgId: 'acme' });
   try {
     const alice = engine.createUser({ id: 'usr_alice', email: 'alice@acme.local', displayName: 'Alice', roles: ['admin'] });
+    const aliceCookie = mintSessionCookie(engine, alice.id);
     const bot = engine.createBot({
       id: 'bot_nav',
       name: 'Browser Bot',
@@ -153,8 +167,8 @@ test('Isolated Computer Take Control lock blocks bot navigation and releases cle
       // Human takes exclusive control via HTTP API
       const takeRes = await fetch(`${srv.baseUrl}/api/v1/orgs/acme/computers/${bot.id}/take-control`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scopeKey: `user_${alice.id}`, userId: alice.id }),
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ scopeKey: `user_${alice.id}` }),
       });
       assert.equal(takeRes.status, 200);
 
@@ -164,8 +178,8 @@ test('Isolated Computer Take Control lock blocks bot navigation and releases cle
       // Release control restores bot execution
       const relRes = await fetch(`${srv.baseUrl}/api/v1/orgs/acme/computers/${bot.id}/release-control`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scopeKey: `user_${alice.id}`, userId: alice.id }),
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ scopeKey: `user_${alice.id}` }),
       });
       assert.equal(relRes.status, 200);
       engine.supervisor.assertBotMayAct('acme', bot.id, `user_${alice.id}`);
@@ -269,6 +283,7 @@ test('Org-wide Kill Switch freezes all bots, stops all computers, and disables a
   const srv = await startTestServer(engine);
   try {
     const alice = engine.createUser({ id: 'usr_alice', email: 'alice@acme.local', displayName: 'Alice', roles: ['admin'] });
+    const aliceCookie = mintSessionCookie(engine, alice.id);
     const b1 = engine.createBot({ id: 'bot_1', name: 'Bot 1', ownerUserId: alice.id, rolePrompt: '1' });
     const b2 = engine.createBot({ id: 'bot_2', name: 'Bot 2', ownerUserId: alice.id, rolePrompt: '2' });
     const ch = engine.createChannel({ name: 'Ops', kind: 'direct', createdByUserId: alice.id, memberUserIds: [alice.id], botIds: [b1.id] });
@@ -277,8 +292,8 @@ test('Org-wide Kill Switch freezes all bots, stops all computers, and disables a
 
     const res = await fetch(`${srv.baseUrl}/api/v1/orgs/acme/kill-org`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actorUserId: alice.id }),
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({}),
     });
     assert.equal(res.status, 200);
     assert.equal(engine.store.getBot(b1.id)?.frozen, true);
@@ -295,6 +310,8 @@ test('SIEM HTTP exports (CSV, OCSF, CEF) and PostgresNotifyRealtimeBus cross-rep
   const engine = new WorkforceEngine({ dataDir: ':memory:', orgId: 'acme' });
   const srv = await startTestServer(engine);
   try {
+    const alice = engine.createUser({ id: 'usr_alice', email: 'alice@acme.local', displayName: 'Alice', roles: ['admin'] });
+    const aliceCookie = mintSessionCookie(engine, alice.id);
     engine.store.appendAuditEvent({
       orgId: 'acme',
       botId: 'bot_1',
@@ -308,9 +325,9 @@ test('SIEM HTTP exports (CSV, OCSF, CEF) and PostgresNotifyRealtimeBus cross-rep
     });
 
     const [csvRes, ocsfRes, cefRes] = await Promise.all([
-      fetch(`${srv.baseUrl}/api/v1/orgs/acme/audit/export.csv`),
-      fetch(`${srv.baseUrl}/api/v1/orgs/acme/audit/export.ocsf`),
-      fetch(`${srv.baseUrl}/api/v1/orgs/acme/audit/export.cef`),
+      fetch(`${srv.baseUrl}/api/v1/orgs/acme/audit/export.csv`, { headers: { Cookie: aliceCookie } }),
+      fetch(`${srv.baseUrl}/api/v1/orgs/acme/audit/export.ocsf`, { headers: { Cookie: aliceCookie } }),
+      fetch(`${srv.baseUrl}/api/v1/orgs/acme/audit/export.cef`, { headers: { Cookie: aliceCookie } }),
     ]);
     assert.equal(csvRes.status, 200);
     assert.equal(ocsfRes.status, 200);

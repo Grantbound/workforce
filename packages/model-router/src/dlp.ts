@@ -24,15 +24,28 @@ export const DEFAULT_DLP_RULES: readonly DlpRule[] = [
     replacement: '[REDACTED:AWS_KEY]',
   },
   {
+    id: 'private_key_pem',
+    label: 'PEM Private Key',
+    pattern: /-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----[\s\S]{0,8192}?-----END [A-Z ]{0,32}PRIVATE KEY-----/g,
+    replacement: '[REDACTED:PRIVATE_KEY]',
+  },
+  {
     id: 'bearer_token',
     label: 'Bearer / API Secret',
-    pattern: /\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+    pattern:
+      /\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/g,
     replacement: '[REDACTED:API_SECRET]',
+  },
+  {
+    id: 'jwt_token',
+    label: 'JWT Bearer Token',
+    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    replacement: '[REDACTED:JWT]',
   },
   {
     id: 'credit_card',
     label: 'Payment Card',
-    pattern: /\b(?:\d[ -]*?){13,16}\b/g,
+    pattern: /\b(?:\d{4}(?:[ -]\d{4}){2,3}|\d{13,16})\b/g,
     replacement: '[REDACTED:CARD]',
   },
 ];

@@ -43,6 +43,16 @@ resource "aws_s3_bucket" "audit_worm" {
   object_lock_enabled = true
 }
 
+resource "aws_s3_bucket_object_lock_configuration" "audit_worm" {
+  bucket = aws_s3_bucket.audit_worm.id
+  rule {
+    default_retention {
+      mode = "COMPLIANCE"
+      days = 365
+    }
+  }
+}
+
 resource "aws_s3_bucket_server_side_encryption_configuration" "audit_worm" {
   bucket = aws_s3_bucket.audit_worm.id
   rule {

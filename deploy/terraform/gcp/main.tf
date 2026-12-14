@@ -74,5 +74,12 @@ resource "google_container_node_pool" "sandbox_gvisor" {
     sandbox_config {
       sandbox_type = "gvisor"
     }
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+    shielded_instance_config {
+      enable_secure_boot          = true
+      enable_integrity_monitoring = true
+    }
   }
 }

@@ -6,11 +6,28 @@ export * from './egress-proxy.js';
 /** Ambient environment allowlist passed to bot sandbox shells (zero enterprise secrets). */
 const SAFE_SHELL_ENV_KEYS = new Set(['PATH', 'HOME', 'LANG', 'LC_ALL', 'TERM', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY']);
 
+function sanitizeProxyEnvValue(raw: string): string | undefined {
+  try {
+    const parsed = new URL(raw);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    if (raw.includes('@')) return undefined;
+    return raw;
+  }
+}
+
 export function scrubSandboxEnv(env: Record<string, string | undefined>): Record<string, string> {
   const clean: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     if (v !== undefined && SAFE_SHELL_ENV_KEYS.has(k)) {
-      clean[k] = v;
+      if (k === 'HTTP_PROXY' || k === 'HTTPS_PROXY') {
+        const sanitized = sanitizeProxyEnvValue(v);
+        if (sanitized) clean[k] = sanitized;
+      } else {
+        clean[k] = v;
+      }
     }
   }
   return clean;

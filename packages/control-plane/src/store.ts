@@ -315,8 +315,12 @@ export class WorkforceStore {
     return row?.password_hash ? String(row.password_hash) : undefined;
   }
 
-  getUser(userId: string): WorkforceUser | undefined {
-    const row = this.db.prepare('SELECT * FROM ws_users WHERE id = ?').get(userId) as Record<string, unknown> | undefined;
+  getUser(userId: string, orgId?: string): WorkforceUser | undefined {
+    const row = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_users WHERE id = ? AND org_id = ?').get(userId, orgId)
+        : this.db.prepare('SELECT * FROM ws_users WHERE id = ?').get(userId)
+    ) as Record<string, unknown> | undefined;
     return row ? this.mapUser(row) : undefined;
   }
 
@@ -368,6 +372,10 @@ export class WorkforceStore {
     this.db.prepare('DELETE FROM ws_sessions WHERE user_id = ?').run(userId);
   }
 
+  deleteSessionsForUserExcept(userId: string, keepTokenHash: string): void {
+    this.db.prepare('DELETE FROM ws_sessions WHERE user_id = ? AND token_hash != ?').run(userId, keepTokenHash);
+  }
+
   private mapUser(r: Record<string, unknown>): WorkforceUser {
     return {
       id: String(r.id),
@@ -409,8 +417,12 @@ export class WorkforceStore {
       );
   }
 
-  getBot(botId: string): BotProfile | undefined {
-    const row = this.db.prepare('SELECT * FROM ws_bots WHERE id = ?').get(botId) as Record<string, unknown> | undefined;
+  getBot(botId: string, orgId?: string): BotProfile | undefined {
+    const row = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_bots WHERE id = ? AND org_id = ?').get(botId, orgId)
+        : this.db.prepare('SELECT * FROM ws_bots WHERE id = ?').get(botId)
+    ) as Record<string, unknown> | undefined;
     return row ? this.mapBot(row) : undefined;
   }
 
@@ -471,8 +483,12 @@ export class WorkforceStore {
       );
   }
 
-  getBotShare(shareId: string): BotShare | undefined {
-    const r = this.db.prepare('SELECT * FROM ws_bot_shares WHERE id = ?').get(shareId) as Record<string, unknown> | undefined;
+  getBotShare(shareId: string, orgId?: string): BotShare | undefined {
+    const r = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_bot_shares WHERE id = ? AND org_id = ?').get(shareId, orgId)
+        : this.db.prepare('SELECT * FROM ws_bot_shares WHERE id = ?').get(shareId)
+    ) as Record<string, unknown> | undefined;
     if (!r) return undefined;
     return {
       id: String(r.id),
@@ -511,6 +527,7 @@ export class WorkforceStore {
   }
 
   canUserAccessBot(user: WorkforceUser, bot: BotProfile): boolean {
+    if (user.orgId !== bot.orgId) return false;
     if (bot.ownerUserId === user.id) return true;
     if (user.roles.includes('admin')) return true;
     const shares = this.listBotShares(bot.orgId, bot.id);
@@ -551,8 +568,12 @@ export class WorkforceStore {
     return Number(info.changes) > 0;
   }
 
-  getChannel(channelId: string): Channel | undefined {
-    const row = this.db.prepare('SELECT * FROM ws_channels WHERE id = ?').get(channelId) as Record<string, unknown> | undefined;
+  getChannel(channelId: string, orgId?: string): Channel | undefined {
+    const row = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_channels WHERE id = ? AND org_id = ?').get(channelId, orgId)
+        : this.db.prepare('SELECT * FROM ws_channels WHERE id = ?').get(channelId)
+    ) as Record<string, unknown> | undefined;
     return row ? this.mapChannel(row) : undefined;
   }
 
@@ -667,10 +688,12 @@ export class WorkforceStore {
       );
   }
 
-  getPendingApproval(requestId: string): PendingApproval | undefined {
-    const r = this.db.prepare('SELECT * FROM ws_pending_approvals WHERE request_id = ?').get(requestId) as
-      | Record<string, unknown>
-      | undefined;
+  getPendingApproval(requestId: string, orgId?: string): PendingApproval | undefined {
+    const r = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_pending_approvals WHERE request_id = ? AND org_id = ?').get(requestId, orgId)
+        : this.db.prepare('SELECT * FROM ws_pending_approvals WHERE request_id = ?').get(requestId)
+    ) as Record<string, unknown> | undefined;
     return r ? this.mapApproval(r) : undefined;
   }
 
@@ -732,8 +755,12 @@ export class WorkforceStore {
       );
   }
 
-  getMemory(id: string): MemoryItem | undefined {
-    const r = this.db.prepare('SELECT * FROM ws_memories WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  getMemory(id: string, orgId?: string): MemoryItem | undefined {
+    const r = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_memories WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.db.prepare('SELECT * FROM ws_memories WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
     return r ? this.mapMemory(r) : undefined;
   }
 
@@ -794,10 +821,12 @@ export class WorkforceStore {
       .run(state.channelId, state.orgId, state.armed ? 1 : 0, state.triggerUri ?? null, state.armedAt);
   }
 
-  getChannelGuardrail(channelId: string): ChannelGuardrailState | undefined {
-    const r = this.db.prepare('SELECT * FROM ws_channel_guardrails WHERE channel_id = ?').get(channelId) as
-      | Record<string, unknown>
-      | undefined;
+  getChannelGuardrail(channelId: string, orgId?: string): ChannelGuardrailState | undefined {
+    const r = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_channel_guardrails WHERE channel_id = ? AND org_id = ?').get(channelId, orgId)
+        : this.db.prepare('SELECT * FROM ws_channel_guardrails WHERE channel_id = ?').get(channelId)
+    ) as Record<string, unknown> | undefined;
     if (!r) return undefined;
     return {
       channelId: String(r.channel_id),
@@ -844,8 +873,12 @@ export class WorkforceStore {
       );
   }
 
-  getCheckpoint(id: string): PersistedCheckpoint | undefined {
-    const r = this.db.prepare('SELECT * FROM ws_checkpoints WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  getCheckpoint(id: string, orgId?: string): PersistedCheckpoint | undefined {
+    const r = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_checkpoints WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.db.prepare('SELECT * FROM ws_checkpoints WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
     return r ? this.mapCheckpoint(r) : undefined;
   }
 
@@ -879,74 +912,82 @@ export class WorkforceStore {
   appendAuditEvent(
     ev: Omit<AuditEvent, 'seq' | 'id' | 'prevHash' | 'eventHash' | 'createdAt'> & { id?: string; createdAt?: string },
   ): AuditEvent {
-    const last = this.db
-      .prepare('SELECT event_hash FROM ws_audit_events WHERE org_id = ? ORDER BY seq DESC LIMIT 1')
-      .get(ev.orgId) as { event_hash?: string } | undefined;
-    const prevHash = last?.event_hash ?? 'GENESIS';
-    const id = ev.id ?? `aud_${randomUUID()}`;
-    const createdAt = ev.createdAt ?? new Date().toISOString();
-    const canonical = JSON.stringify({
-      id,
-      orgId: ev.orgId,
-      channelId: ev.channelId ?? null,
-      botId: ev.botId ?? null,
-      actorId: ev.actorId,
-      initiatorKind: ev.initiatorKind,
-      credentialKind: ev.credentialKind,
-      guardrailTriggered: ev.guardrailTriggered,
-      capability: ev.capability,
-      decision: ev.decision,
-      receiptId: ev.receiptId ?? null,
-      summary: ev.summary,
-      createdAt,
-    });
-    const eventHash = createHash('sha256').update(`${prevHash}|${canonical}`).digest('hex');
-
-    const info = this.db
-      .prepare(
-        `INSERT INTO ws_audit_events
-         (id, org_id, channel_id, bot_id, actor_id, initiator_kind, credential_kind, guardrail_triggered,
-          capability, decision, receipt_id, checkpoint_id, summary, prev_hash, event_hash, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const last = this.db
+        .prepare('SELECT event_hash FROM ws_audit_events WHERE org_id = ? ORDER BY seq DESC LIMIT 1')
+        .get(ev.orgId) as { event_hash?: string } | undefined;
+      const prevHash = last?.event_hash ?? 'GENESIS';
+      const id = ev.id ?? `aud_${randomUUID()}`;
+      const createdAt = ev.createdAt ?? new Date().toISOString();
+      const canonical = JSON.stringify({
         id,
-        ev.orgId,
-        ev.channelId ?? null,
-        ev.botId ?? null,
-        ev.actorId,
-        ev.initiatorKind,
-        ev.credentialKind,
-        ev.guardrailTriggered ? 1 : 0,
-        ev.capability,
-        ev.decision,
-        ev.receiptId ?? null,
-        ev.checkpointId ?? null,
-        ev.summary,
+        orgId: ev.orgId,
+        channelId: ev.channelId ?? null,
+        botId: ev.botId ?? null,
+        actorId: ev.actorId,
+        initiatorKind: ev.initiatorKind,
+        credentialKind: ev.credentialKind,
+        guardrailTriggered: ev.guardrailTriggered,
+        capability: ev.capability,
+        decision: ev.decision,
+        receiptId: ev.receiptId ?? null,
+        checkpointId: ev.checkpointId ?? null,
+        summary: ev.summary,
+        createdAt,
+      });
+      const eventHash = createHash('sha256').update(`${prevHash}|${canonical}`).digest('hex');
+
+      const info = this.db
+        .prepare(
+          `INSERT INTO ws_audit_events
+           (id, org_id, channel_id, bot_id, actor_id, initiator_kind, credential_kind, guardrail_triggered,
+            capability, decision, receipt_id, checkpoint_id, summary, prev_hash, event_hash, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          ev.orgId,
+          ev.channelId ?? null,
+          ev.botId ?? null,
+          ev.actorId,
+          ev.initiatorKind,
+          ev.credentialKind,
+          ev.guardrailTriggered ? 1 : 0,
+          ev.capability,
+          ev.decision,
+          ev.receiptId ?? null,
+          ev.checkpointId ?? null,
+          ev.summary,
+          prevHash,
+          eventHash,
+          createdAt,
+        );
+      this.db.exec('COMMIT');
+
+      return {
+        seq: Number(info.lastInsertRowid),
+        id,
+        orgId: ev.orgId,
+        channelId: ev.channelId,
+        botId: ev.botId,
+        actorId: ev.actorId,
+        initiatorKind: ev.initiatorKind,
+        credentialKind: ev.credentialKind,
+        guardrailTriggered: ev.guardrailTriggered,
+        capability: ev.capability,
+        decision: ev.decision,
+        receiptId: ev.receiptId,
+        checkpointId: ev.checkpointId,
+        summary: ev.summary,
         prevHash,
         eventHash,
         createdAt,
-      );
-
-    return {
-      seq: Number(info.lastInsertRowid),
-      id,
-      orgId: ev.orgId,
-      channelId: ev.channelId,
-      botId: ev.botId,
-      actorId: ev.actorId,
-      initiatorKind: ev.initiatorKind,
-      credentialKind: ev.credentialKind,
-      guardrailTriggered: ev.guardrailTriggered,
-      capability: ev.capability,
-      decision: ev.decision,
-      receiptId: ev.receiptId,
-      checkpointId: ev.checkpointId,
-      summary: ev.summary,
-      prevHash,
-      eventHash,
-      createdAt,
-    };
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   listAuditEvents(orgId: string, limit = 100): AuditEvent[] {
@@ -993,6 +1034,7 @@ export class WorkforceStore {
         capability: String(r.capability),
         decision: String(r.decision),
         receiptId: r.receipt_id ? String(r.receipt_id) : null,
+        checkpointId: r.checkpoint_id ? String(r.checkpoint_id) : null,
         summary: String(r.summary),
         createdAt: String(r.created_at),
       });
@@ -1174,10 +1216,12 @@ export class WorkforceStore {
       );
   }
 
-  getMessagingBridge(id: string): MessagingBridgeConfig | undefined {
-    const row = this.db.prepare('SELECT * FROM ws_messaging_bridges WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  getMessagingBridge(id: string, orgId?: string): MessagingBridgeConfig | undefined {
+    const row = (
+      orgId
+        ? this.db.prepare('SELECT * FROM ws_messaging_bridges WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.db.prepare('SELECT * FROM ws_messaging_bridges WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
     return row ? this.mapBridge(row) : undefined;
   }
 

@@ -70,10 +70,10 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     const adminCookie = extractCookieHeader(signupRes);
     const { user: admin } = (await signupRes.json()) as { user: { id: string; email: string } };
 
-    // Duplicate email rejected with 409
+    // Duplicate email rejected with 409 (authenticated as admin)
     const dupRes = await fetch(`${ctx.api}/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({ displayName: 'Alex Clone', email: 'ALEX@acme.test', password: 'another-password' }),
     });
     assert.equal(dupRes.status, 409);
@@ -81,7 +81,7 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     // Add a second user (Bob Member) with a password
     const bobRes = await fetch(`${ctx.api}/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         displayName: 'Bob Member',
         email: 'bob@acme.test',
@@ -93,18 +93,18 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     assert.equal(bobRes.headers.get('set-cookie'), null, 'creating secondary users must not overwrite admin cookie');
     const { user: bob } = (await bobRes.json()) as { user: { id: string } };
 
-    // 3. /auth/me validates cookie & /state with X-Require-Session enforces session and blocks ?userId= spoofing
+    // 3. /auth/me validates cookie & /state ALWAYS enforces session and blocks ?userId= spoofing
     const meAuthed = await fetch(`${ctx.api}/auth/me`, { headers: { Cookie: adminCookie } });
     const meAuthedBody = (await meAuthed.json()) as { authenticated: boolean; hasUsers: boolean; user?: { id: string } };
     assert.equal(meAuthedBody.authenticated, true);
     assert.equal(meAuthedBody.hasUsers, true);
     assert.equal(meAuthedBody.user?.id, admin.id);
 
-    const stateUnauth = await fetch(`${ctx.api}/state`, { headers: { 'X-Require-Session': '1' } });
+    const stateUnauth = await fetch(`${ctx.api}/state`);
     assert.equal(stateUnauth.status, 401);
 
     const stateSpoofed = await fetch(`${ctx.api}/state?userId=${bob.id}`, {
-      headers: { Cookie: adminCookie, 'X-Require-Session': '1' },
+      headers: { Cookie: adminCookie },
     });
     assert.equal(stateSpoofed.status, 200);
     const stateSpoofedBody = (await stateSpoofed.json()) as { activeUser?: { id: string } };
@@ -121,7 +121,7 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     const meAfterLogout = await fetch(`${ctx.api}/auth/me`, { headers: { Cookie: adminCookie } });
     assert.equal(((await meAfterLogout.json()) as { authenticated: boolean }).authenticated, false);
     const stateAfterLogout = await fetch(`${ctx.api}/state`, {
-      headers: { Cookie: adminCookie, 'X-Require-Session': '1' },
+      headers: { Cookie: adminCookie },
     });
     assert.equal(stateAfterLogout.status, 401);
 
@@ -142,6 +142,15 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     const bobCookie = extractCookieHeader(bobLogin);
     assert.ok(bobCookie.startsWith(`${SESSION_COOKIE_NAME}=`));
 
+    // Create a second Bob session to verify password change revokes other sessions
+    const bobLoginOther = await fetch(`${ctx.api}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'bob@acme.test', password: 'bob-password-123' }),
+    });
+    assert.equal(bobLoginOther.status, 200);
+    const bobOtherCookie = extractCookieHeader(bobLoginOther);
+
     // Restart server on same dataDir and verify Bob's cookie still works
     await stopHttpServer(ctx.server, ctx.engine);
     ctx = await startHttpServer(dataDir);
@@ -151,7 +160,7 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     assert.equal(meAfterRestartBody.authenticated, true);
     assert.equal(meAfterRestartBody.user?.id, bob.id);
 
-    // 6. Change password via /auth/password
+    // 6. Change password via /auth/password (revokes other sessions)
     const badChange = await fetch(`${ctx.api}/auth/password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
@@ -165,6 +174,10 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
       body: JSON.stringify({ currentPassword: 'bob-password-123', newPassword: 'bob-new-password-999' }),
     });
     assert.equal(goodChange.status, 200);
+
+    // Bob's other session must be revoked after password change
+    const otherMeAfterPw = await fetch(`${ctx.api}/auth/me`, { headers: { Cookie: bobOtherCookie } });
+    assert.equal(((await otherMeAfterPw.json()) as { authenticated: boolean }).authenticated, false);
 
     const oldPwLogin = await fetch(`${ctx.api}/auth/login`, {
       method: 'POST',
@@ -181,10 +194,18 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     assert.equal(newPwLogin.status, 200);
     const bobCookie2 = extractCookieHeader(newPwLogin);
 
-    // 7. Deactivating a user immediately revokes their active sessions and blocks future login
+    // 7. Deactivating a user (authenticated as admin) immediately revokes their active sessions and blocks future login
+    const adminRelogin = await fetch(`${ctx.api}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alex@acme.test', password: 'admin-password-123' }),
+    });
+    assert.equal(adminRelogin.status, 200);
+    const adminCookie2 = extractCookieHeader(adminRelogin);
+
     const deactivateRes = await fetch(`${ctx.api}/users/${bob.id}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie2 },
       body: JSON.stringify({ active: false }),
     });
     assert.equal(deactivateRes.status, 200);
@@ -199,25 +220,33 @@ test('Session auth lifecycle: signup cookie, session enforcement, logout, login,
     });
     assert.equal(bobLoginDeactivated.status, 403);
 
-    // 8. Legacy upgraded user without a password hash enrolls on first sign-in (6+ chars) and requires it afterward
-    ctx.engine.createUser({
+    // 8. Accounts without a password hash MUST fail closed on /auth/login (no passwordless takeover)
+    const legacy = ctx.engine.createUser({
       displayName: 'Legacy User',
       email: 'legacy@acme.test',
       roles: ['member'],
     });
-    const legacyShort = await fetch(`${ctx.api}/auth/login`, {
+    const legacyTakeover = await fetch(`${ctx.api}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'legacy@acme.test', password: '123' }),
+      body: JSON.stringify({ email: 'legacy@acme.test', password: 'attacker-chosen-pw' }),
     });
-    assert.equal(legacyShort.status, 400);
+    assert.equal(legacyTakeover.status, 401);
 
-    const legacyEnroll = await fetch(`${ctx.api}/auth/login`, {
+    // Admin assigns password via authenticated /auth/password -> login now succeeds
+    const adminSetPw = await fetch(`${ctx.api}/auth/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie2 },
+      body: JSON.stringify({ targetUserId: legacy.id, newPassword: 'admin-assigned-pw-1' }),
+    });
+    assert.equal(adminSetPw.status, 200);
+
+    const legacyLoginOk = await fetch(`${ctx.api}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'legacy@acme.test', password: 'legacy-first-pw' }),
+      body: JSON.stringify({ email: 'legacy@acme.test', password: 'admin-assigned-pw-1' }),
     });
-    assert.equal(legacyEnroll.status, 200);
+    assert.equal(legacyLoginOk.status, 200);
 
     const legacyWrong = await fetch(`${ctx.api}/auth/login`, {
       method: 'POST',

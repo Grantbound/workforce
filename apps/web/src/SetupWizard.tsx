@@ -438,7 +438,7 @@ export function SetupWizard(props: {
             className="modal-form"
             onSubmit={(e) => {
               e.preventDefault();
-              if (adminName.trim() && adminEmail.trim() && adminPassword.length >= 6) setStep(2);
+              if (adminName.trim() && adminEmail.trim() && adminPassword.length >= 8) setStep(2);
             }}
           >
             <label className="field-label">
@@ -463,12 +463,12 @@ export function SetupWizard(props: {
               />
             </label>
             <label className="field-label">
-              Password (at least 6 characters)
+              Password (at least 8 characters)
               <input
                 className="field-input"
                 type="password"
                 required
-                minLength={6}
+                minLength={8}
                 autoComplete="new-password"
                 placeholder="Choose a login password"
                 value={adminPassword}
