@@ -153,6 +153,7 @@ test('Multiple queued approvals succeed sequentially even after policyVersion ad
 
 test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all', async () => {
   const { createWorkforceServer } = await import('../src/server.js');
+  const { generateSessionToken, SESSION_COOKIE_NAME } = await import('../src/auth.js');
   const engine = new WorkforceEngine({ dataDir: ':memory:' });
   const server = createWorkforceServer({ engine });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -167,6 +168,18 @@ test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all',
       roles: ['admin', 'member'],
       groups: ['all-employees', 'approvers'],
     });
+    const { token, tokenHash } = generateSessionToken();
+    const now = new Date();
+    engine.store.saveSession({
+      tokenHash,
+      orgId: engine.orgId,
+      userId: admin.id,
+      expiresAt: new Date(now.getTime() + 3600_000).toISOString(),
+      createdAt: now.toISOString(),
+    });
+    const adminCookie = `${SESSION_COOKIE_NAME}=${token}`;
+    const authJson = { 'Content-Type': 'application/json', Cookie: adminCookie };
+
     const member = engine.createUser({
       email: 'jordan@acme.test',
       displayName: 'Jordan Lee',
@@ -183,7 +196,7 @@ test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all',
     // PATCH user role & name
     const patchRes = await fetch(`${base}/users/${encodeURIComponent(member.id)}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({ displayName: 'Jordan Lead', roles: ['admin', 'member'] }),
     });
     assert.equal(patchRes.status, 200);
@@ -194,7 +207,7 @@ test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all',
     // Connect MCP server with encrypted API key
     const mcpRes = await fetch(`${base}/connectors/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({
         id: 'linear',
         name: 'Linear MCP',
@@ -208,12 +221,12 @@ test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all',
     // Connect built-in app & verify state reflects userConnected + bot grant toggle
     const connRes = await fetch(`${base}/connectors/connect`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: admin.id, connectorId: 'slack', grantAllBots: true }),
+      headers: authJson,
+      body: JSON.stringify({ connectorId: 'slack', grantAllBots: true }),
     });
     assert.equal(connRes.status, 200);
 
-    const stateRes = await fetch(`${base}/state?userId=${encodeURIComponent(admin.id)}`);
+    const stateRes = await fetch(`${base}/state`, { headers: { Cookie: adminCookie } });
     const state = (await stateRes.json()) as {
       connectors: Array<{ id: string; userConnected: boolean; accessByBot: Record<string, string> }>;
       secrets: Array<{ name: string; allowTargets: string[] }>;
@@ -226,7 +239,7 @@ test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all',
     // Revoke grant for bot
     await fetch(`${base}/connectors/grant`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({ botId: bot.id, connectorId: 'slack', granted: false }),
     });
     assert.equal(engine.connectors.resolveAccessState(admin.id, bot.id, 'slack'), 'not_granted');
@@ -236,8 +249,8 @@ test('HTTP server supports user PATCH, app/MCP connect & grant, and resume-all',
     assert.equal(engine.store.getBot(bot.id)?.frozen, true);
     const resumeRes = await fetch(`${base}/resume-all`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actorUserId: admin.id }),
+      headers: authJson,
+      body: JSON.stringify({}),
     });
     assert.equal(resumeRes.status, 200);
     assert.equal(engine.store.getBot(bot.id)?.frozen, false);

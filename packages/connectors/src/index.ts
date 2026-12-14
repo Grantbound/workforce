@@ -133,12 +133,56 @@ export class ConnectorRegistry {
   }
 
   registerCustomMcpServer(input: { id: string; name: string; url: string; tools: EnterpriseConnectorDef['tools'] }): EnterpriseConnectorDef {
-    const parsed = new URL(input.url);
-    if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
+    let parsed: URL;
+    try {
+      parsed = new URL(input.url);
+    } catch {
+      throw new Error('MCP_INVALID_URL: Invalid custom MCP server URL.');
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error(`MCP_PROTOCOL_DENIED: Unsupported MCP protocol "${parsed.protocol}".`);
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error('MCP_CREDENTIALS_DENIED: Embedded credentials in MCP URLs are forbidden.');
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host.startsWith('127.');
+    if (parsed.protocol !== 'https:' && !isLoopback) {
       throw new Error('MCP_HTTPS_REQUIRED: Custom MCP servers must use HTTPS outside localhost.');
     }
-    if (parsed.hostname === '169.254.169.254' || parsed.hostname.startsWith('169.254.')) {
+    const mappedV4 = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)?.[1]
+      ?? (() => {
+        const m = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+        if (!m?.[1] || !m?.[2]) return undefined;
+        const hi = parseInt(m[1], 16);
+        const lo = parseInt(m[2], 16);
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      })();
+    const checkHost = mappedV4 ?? host;
+    const isImds =
+      checkHost === '169.254.169.254' ||
+      checkHost === '169.254.170.2' ||
+      checkHost === '100.100.100.200' ||
+      checkHost.startsWith('169.254.') ||
+      host === 'fd00:ec2::254' ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata.goog' ||
+      host === 'metadata.azure.internal' ||
+      host === 'instance-data';
+    if (isImds) {
       throw new Error('MCP_SSRF_IMDS_BLOCKED: Cloud metadata URLs are forbidden.');
+    }
+    const isPrivateNonLoopback =
+      !isLoopback &&
+      (checkHost === '0.0.0.0' ||
+        checkHost === '::' ||
+        /^10\./.test(checkHost) ||
+        /^192\.168\./.test(checkHost) ||
+        /^172\.(?:1[6-9]|2\d|3[01])\./.test(checkHost) ||
+        /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(checkHost) ||
+        (host.includes(':') && (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host))));
+    if (isPrivateNonLoopback) {
+      throw new Error('MCP_SSRF_PRIVATE_BLOCKED: Private network addresses are not permitted for custom MCP servers.');
     }
     // Fail-safe: unknown custom MCP tools default to 'write' unless positively classified as 'read'
     const normalizedTools = input.tools.map((t) => ({
@@ -209,7 +253,7 @@ export class ConnectorRegistry {
 
   fileAccessRequest(orgId: string, userId: string, botId: string, connectorId: string, reason: string): AccessRequest {
     const req: AccessRequest = {
-      id: `acr_${randomUUID().slice(0, 8)}`,
+      id: `acr_${randomUUID()}`,
       orgId,
       userId,
       botId,

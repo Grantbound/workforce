@@ -17,6 +17,8 @@ spec:
         app.kubernetes.io/name: grantbound-workforce
         grantbound.workforce/plane: control-plane
     spec:
+      serviceAccountName: {{ .Values.serviceAccount.name | default "grantbound-control-plane" }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default false }}
       containers:
         - name: control-plane
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -28,21 +30,54 @@ spec:
             runAsUser: {{ .Values.securityContext.runAsUser }}
             allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
             readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+            capabilities:
+              drop:
+                - ALL
             seccompProfile:
               type: {{ .Values.securityContext.seccompProfile.type }}
+          resources:
+            requests:
+              cpu: {{ .Values.resources.requests.cpu | default "250m" }}
+              memory: {{ .Values.resources.requests.memory | default "512Mi" }}
+            limits:
+              cpu: {{ .Values.resources.limits.cpu | default "2000m" }}
+              memory: {{ .Values.resources.limits.memory | default "2Gi" }}
           env:
             - name: HOST
               value: "0.0.0.0"
             - name: PORT
               value: {{ .Values.service.port | quote }}
+            - name: GRANTBOUND_DATA_DIR
+              value: "/data"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.database.existingSecret }}
                   key: {{ .Values.database.urlKey }}
+            - name: GRANTBOUND_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default "grantbound-control-plane-secrets" }}
+                  key: {{ .Values.secrets.masterKeyKey | default "GRANTBOUND_MASTER_KEY" }}
+            - name: GRANTBOUND_SCIM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default "grantbound-control-plane-secrets" }}
+                  key: {{ .Values.secrets.scimTokenKey | default "GRANTBOUND_SCIM_TOKEN" }}
+                  optional: true
+          volumeMounts:
+            - name: control-plane-data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /api/v1/health
               port: {{ .Values.service.port }}
             initialDelaySeconds: 5
             periodSeconds: 10
+      volumes:
+        - name: control-plane-data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

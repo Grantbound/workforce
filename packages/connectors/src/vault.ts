@@ -38,6 +38,7 @@ export class KmsSecretBroker {
   setSecret(orgId: string, name: string, plaintextValue: string, allowTargets: string[]): Omit<SecretRecord, 'envelope'> {
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', this.keyMaterial, iv);
+    cipher.setAAD(Buffer.from(`grantbound:vault:v1:${orgId}:${name}`, 'utf8'));
     const enc = Buffer.concat([cipher.update(plaintextValue, 'utf8'), cipher.final()]);
     const rec: SecretRecord = {
       name,
@@ -81,6 +82,7 @@ export class KmsSecretBroker {
     }
 
     const decipher = createDecipheriv('aes-256-gcm', this.keyMaterial, Buffer.from(rec.envelope.iv, 'base64'));
+    decipher.setAAD(Buffer.from(`grantbound:vault:v1:${orgId}:${name}`, 'utf8'));
     decipher.setAuthTag(Buffer.from(rec.envelope.tag, 'base64'));
     return Buffer.concat([
       decipher.update(Buffer.from(rec.envelope.ciphertext, 'base64')),

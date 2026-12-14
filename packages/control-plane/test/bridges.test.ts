@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Server } from 'node:http';
+import { generateSessionToken, SESSION_COOKIE_NAME } from '../src/auth.js';
 import { WorkforceEngine } from '../src/runtime.js';
 import { createWorkforceServer } from '../src/server.js';
 import { verifySlackSignature } from '../src/bridges.js';
@@ -15,6 +16,19 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_DIST_PATH = resolve(__dirname, '../src/cli.js');
 
 process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND = '1';
+
+function mintSessionCookie(engine: WorkforceEngine, userId: string): string {
+  const { token, tokenHash } = generateSessionToken();
+  const now = new Date();
+  engine.store.saveSession({
+    tokenHash,
+    orgId: engine.orgId,
+    userId,
+    expiresAt: new Date(now.getTime() + 3600_000).toISOString(),
+    createdAt: now.toISOString(),
+  });
+  return `${SESSION_COOKIE_NAME}=${token}`;
+}
 
 function signSlackRequest(signingSecret: string, rawBody: string, tsSec = Math.floor(Date.now() / 1000)): Record<string, string> {
   const ts = String(tsSec);
@@ -94,6 +108,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
       roles: ['admin', 'member'],
       groups: ['all-employees', 'approvers'],
     });
+    const adminCookie = mintSessionCookie(ctx.engine, admin.id);
     const inactiveCreated = ctx.engine.createUser({
       displayName: 'Former Employee',
       email: 'former@acme.test',
@@ -110,7 +125,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
     const slackBotToken = 'xoxb-secret-token-never-plaintext-4321';
     const createSlackRes = await fetch(`${ctx.api}/bridges`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         provider: 'slack',
         botId: architect.id,
@@ -268,7 +283,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
     // 3. External sender with 'guardrail_p50' policy arms Priority-50 guardrail and cannot approve
     const patchPolicyRes = await fetch(`${ctx.api}/bridges/${slackBridge.id}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({ externalSenderPolicy: 'guardrail_p50' }),
     });
     assert.equal(patchPolicyRes.status, 200);
@@ -352,7 +367,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
     const teamsWebhookSecret = 'teams_webhook_shared_secret_7777';
     const createTeamsRes = await fetch(`${ctx.api}/bridges`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         provider: 'teams',
         botId: architect.id,
@@ -453,7 +468,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
     await stopHttpServer(ctx.server, ctx.engine);
     ctx = await startHttpServer(dataDir);
 
-    const stateAfterRestart = (await (await fetch(`${ctx.api}/state`)).json()) as {
+    const stateAfterRestart = (await (await fetch(`${ctx.api}/state`, { headers: { Cookie: adminCookie } })).json()) as {
       bridges: Array<{ id: string; provider: string; hasBotToken: boolean; hasSigningSecret: boolean }>;
     };
     assert.equal(stateAfterRestart.bridges.length, 2);
@@ -470,7 +485,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
     // 7. MCP tool parity over POST /mcp
     const mcpListRes = await fetch(`${ctx.origin}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
@@ -485,7 +500,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
 
     const mcpCreateRes = await fetch(`${ctx.origin}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
@@ -510,7 +525,7 @@ test('Slack Events API + Interactivity, Microsoft Teams Adaptive Cards, Guardrai
 
     const mcpRemoveRes = await fetch(`${ctx.origin}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 3,

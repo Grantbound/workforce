@@ -5,11 +5,25 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { generateSessionToken, SESSION_COOKIE_NAME } from '../src/auth.js';
 import { WorkforceEngine } from '../src/runtime.js';
 import { createWorkforceServer } from '../src/server.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = resolve(__dirname, '../src/cli.js');
+
+function mintSessionCookie(engine: WorkforceEngine, userId: string): string {
+  const { token, tokenHash } = generateSessionToken();
+  const now = new Date();
+  engine.store.saveSession({
+    tokenHash,
+    orgId: engine.orgId,
+    userId,
+    expiresAt: new Date(now.getTime() + 3600_000).toISOString(),
+    createdAt: now.toISOString(),
+  });
+  return `${SESSION_COOKIE_NAME}=${token}`;
+}
 
 test('AG-UI SSE endpoint streams RUN_STARTED, STEP_*, TOOL_CALL_*, Grantbound CUSTOM, TEXT_MESSAGE_*, and RUN_FINISHED events behind Grantbound', async () => {
   const engine = new WorkforceEngine({ dataDir: ':memory:' });
@@ -26,13 +40,13 @@ test('AG-UI SSE endpoint streams RUN_STARTED, STEP_*, TOOL_CALL_*, Grantbound CU
       roles: ['admin', 'member'],
       groups: ['all-employees', 'approvers'],
     });
+    const adminCookie = mintSessionCookie(engine, admin.id);
     const { channel } = engine.provisionSetupArchitect(admin.id);
 
     const res = await fetch(`${base}/channels/${channel.id}/agui`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Cookie: adminCookie },
       body: JSON.stringify({
-        actorUserId: admin.id,
         content: 'Create coworker named AG-UI Bot',
       }),
     });
@@ -81,10 +95,18 @@ test('HTTP /mcp JSON-RPC 2.0 server exposes full Workforce tools and enforces Gr
   const port = typeof addr === 'object' && addr ? addr.port : 0;
   const mcpUrl = `http://127.0.0.1:${port}/mcp`;
 
+  const bootstrapAdmin = engine.createUser({
+    email: 'root-admin@acme.test',
+    displayName: 'Root Admin',
+    roles: ['admin', 'member'],
+    groups: ['all-employees', 'approvers'],
+  });
+  const adminCookie = mintSessionCookie(engine, bootstrapAdmin.id);
+
   async function rpc(method: string, params?: Record<string, unknown>) {
     const res = await fetch(mcpUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     });
     assert.equal(res.status, 200);
@@ -102,32 +124,40 @@ test('HTTP /mcp JSON-RPC 2.0 server exposes full Workforce tools and enforces Gr
     assert.ok(tools.some((t) => t.name === 'workforce_resolve_approval'));
     assert.ok(tools.some((t) => t.name === 'workforce_register_mcp_server'));
 
-    // Add admin user via MCP
+    // Add second admin user via MCP
     const addUser = await rpc('tools/call', {
       name: 'workforce_add_user',
       arguments: { displayName: 'MCP Admin', email: 'mcp@acme.test', role: 'admin' },
     });
     assert.ok(!addUser.error);
-    const createdUser = (addUser.result?.structuredContent as { user: { id: string } }).user;
 
-    // Provision Setup Architect & send message via MCP
+    // Provision Setup Architect & send message via MCP (actor derived from session cookie)
     const arch = await rpc('tools/call', {
       name: 'workforce_provision_setup_architect',
-      arguments: { ownerUserId: createdUser.id },
+      arguments: { ownerUserId: bootstrapAdmin.id },
     });
     const archChannelId = (arch.result?.structuredContent as { channel: { id: string } }).channel.id;
 
     const sendRes = await rpc('tools/call', {
       name: 'workforce_send_message',
-      arguments: { channelId: archChannelId, actorUserId: createdUser.id, content: 'Create coworker named MCP Helper' },
+      arguments: { channelId: archChannelId, content: 'Create coworker named MCP Helper' },
     });
-    const pending = (sendRes.result?.structuredContent as { pendingApprovals: Array<{ requestId: string }> }).pendingApprovals;
+    const pending = (
+      sendRes.result?.structuredContent as {
+        pendingApprovals: Array<{ requestId: string; actionToken: string; inputHash: string }>;
+      }
+    ).pendingApprovals;
     assert.equal(pending.length, 1);
 
-    // Approve via MCP
+    // Approve via MCP with explicit HMAC-bound actionToken and inputHash
     const resolveRes = await rpc('tools/call', {
       name: 'workforce_resolve_approval',
-      arguments: { requestId: pending[0]!.requestId, decision: 'approve', approverUserId: createdUser.id },
+      arguments: {
+        requestId: pending[0]!.requestId,
+        decision: 'approve',
+        actionToken: pending[0]!.actionToken,
+        inputHash: pending[0]!.inputHash,
+      },
     });
     assert.equal((resolveRes.result?.structuredContent as { status: string }).status, 'approved');
 

@@ -37,6 +37,79 @@ spec:
             except:
               - 169.254.169.254/32
               - 169.254.170.2/32
+              - 100.100.100.200/32
       ports:
         - protocol: TCP
           port: 3128
+    # Explicitly exclude IPv6 IMDS (fd00:ec2::254/128) on dual-stack clusters
+    - to:
+        - ipBlock:
+            cidr: "::/0"
+            except:
+              - "fd00:ec2::254/128"
+              - "fe80::/10"
+              - "fc00::/7"
+              - "::1/128"
+      ports:
+        - protocol: TCP
+          port: 3128
+---
+# Restrict ingress/egress for the Control Plane pods and block Cloud IMDS SSRF (IPv4 + IPv6).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grantbound-control-plane-isolation
+  labels:
+    app.kubernetes.io/name: grantbound-workforce
+spec:
+  podSelector:
+    matchLabels:
+      grantbound.workforce/plane: control-plane
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.port }}
+  egress:
+    # Allow DNS resolution
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow control-plane -> sandbox supervisor channel
+    - to:
+        - podSelector:
+            matchLabels:
+              grantbound.workforce/plane: sandbox
+      ports:
+        - protocol: TCP
+          port: 4100
+    # Allow outbound HTTPS (model APIs, connectors, webhooks, Postgres/S3 inside VPC) while blocking IMDS
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 169.254.170.2/32
+              - 100.100.100.200/32
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 5432
+    - to:
+        - ipBlock:
+            cidr: "::/0"
+            except:
+              - "fd00:ec2::254/128"
+              - "fe80::/10"
+      ports:
+        - protocol: TCP
+          port: 443

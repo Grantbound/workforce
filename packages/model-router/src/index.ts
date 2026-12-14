@@ -11,10 +11,29 @@
 import { BudgetCircuitBreaker, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
 import { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent } from './cloud-providers.js';
 import { redactText, DEFAULT_DLP_RULES, type DlpRule } from './dlp.js';
+import {
+  assertSafeOutboundUrl,
+  isCloudMetadataHost,
+  isLoopbackHost,
+  isLoopbackUrl,
+  isPrivateOrLoopbackHost,
+  sanitizeUpstreamErrorBody,
+  validateOutboundUrlSync,
+} from './ssrf.js';
 
 export { BudgetCircuitBreaker, DEFAULT_BUDGET_POLICY, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
 export { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent } from './cloud-providers.js';
 export { redactText, DEFAULT_DLP_RULES, type DlpRule, type RedactionResult } from './dlp.js';
+export {
+  assertSafeOutboundUrl,
+  isCloudMetadataHost,
+  isLoopbackHost,
+  isLoopbackUrl,
+  isPrivateOrLoopbackHost,
+  sanitizeUpstreamErrorBody,
+  validateOutboundUrlSync,
+  type OutboundUrlValidationOptions,
+} from './ssrf.js';
 
 export type ModelProviderKind = 'ollama' | 'mlx' | 'vllm' | 'openai-compat' | 'anthropic' | 'gemini' | 'bedrock' | 'vertex' | 'local-sim';
 export type DataSensitivity = 'public' | 'personal' | 'confidential' | 'restricted';
@@ -96,7 +115,8 @@ export async function detectLocalProviders(): Promise<LocalProviderDetection> {
 
   const probeOllama = async () => {
     try {
-      const res = await fetch(`${ollamaUrl}/api/tags`, { signal: AbortSignal.timeout(1200) });
+      await assertSafeOutboundUrl(`${ollamaUrl}/api/tags`, { allowHttpLoopback: true, allowPrivateVpc: false });
+      const res = await fetch(`${ollamaUrl}/api/tags`, { redirect: 'error', signal: AbortSignal.timeout(1200) });
       if (!res.ok) return { reachable: false, baseUrl: ollamaUrl, models: [] };
       const json = (await res.json()) as { models?: Array<{ name?: string }> };
       const models = (json.models ?? []).map((m) => m.name).filter((n): n is string => Boolean(n));
@@ -108,7 +128,8 @@ export async function detectLocalProviders(): Promise<LocalProviderDetection> {
 
   const probeMlx = async () => {
     try {
-      const res = await fetch(`${mlxUrl}/models`, { signal: AbortSignal.timeout(1200) });
+      await assertSafeOutboundUrl(`${mlxUrl}/models`, { allowHttpLoopback: true, allowPrivateVpc: false });
+      const res = await fetch(`${mlxUrl}/models`, { redirect: 'error', signal: AbortSignal.timeout(1200) });
       if (!res.ok) return { reachable: false, baseUrl: mlxUrl, models: [] };
       const json = (await res.json()) as { data?: Array<{ id?: string }> };
       const models = (json.data ?? []).map((m) => m.id).filter((n): n is string => Boolean(n));
@@ -350,6 +371,10 @@ export class ModelRouter {
     if (endpoint.provider === 'ollama' && !base.endsWith('/v1')) {
       base = `${base}/v1`;
     }
+    const targetUrl = `${base}/chat/completions`;
+    const allowHttpLoopback = endpoint.provider === 'ollama' || endpoint.provider === 'mlx' || endpoint.provider === 'vllm';
+    await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback, allowPrivateVpc: false });
+
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (endpoint.apiKey) headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
 
@@ -368,14 +393,15 @@ export class ModelRouter {
       }));
     }
 
-    const res = await fetch(`${base}/chat/completions`, {
+    const res = await fetch(targetUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal,
     });
     if (!res.ok) {
-      throw new Error(`MODEL_HTTP_${res.status}: ${await res.text()}`);
+      throw new Error(`MODEL_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
     }
     const json = (await res.json()) as {
       choices?: Array<{
@@ -407,6 +433,9 @@ export class ModelRouter {
     signal?: AbortSignal,
   ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number }> {
     const base = (endpoint.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
+    const targetUrl = `${base}/v1/messages`;
+    await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback: false, allowPrivateVpc: false });
+
     const systemPrompt = messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
@@ -430,7 +459,7 @@ export class ModelRouter {
       }));
     }
 
-    const res = await fetch(`${base}/v1/messages`, {
+    const res = await fetch(targetUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -438,10 +467,11 @@ export class ModelRouter {
         ...(endpoint.apiKey ? { 'x-api-key': endpoint.apiKey } : {}),
       },
       body: JSON.stringify(body),
+      redirect: 'error',
       signal,
     });
     if (!res.ok) {
-      throw new Error(`ANTHROPIC_HTTP_${res.status}: ${await res.text()}`);
+      throw new Error(`ANTHROPIC_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
     }
     const json = (await res.json()) as {
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;

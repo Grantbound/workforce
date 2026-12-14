@@ -93,11 +93,23 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
+function safeSameOriginUrl(raw) {
+  try {
+    const parsed = new URL(typeof raw === 'string' && raw ? raw : '/?tab=mobile', self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      return parsed.pathname + parsed.search + parsed.hash;
+    }
+  } catch {
+    // fall through to default
+  }
+  return '/?tab=mobile';
+}
+
 self.addEventListener('push', (event) => {
   const data = event.data
     ? event.data.json()
     : { title: 'Grantbound Approval Required', body: 'Open Workforce to review HMAC diff.' };
-  const targetUrl = data.url || '/?tab=mobile';
+  const targetUrl = safeSameOriginUrl(data.url);
   event.waitUntil(
     self.registration.showNotification(data.title || 'Grantbound Approval Required', {
       body: data.body || 'Tap to approve, deny, or trigger Kill Switch.',
@@ -112,7 +124,7 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/?tab=mobile';
+  const targetUrl = safeSameOriginUrl(event.notification.data && event.notification.data.url);
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {

@@ -836,8 +836,8 @@ export function App() {
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
-    if (nextPassword.length < 6) {
-      notify('New password must be at least 6 characters.');
+    if (nextPassword.length < 8) {
+      notify('New password must be at least 8 characters.');
       return;
     }
     setBusy(true);
@@ -862,9 +862,7 @@ export function App() {
 
   async function refreshState(uid = userId) {
     try {
-      const res = await fetch('/api/v1/orgs/default/state', {
-        headers: { 'X-Require-Session': '1' },
-      });
+      const res = await fetch('/api/v1/orgs/default/state');
       if (res.status === 401) {
         setAuthenticated(false);
         setHasUsers(true);
@@ -2144,7 +2142,7 @@ export function App() {
           </form>
 
           <div style={{ marginTop: 12, fontSize: 11.5, color: '#6b7280', lineHeight: 1.5 }}>
-            First time signing in after an upgrade? Enter a new password (6+ characters) for your account email to secure it.
+            Need workspace access or a password reset? Contact your workspace administrator.
           </div>
 
           {authIdpProviders.length > 0 && (

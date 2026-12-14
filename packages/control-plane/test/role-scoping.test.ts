@@ -367,6 +367,7 @@ test('Role & per-user scoping enforces zero cross-user leakage across /state, ac
     };
     const sharedAp = samState2.approvals.find((a) => a.channelId === sharedCh.id && a.status === 'pending');
     assert.ok(sharedAp, 'Sam should see pending approval in his shared channel');
+    assert.equal(sharedAp.actionToken, '', 'Non-approver Sam must not receive a signed actionToken');
 
     const samApproveAttempt = await fetch(`${ctx.api}/approvals/${sharedAp.requestId}`, {
       method: 'POST',
@@ -380,13 +381,19 @@ test('Role & per-user scoping enforces zero cross-user leakage across /state, ac
     });
     assert.equal(samApproveAttempt.status, 403, 'Non-admin Sam must not be able to approve an admins_only channel action');
 
-    const alexApprove = await fetch(`${ctx.api}/approvals/${sharedAp.requestId}`, {
+    const alexState = (await (await fetch(`${ctx.api}/state`, { headers: { Cookie: alexCookie } })).json()) as {
+      approvals: Array<{ requestId: string; channelId: string; status: string; actionToken: string; inputHash: string }>;
+    };
+    const alexAp = alexState.approvals.find((a) => a.requestId === sharedAp.requestId);
+    assert.ok(alexAp && alexAp.actionToken, 'Admin Alex should receive his own subject-bound actionToken');
+
+    const alexApprove = await fetch(`${ctx.api}/approvals/${alexAp.requestId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: alexCookie },
       body: JSON.stringify({
         decision: 'approve',
-        actionToken: sharedAp.actionToken,
-        inputHash: sharedAp.inputHash,
+        actionToken: alexAp.actionToken,
+        inputHash: alexAp.inputHash,
       }),
     });
     assert.equal(alexApprove.status, 200, 'Admin Alex must be able to approve the admins_only channel action');

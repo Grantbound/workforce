@@ -48,9 +48,10 @@ export class EnterpriseIdentityManager {
     this.scimBearerToken = options.scimBearerToken;
   }
 
-  private encryptSecret(plaintext: string): { iv: string; tag: string; ciphertext: string } {
+  private encryptSecret(orgId: string, providerId: string, plaintext: string): { iv: string; tag: string; ciphertext: string } {
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', this.encryptionKey, iv);
+    cipher.setAAD(Buffer.from(`grantbound:idp:v1:${orgId}:${providerId}`, 'utf8'));
     const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
     return { iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ciphertext: enc.toString('base64') };
   }
@@ -63,6 +64,7 @@ export class EnterpriseIdentityManager {
       this.encryptionKey,
       Buffer.from(p.encryptedSecret.iv, 'base64'),
     );
+    decipher.setAAD(Buffer.from(`grantbound:idp:v1:${p.orgId}:${p.id}`, 'utf8'));
     decipher.setAuthTag(Buffer.from(p.encryptedSecret.tag, 'base64'));
     return Buffer.concat([
       decipher.update(Buffer.from(p.encryptedSecret.ciphertext, 'base64')),
@@ -92,7 +94,9 @@ export class EnterpriseIdentityManager {
       emailDomains: input.emailDomains.map((d) => d.toLowerCase().trim()),
       issuerUrl: input.issuerUrl,
       clientId: input.clientId,
-      encryptedSecret: input.clientSecretOrCert ? this.encryptSecret(input.clientSecretOrCert) : undefined,
+      encryptedSecret: input.clientSecretOrCert
+        ? this.encryptSecret(input.orgId, input.id, input.clientSecretOrCert)
+        : undefined,
       createdAt: new Date().toISOString(),
     };
     this.providers.set(rec.id, rec);
@@ -157,15 +161,25 @@ export class EnterpriseIdentityManager {
   }
 
   /**
-   * Fail-closed startup guard: single-user mode is allowed ONLY on loopback or private LAN/Tailnet.
+   * Fail-closed startup guard: single-user mode is allowed ONLY on loopback or private LAN/Tailnet,
+   * and refuses binding non-loopback interfaces (like 0.0.0.0) without explicit auth enforcement.
    */
-  assertSafeAuthBoot(config: { publicUrl?: string; singleUserMode: boolean }): void {
+  assertSafeAuthBoot(config: { publicUrl?: string; host?: string; singleUserMode: boolean; requireAuth?: boolean }): void {
     if (this.providers.size > 0) return;
     if (!config.singleUserMode) {
       throw new Error('AUTH_REQUIRED: No identity provider configured and singleUserMode is false.');
     }
+    if (config.host && !config.requireAuth) {
+      const bindHost = config.host.toLowerCase().trim().replace(/^\[|\]$/g, '');
+      const isLoopbackBind = bindHost === '127.0.0.1' || bindHost === 'localhost' || bindHost === '::1';
+      if (!isLoopbackBind) {
+        throw new Error(
+          `SINGLE_USER_NON_LOOPBACK_FORBIDDEN: Refusing unauthenticated single-user bind on "${bindHost}" without explicit auth.`,
+        );
+      }
+    }
     if (config.publicUrl) {
-      const host = new URL(config.publicUrl).hostname.toLowerCase();
+      const host = new URL(config.publicUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
       const isPrivate =
         host === 'localhost' ||
         host === '127.0.0.1' ||
@@ -173,7 +187,8 @@ export class EnterpriseIdentityManager {
         host.endsWith('.local') ||
         host.endsWith('.ts.net') ||
         /^10\./.test(host) ||
-        /^192\.168\./.test(host);
+        /^192\.168\./.test(host) ||
+        /^172\.(?:1[6-9]|2\d|3[01])\./.test(host);
       if (!isPrivate) {
         throw new Error(`SINGLE_USER_PUBLIC_URL_FORBIDDEN: Refusing unauthenticated single-user mode on public host "${host}".`);
       }

@@ -6,6 +6,7 @@
  */
 
 import type { ModelEndpoint, RouterMessage, RouterToolCall, RouterToolSpec } from './index.js';
+import { assertSafeOutboundUrl, sanitizeUpstreamErrorBody } from './ssrf.js';
 
 export interface CloudTurnResult {
   text: string;
@@ -25,6 +26,9 @@ export async function callBedrockConverse(
   signal?: AbortSignal,
 ): Promise<CloudTurnResult> {
   const base = (endpoint.baseUrl ?? 'https://bedrock-runtime.us-east-1.amazonaws.com').replace(/\/$/, '');
+  const targetUrl = `${base}/model/${encodeURIComponent(endpoint.model)}/converse`;
+  await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback: false, allowPrivateVpc: false });
+
   const systemBlocks = messages
     .filter((m) => m.role === 'system')
     .map((m) => ({ text: m.content }));
@@ -52,13 +56,14 @@ export async function callBedrockConverse(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (endpoint.apiKey) headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
 
-  const res = await fetch(`${base}/model/${encodeURIComponent(endpoint.model)}/converse`, {
+  const res = await fetch(targetUrl, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    redirect: 'error',
     signal,
   });
-  if (!res.ok) throw new Error(`BEDROCK_HTTP_${res.status}: ${await res.text()}`);
+  if (!res.ok) throw new Error(`BEDROCK_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
 
   const json = (await res.json()) as {
     output?: {
@@ -95,6 +100,9 @@ export async function callVertexGenerateContent(
   signal?: AbortSignal,
 ): Promise<CloudTurnResult> {
   const base = (endpoint.baseUrl ?? 'https://us-central1-aiplatform.googleapis.com/v1').replace(/\/$/, '');
+  const targetUrl = `${base}/publishers/google/models/${encodeURIComponent(endpoint.model)}:generateContent`;
+  await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback: false, allowPrivateVpc: false });
+
   const systemInstruction = messages
     .filter((m) => m.role === 'system')
     .map((m) => m.content)
@@ -127,13 +135,14 @@ export async function callVertexGenerateContent(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (endpoint.apiKey) headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
 
-  const res = await fetch(`${base}/publishers/google/models/${encodeURIComponent(endpoint.model)}:generateContent`, {
+  const res = await fetch(targetUrl, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    redirect: 'error',
     signal,
   });
-  if (!res.ok) throw new Error(`VERTEX_HTTP_${res.status}: ${await res.text()}`);
+  if (!res.ok) throw new Error(`VERTEX_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
 
   const json = (await res.json()) as {
     candidates?: Array<{
@@ -172,6 +181,9 @@ export async function callGeminiGenerateContent(
   signal?: AbortSignal,
 ): Promise<CloudTurnResult> {
   const base = (endpoint.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
+  const targetUrl = `${base}/models/${encodeURIComponent(endpoint.model)}:generateContent`;
+  await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback: false, allowPrivateVpc: false });
+
   const systemInstruction = messages
     .filter((m) => m.role === 'system')
     .map((m) => m.content)
@@ -204,13 +216,14 @@ export async function callGeminiGenerateContent(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (endpoint.apiKey) headers['x-goog-api-key'] = endpoint.apiKey;
 
-  const res = await fetch(`${base}/models/${encodeURIComponent(endpoint.model)}:generateContent`, {
+  const res = await fetch(targetUrl, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    redirect: 'error',
     signal,
   });
-  if (!res.ok) throw new Error(`GEMINI_HTTP_${res.status}: ${await res.text()}`);
+  if (!res.ok) throw new Error(`GEMINI_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
 
   const json = (await res.json()) as {
     candidates?: Array<{

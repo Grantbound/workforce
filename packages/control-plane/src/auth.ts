@@ -12,14 +12,29 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
+const DUMMY_SCRYPT_SALT = '00000000000000000000000000000000';
+
+/**
+ * Constant-time dummy scrypt work to prevent user-enumeration timing side channels.
+ */
+export function verifyPasswordDummy(password: string): void {
+  scryptSync(password || 'dummy', DUMMY_SCRYPT_SALT, 64);
+}
+
 /**
  * Verifies a plaintext password against a stored `scrypt$<salt>$<hash>` record in constant time.
  */
 export function verifyPassword(password: string, stored: string): boolean {
   const parts = stored.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    verifyPasswordDummy(password);
+    return false;
+  }
   const [, salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
+  if (!salt || !expectedHex) {
+    verifyPasswordDummy(password);
+    return false;
+  }
   const actual = scryptSync(password, salt, 64);
   const expected = Buffer.from(expectedHex, 'hex');
   if (actual.length !== expected.length) return false;
@@ -43,7 +58,12 @@ export function parseCookies(cookieHeader?: string): Record<string, string> {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -53,13 +73,15 @@ export function buildSessionCookie(token: string, maxAgeSec = SESSION_TTL_SECOND
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    'SameSite=Strict',
     `Max-Age=${maxAgeSec}`,
   ];
   if (secure) parts.push('Secure');
   return parts.join('; ');
 }
 
-export function buildClearSessionCookie(): string {
-  return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+export function buildClearSessionCookie(secure = false): string {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'SameSite=Strict', 'Max-Age=0'];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
 }

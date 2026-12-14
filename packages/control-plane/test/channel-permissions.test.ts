@@ -6,12 +6,26 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Server } from 'node:http';
+import { generateSessionToken, SESSION_COOKIE_NAME } from '../src/auth.js';
 import { executeTypedBotHandoff } from '../src/handoff.js';
 import { WorkforceEngine } from '../src/runtime.js';
 import { createWorkforceServer } from '../src/server.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_DIST_PATH = resolve(__dirname, '../src/cli.js');
+
+function mintSessionCookie(engine: WorkforceEngine, userId: string): string {
+  const { token, tokenHash } = generateSessionToken();
+  const now = new Date();
+  engine.store.saveSession({
+    tokenHash,
+    orgId: engine.orgId,
+    userId,
+    expiresAt: new Date(now.getTime() + 3600_000).toISOString(),
+    createdAt: now.toISOString(),
+  });
+  return `${SESSION_COOKIE_NAME}=${token}`;
+}
 
 async function startHttpServer(dataDir: string): Promise<{ engine: WorkforceEngine; server: Server; origin: string; api: string }> {
   const engine = new WorkforceEngine({ dataDir });
@@ -45,6 +59,9 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
       roles: ['member'],
       groups: ['all-employees'],
     });
+    const adminCookie = mintSessionCookie(ctx.engine, admin.id);
+    const memberCookie = mintSessionCookie(ctx.engine, member.id);
+
     const botA = ctx.engine.createBot({
       name: 'Deal Desk Bot',
       kind: 'specialist',
@@ -61,15 +78,16 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // 1. Share botA with org, then verify revoke works
     const shareRes = await fetch(`${ctx.api}/bots/${botA.id}/share`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ grantedByUserId: admin.id, targetType: 'org', targetId: 'default' }),
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ targetType: 'org', targetId: 'default' }),
     });
     assert.equal(shareRes.status, 201);
     const { share } = (await shareRes.json()) as { share: { id: string } };
     assert.equal(ctx.engine.store.canUserAccessBot(member, botA), true);
 
-    const revokeRes = await fetch(`${ctx.api}/bots/${botA.id}/shares/${share.id}?actorUserId=${admin.id}`, {
+    const revokeRes = await fetch(`${ctx.api}/bots/${botA.id}/shares/${share.id}`, {
       method: 'DELETE',
+      headers: { Cookie: adminCookie },
     });
     assert.equal(revokeRes.status, 200);
     assert.equal(ctx.engine.store.canUserAccessBot(member, botA), false);
@@ -81,12 +99,11 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // 2. Create channel with specific members, bots, description, and strict permissions
     const createChRes = await fetch(`${ctx.api}/channels`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         name: '#deal-room',
         description: 'Strict deal approvals',
         kind: 'group_multi_bot',
-        createdByUserId: admin.id,
         memberUserIds: [admin.id, member.id],
         botIds: [botA.id],
         permissions: {
@@ -150,8 +167,8 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // 2c. Enforce requireApprovalForAllWrites + admins_only approvalPolicy
     const writeMsgRes = await fetch(`${ctx.api}/channels/${channel.id}/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actorUserId: member.id, content: '@deal-desk-bot write note Q4 contract terms' }),
+      headers: { 'Content-Type': 'application/json', Cookie: memberCookie },
+      body: JSON.stringify({ content: '@deal-desk-bot write note Q4 contract terms' }),
     });
     assert.equal(writeMsgRes.status, 201);
     const writeMsg = (await writeMsgRes.json()) as {
@@ -167,9 +184,8 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // Bob (regular member) must NOT be able to approve in an admins_only channel
     const bobApproveRes = await fetch(`${ctx.api}/approvals/${ap.requestId}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: memberCookie },
       body: JSON.stringify({
-        approverUserId: member.id,
         decision: 'approve',
         inputHash: ap.inputHash,
         actionToken: ap.actionToken,
@@ -177,15 +193,22 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     });
     assert.ok(bobApproveRes.status >= 400, 'Non-admin must be blocked from approving in admins_only channel');
 
-    // Alex (admin) CAN approve
-    const adminApproveRes = await fetch(`${ctx.api}/approvals/${ap.requestId}`, {
+    // Alex (admin) fetches Alex's subject-bound approval token from /state and approves
+    const adminStateRes = await fetch(`${ctx.api}/state`, { headers: { Cookie: adminCookie } });
+    assert.equal(adminStateRes.status, 200);
+    const adminState = (await adminStateRes.json()) as {
+      approvals: Array<{ requestId: string; inputHash: string; actionToken: string }>;
+    };
+    const adminAp = adminState.approvals.find((p) => p.requestId === ap.requestId);
+    assert.ok(adminAp, 'Admin should see pending approval in /state');
+
+    const adminApproveRes = await fetch(`${ctx.api}/approvals/${adminAp.requestId}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
-        approverUserId: admin.id,
         decision: 'approve',
-        inputHash: ap.inputHash,
-        actionToken: ap.actionToken,
+        inputHash: adminAp.inputHash,
+        actionToken: adminAp.actionToken,
       }),
     });
     assert.equal(adminApproveRes.status, 200);
@@ -194,16 +217,15 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // First confirm non-creator member CANNOT edit channel
     const memberEditRes = await fetch(`${ctx.api}/channels/${channel.id}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actorUserId: member.id, name: '#hijacked' }),
+      headers: { 'Content-Type': 'application/json', Cookie: memberCookie },
+      body: JSON.stringify({ name: '#hijacked' }),
     });
     assert.ok(memberEditRes.status >= 400, 'Regular member must not edit admin channel');
 
     const editChRes = await fetch(`${ctx.api}/channels/${channel.id}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
-        actorUserId: admin.id,
         name: '#read-only-triage',
         description: 'Read-only room',
         memberUserIds: [admin.id, member.id],
@@ -228,8 +250,8 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // Verify channel allowedCapabilities ceiling blocks workspace_write
     const blockedWriteRes = await fetch(`${ctx.api}/channels/${channel.id}/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actorUserId: admin.id, content: '@deal-desk-bot write note blocked by ceiling' }),
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ content: '@deal-desk-bot write note blocked by ceiling' }),
     });
     assert.equal(blockedWriteRes.status, 201);
     const blockedWrite = (await blockedWriteRes.json()) as {
@@ -242,9 +264,8 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // 4. Update Coworker Settings (PATCH /bots/:id) & verify Grantbound immediately revokes removed capability
     const updateBotRes = await fetch(`${ctx.api}/bots/${botA.id}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
-        actorUserId: admin.id,
         name: 'Enterprise Deal Bot',
         dailyBudgetUsd: 25,
         egressPolicy: 'deny_all',
@@ -263,10 +284,9 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // Verify Grantbound policy simulator immediately denies workspace_write for updatedBot
     const simRes = await fetch(`${ctx.api}/policies/simulate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         botId: botA.id,
-        actorUserId: admin.id,
         capability: 'workspace_write',
         initiatorKind: 'person',
         externalInputGuardrail: false,
@@ -279,9 +299,8 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // 5. SSO IdP registration & Encrypted Backup Export
     const idpRes = await fetch(`${ctx.api}/idp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
-        actorUserId: admin.id,
         name: 'Okta Workforce',
         protocol: 'oidc',
         emailDomains: ['acme.test'],
@@ -294,7 +313,7 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
 
     const backupRes = await fetch(`${ctx.api}/backup/export`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({ passphrase: 'strong-backup-passphrase-123' }),
     });
     assert.equal(backupRes.status, 200);
@@ -320,7 +339,7 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
     // 7. MCP + CLI parity (update & delete channel)
     const mcpUpdRes = await fetch(`${ctx.origin}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 10,
@@ -329,7 +348,6 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
           name: 'workforce_update_channel',
           arguments: {
             channelId: channel.id,
-            actorUserId: admin.id,
             name: '#mcp-renamed',
             botIds: [botB.id],
           },

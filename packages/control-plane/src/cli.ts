@@ -4,7 +4,8 @@ import { stdin as inputStream, stdout as outputStream } from 'node:process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ModelRouter, type ModelProviderKind } from '@grantbound/workforce-model-router';
+import { isLoopbackUrl, ModelRouter, type ModelProviderKind } from '@grantbound/workforce-model-router';
+import { hashPassword } from './auth.js';
 import type { EncryptedBackupEnvelope } from './backup.js';
 import { executeWorkforceMcpTool, serveMcpStdio, WORKFORCE_MCP_TOOLS } from './mcp.js';
 import { WorkforceEngine } from './runtime.js';
@@ -87,7 +88,7 @@ function buildRouterFromEnv(): ModelRouter {
       model: process.env.OPENAI_MODEL ?? 'gpt-4.1-mini',
       baseUrl: process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
       apiKey: process.env.OPENAI_API_KEY,
-      sovereignVpcOnly: Boolean(process.env.OPENAI_BASE_URL?.includes('127.0.0.1')),
+      sovereignVpcOnly: isLoopbackUrl(process.env.OPENAI_BASE_URL),
       costPer1kInputUsd: 0.0004,
       costPer1kOutputUsd: 0.0016,
     });
@@ -131,6 +132,7 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     roles: ['admin', 'member'],
     groups: ['all-employees', 'approvers', 'secops'],
   });
+  engine.store.setUserPasswordHash(alice.id, hashPassword(process.env.GRANTBOUND_DEMO_ADMIN_PASSWORD ?? 'demo-admin-pass-2026'));
   const bob = engine.createUser({
     id: 'usr_bob',
     email: 'bob@acme.local',
@@ -138,6 +140,7 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     roles: ['member'],
     groups: ['all-employees', 'sales'],
   });
+  engine.store.setUserPasswordHash(bob.id, hashPassword(process.env.GRANTBOUND_DEMO_MEMBER_PASSWORD ?? 'demo-member-pass-2026'));
 
   const dealDesk = engine.createBot({
     id: 'bot_deal_desk',
@@ -514,6 +517,8 @@ async function main(): Promise<void> {
 
   const { positional, flags } = parseFlags(args);
   const sub = positional[0];
+  const runCliTool = (name: string, toolArgs: Record<string, unknown> = {}) =>
+    executeWorkforceMcpTool(engine, name, toolArgs, { localCli: true });
 
   // MCP Server & Direct Tool Invocation
   if (cmd === 'mcp') {
@@ -528,7 +533,7 @@ async function main(): Promise<void> {
     }
     if (sub === 'call' && positional[1]) {
       const toolArgs = positional[2] ? (JSON.parse(positional[2]) as Record<string, unknown>) : {};
-      printJson(await executeWorkforceMcpTool(engine, positional[1], toolArgs));
+      printJson(await runCliTool(positional[1], toolArgs));
       engine.close();
       return;
     }
@@ -538,17 +543,17 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'status') {
-    printJson(await executeWorkforceMcpTool(engine, 'workforce_status'));
+    printJson(await runCliTool('workforce_status'));
     engine.close();
     return;
   }
 
   if (cmd === 'users') {
     if (sub === 'list') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_users'));
+      printJson(await runCliTool('workforce_list_users'));
     } else if (sub === 'add') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_add_user', {
+        await runCliTool('workforce_add_user', {
           displayName: String(flags.name ?? positional[1] ?? ''),
           email: String(flags.email ?? positional[2] ?? ''),
           role: flags.role === 'admin' ? 'admin' : 'member',
@@ -556,7 +561,7 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'update' && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_update_user', {
+        await runCliTool('workforce_update_user', {
           userId: positional[1],
           displayName: typeof flags.name === 'string' ? flags.name : undefined,
           email: typeof flags.email === 'string' ? flags.email : undefined,
@@ -574,11 +579,11 @@ async function main(): Promise<void> {
 
   if (cmd === 'bots') {
     if (sub === 'list') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_bots'));
+      printJson(await runCliTool('workforce_list_bots'));
     } else if (sub === 'create') {
       const allowlist = typeof flags.allowlist === 'string' ? flags.allowlist.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_create_bot', {
+        await runCliTool('workforce_create_bot', {
           name: String(flags.name ?? positional[1] ?? ''),
           rolePrompt: typeof flags.prompt === 'string' ? flags.prompt : undefined,
           ownerUserId: typeof flags.owner === 'string' ? flags.owner : undefined,
@@ -588,7 +593,7 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'architect') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_provision_setup_architect', {
+        await runCliTool('workforce_provision_setup_architect', {
           ownerUserId: typeof flags.owner === 'string' ? flags.owner : undefined,
         }),
       );
@@ -596,7 +601,7 @@ async function main(): Promise<void> {
       const allowlist = typeof flags.allowlist === 'string' ? flags.allowlist.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
       const caps = typeof flags.capabilities === 'string' ? flags.capabilities.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_update_bot', {
+        await runCliTool('workforce_update_bot', {
           botId: positional[1],
           actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
           name: typeof flags.name === 'string' ? flags.name : undefined,
@@ -610,22 +615,22 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'share' && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_share_bot', {
+        await runCliTool('workforce_share_bot', {
           botId: positional[1],
           targetType: typeof flags['target-type'] === 'string' ? flags['target-type'] : 'org',
           targetId: typeof flags['target-id'] === 'string' ? flags['target-id'] : 'default',
         }),
       );
     } else if (sub === 'delete' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_delete_bot', { botId: positional[1] }));
+      printJson(await runCliTool('workforce_delete_bot', { botId: positional[1] }));
     } else if (sub === 'pause' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_pause_bot', { botId: positional[1] }));
+      printJson(await runCliTool('workforce_pause_bot', { botId: positional[1] }));
     } else if (sub === 'resume' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_resume_bot', { botId: positional[1] }));
+      printJson(await runCliTool('workforce_resume_bot', { botId: positional[1] }));
     } else if (sub === 'pause-all') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_pause_all_bots'));
+      printJson(await runCliTool('workforce_pause_all_bots'));
     } else if (sub === 'resume-all') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_resume_all_bots'));
+      printJson(await runCliTool('workforce_resume_all_bots'));
     } else {
       console.error('Usage: bots list | create | update <id> | share <id> | delete <id> | architect | pause <id> | resume <id> | pause-all | resume-all');
       process.exitCode = 1;
@@ -651,13 +656,13 @@ async function main(): Promise<void> {
 
     if (sub === 'list') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_list_channels', {
+        await runCliTool('workforce_list_channels', {
           userId: typeof flags.user === 'string' ? flags.user : undefined,
         }),
       );
     } else if (sub === 'create') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_create_channel', {
+        await runCliTool('workforce_create_channel', {
           name: String(flags.name ?? positional[1] ?? ''),
           description: typeof flags.description === 'string' ? flags.description : undefined,
           kind: typeof flags.kind === 'string' ? flags.kind : 'group_multi_bot',
@@ -668,7 +673,7 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'update' && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_update_channel', {
+        await runCliTool('workforce_update_channel', {
           channelId: positional[1],
           actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
           name: typeof flags.name === 'string' ? flags.name : undefined,
@@ -680,7 +685,7 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'delete' && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_delete_channel', {
+        await runCliTool('workforce_delete_channel', {
           channelId: positional[1],
           actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
         }),
@@ -696,7 +701,7 @@ async function main(): Promise<void> {
   if (cmd === 'chat') {
     if (sub === 'send' && positional[1] && positional[2]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_send_message', {
+        await runCliTool('workforce_send_message', {
           channelId: positional[1],
           content: positional.slice(2).join(' '),
           actorUserId: typeof flags.user === 'string' ? flags.user : undefined,
@@ -704,7 +709,7 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'history' && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_list_messages', {
+        await runCliTool('workforce_list_messages', {
           channelId: positional[1],
           limit: flags.limit ? Number(flags.limit) : 50,
         }),
@@ -720,18 +725,36 @@ async function main(): Promise<void> {
   if (cmd === 'approvals') {
     if (sub === 'list') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_list_approvals', {
+        await runCliTool('workforce_list_approvals', {
           status: typeof flags.status === 'string' ? flags.status : 'pending',
         }),
       );
     } else if ((sub === 'approve' || sub === 'deny') && positional[1]) {
-      printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_resolve_approval', {
-          requestId: positional[1],
-          decision: sub,
-          approverUserId: typeof flags.user === 'string' ? flags.user : undefined,
-        }),
-      );
+      const ap = engine.store.getPendingApproval(positional[1], engine.orgId);
+      if (!ap) {
+        console.error(`Unknown approval request: ${positional[1]}`);
+        process.exitCode = 1;
+      } else {
+        const approverUserId =
+          typeof flags.user === 'string'
+            ? flags.user
+            : engine.store.listUsers(engine.orgId)[0]?.id;
+        if (!approverUserId) {
+          console.error('No user available to resolve approval.');
+          process.exitCode = 1;
+        } else {
+          const actionToken = engine.kernel.mintActionToken(approverUserId, ap.requestId, ap.inputHash);
+          printJson(
+            await runCliTool('workforce_resolve_approval', {
+              requestId: positional[1],
+              decision: sub,
+              approverUserId,
+              actionToken,
+              inputHash: ap.inputHash,
+            }),
+          );
+        }
+      }
     } else {
       console.error('Usage: approvals list | approvals approve <requestId> | approvals deny <requestId>');
       process.exitCode = 1;
@@ -742,12 +765,12 @@ async function main(): Promise<void> {
 
   if (cmd === 'models') {
     if (sub === 'list') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_models'));
+      printJson(await runCliTool('workforce_list_models'));
     } else if (sub === 'detect-local') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_detect_local_models'));
+      printJson(await runCliTool('workforce_detect_local_models'));
     } else if (sub === 'add') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_add_model', {
+        await runCliTool('workforce_add_model', {
           provider: String(flags.provider ?? ''),
           model: String(flags.model ?? ''),
           label: typeof flags.label === 'string' ? flags.label : undefined,
@@ -757,9 +780,9 @@ async function main(): Promise<void> {
         }),
       );
     } else if (sub === 'set-default' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_set_default_model', { endpointId: positional[1] }));
+      printJson(await runCliTool('workforce_set_default_model', { endpointId: positional[1] }));
     } else if (sub === 'remove' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_remove_model', { endpointId: positional[1] }));
+      printJson(await runCliTool('workforce_remove_model', { endpointId: positional[1] }));
     } else {
       console.error('Usage: models list | detect-local | add --provider ... --model ... | set-default <id> | remove <id>');
       process.exitCode = 1;
@@ -771,27 +794,27 @@ async function main(): Promise<void> {
   if (cmd === 'connectors') {
     if (sub === 'list') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_list_connectors', {
+        await runCliTool('workforce_list_connectors', {
           userId: typeof flags.user === 'string' ? flags.user : undefined,
         }),
       );
     } else if (sub === 'connect' && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_connect_app', {
+        await runCliTool('workforce_connect_app', {
           connectorId: positional[1],
           userId: typeof flags.user === 'string' ? flags.user : undefined,
         }),
       );
     } else if (sub === 'disconnect' && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_disconnect_app', {
+        await runCliTool('workforce_disconnect_app', {
           connectorId: positional[1],
           userId: typeof flags.user === 'string' ? flags.user : undefined,
         }),
       );
     } else if ((sub === 'grant' || sub === 'revoke') && positional[1] && positional[2]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_grant_connector', {
+        await runCliTool('workforce_grant_connector', {
           botId: positional[1],
           connectorId: positional[2],
           granted: sub === 'grant',
@@ -799,7 +822,7 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'add-mcp') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_register_mcp_server', {
+        await runCliTool('workforce_register_mcp_server', {
           id: String(flags.id ?? ''),
           name: String(flags.name ?? ''),
           url: String(flags.url ?? ''),
@@ -816,10 +839,10 @@ async function main(): Promise<void> {
 
   if (cmd === 'routines') {
     if (sub === 'list') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_routines'));
+      printJson(await runCliTool('workforce_list_routines'));
     } else if (sub === 'create') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_create_routine', {
+        await runCliTool('workforce_create_routine', {
           name: String(flags.name ?? ''),
           botId: String(flags.bot ?? ''),
           channelId: String(flags.channel ?? ''),
@@ -829,10 +852,10 @@ async function main(): Promise<void> {
         }),
       );
     } else if (sub === 'run' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_run_routine', { routineId: positional[1] }));
+      printJson(await runCliTool('workforce_run_routine', { routineId: positional[1] }));
     } else if ((sub === 'enable' || sub === 'pause') && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_toggle_routine', {
+        await runCliTool('workforce_toggle_routine', {
           routineId: positional[1],
           enabled: sub === 'enable',
         }),
@@ -847,10 +870,10 @@ async function main(): Promise<void> {
 
   if (cmd === 'memories') {
     if (sub === 'list') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_memories'));
+      printJson(await runCliTool('workforce_list_memories'));
     } else if (sub === 'review' && positional[1] && positional[2]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_review_memory', {
+        await runCliTool('workforce_review_memory', {
           memoryId: positional[1],
           status: positional[2],
         }),
@@ -865,10 +888,10 @@ async function main(): Promise<void> {
 
   if (cmd === 'policies') {
     if (sub === 'matrix') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_policy_matrix'));
+      printJson(await runCliTool('workforce_policy_matrix'));
     } else if (sub === 'simulate') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_simulate_policy', {
+        await runCliTool('workforce_simulate_policy', {
           botId: String(flags.bot ?? ''),
           capability: String(flags.capability ?? 'workspace_write'),
           initiatorKind: typeof flags.initiator === 'string' ? flags.initiator : 'person',
@@ -886,17 +909,17 @@ async function main(): Promise<void> {
   if (cmd === 'audit') {
     if (sub === 'list') {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_list_audit_events', {
+        await runCliTool('workforce_list_audit_events', {
           limit: flags.limit ? Number(flags.limit) : 50,
         }),
       );
     } else if (sub === 'verify') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_verify_audit_chain'));
+      printJson(await runCliTool('workforce_verify_audit_chain'));
     } else if (sub === 'export-csv') {
-      const res = (await executeWorkforceMcpTool(engine, 'workforce_export_audit_csv')) as { csv: string };
+      const res = (await runCliTool('workforce_export_audit_csv')) as { csv: string };
       console.log(res.csv);
     } else if (sub === 'revert' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_revert_checkpoint', { checkpointId: positional[1] }));
+      printJson(await runCliTool('workforce_revert_checkpoint', { checkpointId: positional[1] }));
     } else {
       console.error('Usage: audit list | verify | export-csv | revert <checkpointId>');
       process.exitCode = 1;
@@ -907,17 +930,17 @@ async function main(): Promise<void> {
 
   if (cmd === 'computers') {
     if (sub === 'list') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_computers'));
+      printJson(await runCliTool('workforce_list_computers'));
     } else if (sub === 'take-control' && positional[1] && positional[2]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_take_computer_control', {
+        await runCliTool('workforce_take_computer_control', {
           botId: positional[1],
           scopeKey: positional[2],
         }),
       );
     } else if (sub === 'release-control' && positional[1] && positional[2]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_release_computer_control', {
+        await runCliTool('workforce_release_computer_control', {
           botId: positional[1],
           scopeKey: positional[2],
         }),
@@ -945,8 +968,15 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'backup') {
-    const outFile = args[0] ?? `grantbound-backup-${Date.now()}.enc.json`;
-    const key = process.env.GRANTBOUND_BACKUP_KEY ?? 'local-dev-backup-key';
+    const outFile = positional[0] ?? `grantbound-backup-${Date.now()}.enc.json`;
+    const key =
+      (typeof flags.key === 'string' && flags.key.trim()) ||
+      process.env.GRANTBOUND_BACKUP_KEY?.trim();
+    if (!key) {
+      console.error('Error: GRANTBOUND_BACKUP_KEY environment variable or --key <passphrase> is required.');
+      engine.close();
+      process.exit(1);
+    }
     const env = engine.createEncryptedBackup(key);
     writeFileSync(outFile, JSON.stringify(env, null, 2), 'utf8');
     console.log(`Encrypted backup written to ${outFile}`);
@@ -955,12 +985,20 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'restore') {
-    const inFile = args[0];
+    const inFile = positional[0];
     if (!inFile || !existsSync(inFile)) {
-      console.error('Usage: grantbound-workforce restore <backup.enc.json>');
+      console.error('Usage: grantbound-workforce restore <backup.enc.json> [--key <passphrase>]');
+      engine.close();
       process.exit(1);
     }
-    const key = process.env.GRANTBOUND_BACKUP_KEY ?? 'local-dev-backup-key';
+    const key =
+      (typeof flags.key === 'string' && flags.key.trim()) ||
+      process.env.GRANTBOUND_BACKUP_KEY?.trim();
+    if (!key) {
+      console.error('Error: GRANTBOUND_BACKUP_KEY environment variable or --key <passphrase> is required.');
+      engine.close();
+      process.exit(1);
+    }
     const env = JSON.parse(readFileSync(inFile, 'utf8')) as EncryptedBackupEnvelope;
     const res = engine.restoreEncryptedBackup(env, key);
     console.log(`Restored ${res.restoredBots} bots and ${res.restoredChannels} channels.`);
@@ -976,12 +1014,18 @@ async function main(): Promise<void> {
       if (!admin) {
         const displayName = (await rl.question('Admin full name: ')).trim() || 'Workspace Admin';
         const email = (await rl.question('Admin email: ')).trim() || 'admin@local';
+        let adminPassword = (await rl.question('Admin password (min 8 chars): ')).trim();
+        while (adminPassword.length < 8) {
+          console.log('Password must be at least 8 characters.');
+          adminPassword = (await rl.question('Admin password (min 8 chars): ')).trim();
+        }
         admin = engine.createUser({
           displayName,
           email,
           roles: ['admin', 'member'],
           groups: ['all-employees', 'approvers'],
         });
+        engine.store.setUserPasswordHash(admin.id, hashPassword(adminPassword));
         console.log(`✓ Created admin user ${admin.displayName} (${admin.email})`);
       } else {
         console.log(`Using existing admin user: ${admin.displayName} (${admin.email})`);
@@ -1038,7 +1082,7 @@ async function main(): Promise<void> {
 
   if (cmd === 'bridges') {
     if (sub === 'list') {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_list_bridges'));
+      printJson(await runCliTool('workforce_list_bridges'));
     } else if (sub === 'add' && (positional[1] === 'slack' || positional[1] === 'teams')) {
       const provider = positional[1];
       const allowlist =
@@ -1046,7 +1090,7 @@ async function main(): Promise<void> {
           ? flags.channels.split(',').map((s) => s.trim()).filter(Boolean)
           : undefined;
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_configure_bridge', {
+        await runCliTool('workforce_configure_bridge', {
           provider,
           botId: String(flags.bot ?? ''),
           name: typeof flags.name === 'string' ? flags.name : undefined,
@@ -1062,13 +1106,13 @@ async function main(): Promise<void> {
       );
     } else if ((sub === 'enable' || sub === 'disable') && positional[1]) {
       printJson(
-        await executeWorkforceMcpTool(engine, 'workforce_update_bridge', {
+        await runCliTool('workforce_update_bridge', {
           bridgeId: positional[1],
           enabled: sub === 'enable',
         }),
       );
     } else if (sub === 'remove' && positional[1]) {
-      printJson(await executeWorkforceMcpTool(engine, 'workforce_remove_bridge', { bridgeId: positional[1] }));
+      printJson(await runCliTool('workforce_remove_bridge', { bridgeId: positional[1] }));
     } else {
       console.error('Usage: bridges list | bridges add slack|teams --bot <id> ... | enable <id> | disable <id> | remove <id>');
       process.exitCode = 1;
@@ -1084,7 +1128,9 @@ async function main(): Promise<void> {
     const publicUrl = process.env.GRANTBOUND_PUBLIC_URL;
     engine.identity.assertSafeAuthBoot({
       publicUrl,
+      host,
       singleUserMode: process.env.GRANTBOUND_SINGLE_USER !== 'false',
+      requireAuth: true,
     });
 
     engine.routines.start(15_000);

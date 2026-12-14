@@ -1,6 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, relative, resolve, sep } from 'node:path';
 
 export interface FileCheckpoint {
   id: string;
@@ -21,9 +31,14 @@ export interface CheckpointPersistenceHook {
   onReverted?: (checkpointId: string, revertedAt: string) => void;
 }
 
+const MAX_SANDBOX_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_CACHED_CHECKPOINTS = 2000;
+
 /**
  * Per-(Bot, PrincipalScope) isolated workspace filesystem jail.
- * - Prevents path traversal and symlink escapes.
+ * - Prevents path traversal and symlink escapes (realpath + segment lstat).
+ * - Blocks direct access to `.grantbound-trash/`.
+ * - Caps file sizes and in-memory checkpoint cache.
  * - Captures pre-write checkpoints for every mutation (persisted when hook is provided).
  * - Routes deletions into versioned `.grantbound-trash/` (never irreversible bulk rm).
  */
@@ -33,9 +48,18 @@ export class BotWorkspaceSandbox {
   private readonly hook?: CheckpointPersistenceHook;
 
   constructor(baseDir: string, hook?: CheckpointPersistenceHook) {
-    this.baseDir = resolve(baseDir);
+    mkdirSync(resolve(baseDir), { recursive: true });
+    this.baseDir = realpathSync(resolve(baseDir));
     this.hook = hook;
-    mkdirSync(this.baseDir, { recursive: true });
+  }
+
+  private cacheCheckpoint(cp: FileCheckpoint): void {
+    this.checkpoints.set(cp.id, cp);
+    while (this.checkpoints.size > MAX_CACHED_CHECKPOINTS) {
+      const oldestKey = this.checkpoints.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.checkpoints.delete(oldestKey);
+    }
   }
 
   sandboxRoot(botId: string, scopeKey: string): string {
@@ -43,18 +67,52 @@ export class BotWorkspaceSandbox {
     const safeScope = scopeKey.replace(/[^a-zA-Z0-9_-]/g, '_');
     const dir = resolve(this.baseDir, safeBot, safeScope);
     mkdirSync(dir, { recursive: true });
-    return dir;
+    return realpathSync(dir);
   }
 
   private resolveSafePath(root: string, relPath: string): string {
-    if (!relPath || relPath.startsWith('/') || relPath.includes('\0')) {
+    if (!relPath || relPath.startsWith('/') || relPath.startsWith('\\') || relPath.includes('\0') || relPath.includes('\\')) {
       throw new Error(`SANDBOX_PATH_DENIED: Invalid relative path "${relPath}"`);
     }
-    const target = resolve(root, relPath);
-    const rel = relative(root, target);
-    if (rel.startsWith('..') || rel.includes('../') || rel === '') {
+    const realRoot = realpathSync(root);
+    const target = resolve(realRoot, relPath);
+    const rel = relative(realRoot, target);
+    if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || rel === '.') {
       throw new Error(`SANDBOX_PATH_ESCAPE: Path "${relPath}" escapes sandbox root`);
     }
+
+    const segments = rel.split(sep).filter(Boolean);
+    if (segments[0] === '.grantbound-trash') {
+      throw new Error('SANDBOX_TRASH_DENIED: Direct access to .grantbound-trash is forbidden.');
+    }
+
+    // Walk every existing segment from root to target and reject any symlink or canonical escape
+    let current = realRoot;
+    for (const seg of segments) {
+      current = resolve(current, seg);
+      if (existsSync(current)) {
+        const lstat = lstatSync(current);
+        if (lstat.isSymbolicLink()) {
+          throw new Error(`SANDBOX_SYMLINK_DENIED: Symbolic links are forbidden inside sandbox ("${relPath}")`);
+        }
+        const realCur = realpathSync(current);
+        if (realCur !== realRoot && !realCur.startsWith(realRoot + sep)) {
+          throw new Error(`SANDBOX_PATH_ESCAPE: Canonical path "${relPath}" escapes sandbox root`);
+        }
+      } else {
+        // Also check dangling symlinks (existsSync is false for broken symlinks, lstatSync catches them!)
+        try {
+          const lstat = lstatSync(current);
+          if (lstat.isSymbolicLink()) {
+            throw new Error(`SANDBOX_SYMLINK_DENIED: Symbolic links are forbidden inside sandbox ("${relPath}")`);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.startsWith('SANDBOX_')) throw err;
+        }
+        break;
+      }
+    }
+
     return target;
   }
 
@@ -64,10 +122,20 @@ export class BotWorkspaceSandbox {
     if (!existsSync(target)) {
       throw new Error(`FILE_NOT_FOUND: ${relPath}`);
     }
+    const st = statSync(target);
+    if (!st.isFile()) {
+      throw new Error(`SANDBOX_NOT_A_FILE: ${relPath}`);
+    }
+    if (st.size > MAX_SANDBOX_FILE_BYTES) {
+      throw new Error(`SANDBOX_FILE_TOO_LARGE: File exceeds ${MAX_SANDBOX_FILE_BYTES} bytes limit.`);
+    }
     return readFileSync(target, 'utf8');
   }
 
   writeFile(botId: string, scopeKey: string, relPath: string, content: string): { path: string; checkpointId: string } {
+    if (Buffer.byteLength(content, 'utf8') > MAX_SANDBOX_FILE_BYTES) {
+      throw new Error(`SANDBOX_FILE_TOO_LARGE: Content exceeds ${MAX_SANDBOX_FILE_BYTES} bytes limit.`);
+    }
     const root = this.sandboxRoot(botId, scopeKey);
     const target = this.resolveSafePath(root, relPath);
     const existedBefore = existsSync(target);
@@ -83,10 +151,12 @@ export class BotWorkspaceSandbox {
       previousContent,
       createdAt: new Date().toISOString(),
     };
-    this.checkpoints.set(checkpoint.id, checkpoint);
+    this.cacheCheckpoint(checkpoint);
     this.hook?.onSave(checkpoint);
 
     mkdirSync(dirname(target), { recursive: true });
+    // Re-verify canonical parent after mkdirSync
+    this.resolveSafePath(root, relPath);
     writeFileSync(target, content, 'utf8');
     return { path: relPath, checkpointId: checkpoint.id };
   }
@@ -106,7 +176,7 @@ export class BotWorkspaceSandbox {
     }
 
     const previousContent = readFileSync(target, 'utf8');
-    const trashRel = `.grantbound-trash/${Date.now()}_${randomUUID().slice(0, 8)}_${relPath.replace(/\//g, '__')}`;
+    const trashRel = `.grantbound-trash/${Date.now()}_${randomUUID()}_${relPath.replace(/\//g, '__')}`;
     const trashAbs = resolve(root, trashRel);
     mkdirSync(dirname(trashAbs), { recursive: true });
     renameSync(target, trashAbs);
@@ -122,7 +192,7 @@ export class BotWorkspaceSandbox {
       trashedPath: trashRel,
       createdAt: new Date().toISOString(),
     };
-    this.checkpoints.set(checkpoint.id, checkpoint);
+    this.cacheCheckpoint(checkpoint);
     this.hook?.onSave(checkpoint);
     return { path: relPath, trashedPath: trashRel, checkpointId: checkpoint.id };
   }
@@ -150,7 +220,7 @@ export class BotWorkspaceSandbox {
     const mem = this.checkpoints.get(checkpointId);
     if (mem) return mem;
     const loaded = this.hook?.onLoad(checkpointId);
-    if (loaded) this.checkpoints.set(loaded.id, loaded);
+    if (loaded) this.cacheCheckpoint(loaded);
     return loaded;
   }
 }

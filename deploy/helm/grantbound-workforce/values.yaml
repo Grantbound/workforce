@@ -14,17 +14,38 @@ sandbox:
   runtimeClassName: gvisor
   egressProxyCidr: "10.0.10.0/24"
 
+serviceAccount:
+  create: true
+  name: grantbound-control-plane
+  automountServiceAccountToken: false
+
 securityContext:
   runAsNonRoot: true
   runAsUser: 10001
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
   seccompProfile:
     type: RuntimeDefault
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: 2000m
+    memory: 2Gi
 
 database:
   existingSecret: grantbound-db-credentials
   urlKey: DATABASE_URL
+
+secrets:
+  existingSecret: grantbound-control-plane-secrets
+  masterKeyKey: GRANTBOUND_MASTER_KEY
+  scimTokenKey: GRANTBOUND_SCIM_TOKEN
 
 kms:
   provider: aws-kms
