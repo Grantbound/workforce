@@ -29,22 +29,23 @@ AI labs are racing to launch always-on cloud coworkers (Grok Bot, OpenAI Dots, C
 - **Clean First-Run Setup Wizard + Setup Architect**: Fresh installs start clean (no pre-seeded fake data unless you pass `--demo`). Set up your admin profile, connect any AI model provider (with automatic local Ollama/MLX detection), and either chat with the **Setup Architect** coworker to build your team via approval cards or configure everything manually.
 - **Expansible Permissions Across Every Surface**: Teams own their data structures, connectors, and business rules while Grantbound scopes permissions consistently across the Web UI, AG-UI streams, REST API, CLI, MCP Server, Slack & Microsoft Teams bridges, and multi-bot delegations.
 - **Per-Bot Hardware Isolation & Collapsible Coworker Computer**: Every coworker runs in its own isolated scope with strict egress allowlisting, IMDS blocking, zero ambient credentials, collapsible **Screen / Terminal / Network Activity** inspection, and single-holder **Take Over Screen** handover.
-- **Deterministic Priority-50 External-Input Guardrails**: Once untrusted external content (web page, external email, third-party MCP response, or external Slack/Teams sender) enters a run, Grantbound deterministically escalates high-risk capabilities (shell, browser submit, outbound email, CRM writes, subagent handoffs) to mandatory human approval — persisted across restarts and propagated transitively across handoffs.
+- **Deterministic Priority-50 External-Input Guardrails (`@grantbound/core` v0.5.0)**: Built natively on `policy.guardrail()` (`effect: 'escalate'`) and `authorizeSync()`. Once untrusted external content (web page, external email, third-party MCP response, or external Slack/Teams sender) enters a run, Grantbound deterministically escalates high-risk capabilities (shell, browser submit, outbound email, CRM writes, subagent handoffs) to mandatory human approval — persisted across restarts and propagated transitively across handoffs.
 - **Cryptographic Approval Binding & Reversible Receipts**: Every sensitive action passes `grantbound.prepare()` → persistent HMAC-SHA256 `inputHash` → subject-bound `AuthorizedView` `actionToken` (valid across server restarts) → `grantbound.execute()`, emitting tamper-evident, reversible audit receipts (`grantbound.reverse()` / `.grantbound-trash` Undo).
-- **Multiplayer Team Channels & Enforced Channel Permissions**: Pick exactly which **team members** and **AI coworkers** belong in any channel, edit or rename channels anytime, and enforce channel-level permissions: approval policy (`Any channel member`, `Workspace admins only`, or `Only the person who asked`), optional capability ceilings, bot-to-bot handoff toggle, channel-only vs ephemeral memory, and require-approval-for-all-writes.
-- **Coworker Settings & Per-User Shared Isolation**: Edit any coworker's instructions, Personal vs Shared Specialist type, AI model override, daily budget, web access allowlist, and allowed actions (live `@grantbound/core` policy refresh), and share coworkers with teammates, groups, or the whole workspace (each person gets their own isolated 1:1 chat and credentials).
-- **Native Slack & Microsoft Teams Coworker Bridges**: Add any coworker directly to Slack (firewall-friendly **Socket Mode** over Node 22 native `WebSocket`, or **Events API** with HMAC-SHA256 verification and interactive Block Kit Approve/Deny buttons) or **Microsoft Teams** (Bot Framework + **Adaptive Card v1.4** Approve/Deny actions).
+- **7-Role RBAC, Teams & Fail-Closed Session Auth**: Fine-grained workspace roles (**Owner**, **Admin**, **Security Admin**, **Auditor**, **Team Admin**, **Member**, **Viewer**), **Teams & Groups**, an interactive **Effective Permissions Inspector**, a **Coworker Permissions & Sharing** matrix, and scrypt password authentication with rate limiting and `HttpOnly; SameSite=Strict` session cookies across Web UI, SSE, and MCP.
+- **Multiplayer Team Channels & Enforced Channel Permissions**: Pick exactly which **team members** and **AI coworkers** belong in any channel, edit or rename channels inline from the sidebar, and enforce channel-level permissions: approval policy (`Any channel member`, `Workspace admins only`, `Team / group approvers only`, or `Only the person who asked`), optional capability ceilings, bot-to-bot handoff toggle, channel-only vs ephemeral memory, and require-approval-for-all-writes.
+- **Coworker Settings & Per-User Shared Isolation**: Edit any coworker's instructions, Personal vs Shared Specialist type, AI model override, daily budget, web access allowlist, and allowed actions (live `@grantbound/core` policy refresh), and share coworkers with teammates, teams, or the whole workspace (each person gets their own isolated 1:1 chat and credentials).
+- **Native Slack & Microsoft Teams Coworker Bridges**: Add any coworker directly to Slack (firewall-friendly **Socket Mode** over Node 22 native `WebSocket`, or **Events API** with fail-closed HMAC-SHA256 verification and interactive Block Kit Approve/Deny buttons) or **Microsoft Teams** (Bot Framework + **Adaptive Card v1.4** Approve/Deny actions with SSRF-checked `serviceUrl`).
 - **Native AG-UI Streaming, Full CLI & MCP Server Parity**: Every workspace action is available across the Web UI, **AG-UI SSE streaming** (`POST /api/v1/orgs/default/channels/:id/agui`), **CLI**, and **MCP Server** (`npm run mcp` over stdio + `POST /mcp` JSON-RPC 2.0 with 45+ tools).
 - **BYOM (Bring Your Own Model)**: Route inference to local **Apple Silicon MLX / Ollama**, **AWS Bedrock**, **Google Vertex AI**, **Azure AI Foundry**, **OpenAI**, **Anthropic**, **Google Gemini**, or self-hosted **vLLM / SGLang**, with inline DLP redaction and spend circuit breakers.
 
 | Capability | Cloud Lab Coworkers | Open-Core Templates | **Grantbound Workforce (MIT)** |
 |---|---|---|---|
 | **100% Self-Hosted / Zero Telemetry** | No (SaaS only) | Partial (SaaS gateway) | **Yes** (`node:sqlite` or PostgreSQL 16 + S3/MinIO) |
-| **Authorization Kernel** | Proprietary / prompt-based | Ad-hoc middleware | **`@grantbound/core` `denyByDefault()`** |
-| **Per-Bot Isolated Computers** | Shared per-user VM | Container per user | **Dedicated per-(org, bot, scope)** + IMDS blocker |
-| **Priority-50 External-Input Guardrail** | Probabilistic review | None | **Deterministic, persisted & transitive across handoffs** |
+| **Authorization Kernel & RBAC** | Proprietary / prompt-based | Ad-hoc middleware | **`@grantbound/core` v0.5.0 `denyByDefault()` + 7-role RBAC & Teams** |
+| **Per-Bot Isolated Computers** | Shared per-user VM | Container per user | **Dedicated per-(org, bot, scope)** + IMDS/SSRF blocker |
+| **Priority-50 External-Input Guardrail** | Probabilistic review | None | **Deterministic `policy.guardrail()`, persisted & transitive across handoffs** |
 | **Cryptographic Approvals & Undo** | UI click only | UI click only | **Persistent HMAC-SHA256 `inputHash` + `actionToken` + Undo Revert** |
-| **Multiplayer Channels & Permissions** | Basic rooms | Basic rooms | **Member/bot pickers, role-bound approvals, capability ceilings, zero memory bleed** |
+| **Multiplayer Channels & Permissions** | Basic rooms | Basic rooms | **Member/bot pickers, role/group-bound approvals, capability ceilings, zero memory bleed** |
 | **Slack & Microsoft Teams Bridges** | Proprietary SaaS | Custom glue | **Built-in Socket Mode / Events API (Block Kit) & Teams (Adaptive Cards)** |
 | **BYOM + Inline DLP** | Lab models only | Bring your own key | **MLX · Ollama · Bedrock · Vertex · OpenAI · Anthropic · Gemini · vLLM + DLP** |
 | **CLI, MCP Server & AG-UI Parity** | Partial | Partial | **Full CLI, 45+ MCP tools (stdio + HTTP) & native AG-UI streaming** |
@@ -64,13 +65,15 @@ git clone https://github.com/Grantbound/workforce.git
 cd workforce
 npm install
 npm run build
-npm test          # 41 Node unit, adversarial & HTTP integration tests
+npm test          # 56 Node unit, adversarial & HTTP integration tests
 npm run test:e2e  # Real-browser Playwright E2E suite
 npm start
+# Later, pull latest code and rebuild in one step:
+npm run update
 ```
 
 Open **`http://127.0.0.1:4110`** in your browser:
-1. **Create your Admin account** (stored locally in `~/.grantbound-workforce`).
+1. **Create your Admin account** (password hashed with scrypt, stored locally in `~/.grantbound-workforce`).
 2. **Choose your AI Model** (auto-detects running local Ollama / Apple Silicon MLX, or connect OpenAI, Anthropic, Google Gemini, AWS Bedrock, Google Vertex AI, or skip to test offline).
 3. **Launch Setup Architect** (chat to create coworkers, channels, and automations through Grantbound approval cards) or click **Set Up Manually**.
 
@@ -79,6 +82,7 @@ Open **`http://127.0.0.1:4110`** in your browser:
 > ```bash
 > npm start -- --demo
 > ```
+> Demo sign-in: `alice@acme.local` / `demo-admin-pass-2026` (Admin) or `bob@acme.local` / `demo-member-pass-2026` (Member).
 
 ---
 
@@ -87,8 +91,8 @@ Open **`http://127.0.0.1:4110`** in your browser:
 The web app (`apps/web`) ships as an **installable Desktop & Mobile Home-Screen PWA** with 6 plain-English workspaces:
 
 1. **Workspace Chat**:
-   - Clear separation between **Coworkers (Direct Chat)** and **Team Channels** with colored coworker icons, rich Markdown rendering, live AG-UI streaming indicators, and strict per-channel message isolation.
-   - **Channel Settings** (team channels): Rename, edit topic, add/remove team members and coworkers, set approval rules, restrict channel capabilities, toggle bot handoffs & channel memory, or delete the channel.
+   - Clear separation between **Coworkers (Direct Chat)** and **Team Channels** (with inline **Edit** button on sidebar channels), colored coworker icons, rich Markdown rendering, live AG-UI streaming indicators, and strict per-channel message isolation.
+   - **Channel Settings** (team channels): Rename, edit topic, add/remove team members and coworkers, set approval rules (including `Team / group approvers only`), restrict channel capabilities, toggle bot handoffs & channel memory, or delete the channel.
    - **Coworker Settings** (1-on-1 chats): Edit instructions, type, AI model override, daily budget, web access/allowlist, allowed actions, **Share With Team** (org / teammate / group), **Export `.gb-bot.yaml`**, or delete.
    - **Collapsible Coworker Computer**: Hidden by default; click **Show Computer** to watch **Screen**, **Terminal**, and **Network Activity**, or click **Take Over Screen** to pause the coworker and take live control.
 2. **Approvals**: Centralized inbox for pending Grantbound HMAC-SHA256 approval cards (also usable one-handed on mobile PWA) with one-click Approve / Deny and browser alert opt-in.
@@ -97,32 +101,35 @@ The web app (`apps/web`) ships as an **installable Desktop & Mobile Home-Screen 
    - **Connected Apps & MCP Servers**: Connect built-in apps or add custom MCP servers (`+ Connect MCP Server`) and toggle per-coworker access badges.
    - **AI Models**: Manage active and fallback BYOM endpoints with encrypted API key storage.
 4. **Automations**: Create, run now, or pause scheduled coworker tasks with daily spend caps, and review/approve **Saved Knowledge** entries with provenance and expiration TTLs.
-5. **Activity & Safety**: Dry-run **Test a Safety Rule** simulator (`@grantbound/core authorize()`), searchable **Coworker Permissions** matrix, and **Recent Activity & Undo** timeline with automatic-run filter, CSV export, and one-click **Undo** checkpoint revert.
+5. **Activity & Safety**: Dry-run **Test a Safety Rule** simulator (`@grantbound/core authorize()`), searchable **Coworker Permissions** matrix, **Recent Activity & Undo** timeline with automatic-run filter, CSV export, one-click **Undo** checkpoint revert, and the **Compliance & Spend Explorer**.
 6. **Settings**:
-   - **My Preferences**: Update profile name/email and default Coworker Computer visibility.
-   - **Team & Access**: Add team members, switch Admin/Member roles, and deactivate/reactivate accounts (immediately revoking connected app tokens).
+   - **My Preferences**: Update profile name/email, password/session controls, and default Coworker Computer visibility.
+   - **Team & Access**: Manage **7-role RBAC** (Owner, Admin, Security Admin, Auditor, Team Admin, Member, Viewer), **Coworker Permissions & Sharing** table, **Teams & Groups**, role matrix, **Effective Permissions Inspector**, active sessions, and instant offboarding.
    - **Workspace & Security**: Activity log hash-chain verification, CSV/OCSF/CEF compliance exports, **Download Encrypted Backup** (AES-256-GCM `.enc.json`), **Encrypted API Keys** inventory, **+ Configure SSO** (OIDC / SAML 2.0), and **Emergency Controls** (Pause All / Resume All coworkers).
 
 ---
 
 ## Feature Showcase
 
-### 1. AI Coworker Workspace, Guardrail P50 HMAC Approvals & Live Isolated Computer
+### 1. AI Coworker Workspace, Extra-Review Approvals & Isolated Coworker Computer
 ![Grantbound Workforce Coworker Workspace](docs/images/01-coworker-workspace.png)
 
-### 2. Enterprise Security & Governance Control Plane
-![Grantbound Workforce Security Control Plane](docs/images/03-security-control-plane.png)
+### 2. Activity & Safety: Dry-Run Rule Simulator, Coworker Permissions & Undo Timeline
+![Grantbound Workforce Activity and Safety](docs/images/03-security-control-plane.png)
 
-### 3. Multiplayer Group Rooms & Egress / IMDS Containment
-![Grantbound Workforce Multiplayer Room and Egress Log](docs/images/02-multiplayer-room.png)
+### 3. Team & Access: 7-Role RBAC, Coworker Permissions & Teams/Groups
+![Grantbound Workforce Teams and Access](docs/images/06-teams-and-access.png)
 
-### 4. Proactive Routines & Memory Hygiene Review Queue
-![Grantbound Workforce Routines and Memory Hygiene](docs/images/04-routines-and-memory.png)
+### 4. Multiplayer Team Channels & Isolated Network / IMDS Containment
+![Grantbound Workforce Multiplayer Room and Network Activity](docs/images/02-multiplayer-room.png)
 
-### 5. Enterprise Connectors, KMS Secret Broker, SSO & BYOM Model Router
-![Grantbound Workforce Connectors and BYOM Router](docs/images/05-connectors-and-byom.png)
+### 5. Automations & Saved Knowledge Review Queue
+![Grantbound Workforce Automations and Saved Knowledge](docs/images/04-routines-and-memory.png)
 
-### 6. Installable Desktop & Mobile Home-Screen PWA
+### 6. Apps, MCP Servers, Slack/Teams Bridges & BYOM AI Models
+![Grantbound Workforce Apps and AI Models](docs/images/05-connectors-and-byom.png)
+
+### 7. Installable Desktop & Mobile Home-Screen PWA
 <p align="center">
   <img src="docs/images/07-mobile-pwa-chat.png" alt="Grantbound Workforce Mobile PWA Chat" width="320" />
   &nbsp;&nbsp;&nbsp;&nbsp;
@@ -186,8 +193,8 @@ node packages/control-plane/dist/src/cli.js daemon print-systemd
 | `GRANTBOUND_DATA_DIR` | SQLite databases, `vault.key` & isolated sandboxes directory | `~/.grantbound-workforce` |
 | `GRANTBOUND_MASTER_KEY` | Optional explicit master key for Vault encryption & persistent HMAC signing | Auto-generated in `vault.key` (`0600`) |
 | `GRANTBOUND_DEMO` | Set `1` or `true` (or pass `--demo`) to seed a sample enterprise workspace | `false` (clean first-run wizard) |
-| `GRANTBOUND_BACKUP_KEY` | Passphrase/key for CLI AES-256-GCM encrypted backups | `local-dev-backup-key` |
-| `GRANTBOUND_SCIM_TOKEN` | Bearer token for `/scim/v2/Users` provisioning/offboarding | `gb-scim-dev-token` |
+| `GRANTBOUND_BACKUP_KEY` | Passphrase/key for CLI AES-256-GCM encrypted backups (fail-closed) | *(required for CLI backup/restore)* |
+| `GRANTBOUND_SCIM_TOKEN` | Bearer token for `/scim/v2/Users` provisioning/offboarding (fail-closed) | *(unset — SCIM disabled until set)* |
 | `GRANTBOUND_PUBLIC_URL` | Public URL checked by fail-closed `assertSafeAuthBoot()` | *(unset — loopback allowed)* |
 | `GRANTBOUND_DISABLE_BRIDGE_OUTBOUND` | Set `1` in offline tests to suppress outbound Slack/Teams HTTP/WS calls | *(unset)* |
 | `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | Local Ollama endpoint (sovereign) | `qwen2.5:14b` |
@@ -209,10 +216,11 @@ node packages/control-plane/dist/src/cli.js daemon print-systemd
 
 | Area | Status | Notes |
 |---|---|---|
-| `@grantbound/core` Kernel, Priority-50 Guardrails, Persistent HMAC Approvals & Hash-Chained Audit | **Implemented & Tested** | Persisted in SQLite + `vault.key` across restarts; **41 passing Node unit, adversarial & HTTP tests** |
-| Multiplayer Channels, Channel Permissions, Coworker Settings/Sharing & Typed Handoffs | **Implemented & Tested** | Member/bot pickers, role-bound approvals, capability ceilings, loop breaker, `@grantbound/core` delegation grants |
+| `@grantbound/core` v0.5.0 Kernel, Priority-50 Guardrails, Persistent HMAC Approvals & Hash-Chained Audit | **Implemented & Tested** | `policy.guardrail()` + `authorizeSync()`, persisted in SQLite + `vault.key` across restarts; **56 passing Node unit, adversarial & HTTP tests** |
+| 7-Role RBAC, Teams/Groups, Password Sessions & Effective Permissions Inspector | **Implemented & Tested** | Owner/Admin/Security Admin/Auditor/Team Admin/Member/Viewer, scrypt password login, `HttpOnly; SameSite=Strict` cookies, rate limiting, instant offboarding |
+| Multiplayer Channels, Channel Permissions, Coworker Settings/Sharing & Typed Handoffs | **Implemented & Tested** | Member/bot pickers, role/group-bound approvals, capability ceilings, loop breaker, `@grantbound/core` delegation grants |
 | Slack & Microsoft Teams Coworker Bridges | **Implemented & Tested** | Slack Socket Mode (native Node 22 `WebSocket`), Events API + Block Kit Approve/Deny, Teams Bot Framework + Adaptive Cards v1.4 |
-| Workspace UI, AG-UI Streaming, Collapsible Computer, Settings, SSO, Backups & Mobile PWA | **Implemented & Live** | 6-tab React + Vite PWA with rich Markdown, avatars, AG-UI SSE & **Playwright real-browser E2E suite** |
+| Workspace UI, AG-UI Streaming, Collapsible Computer, Settings, SSO, Backups & Mobile PWA | **Implemented & Live** | 6-tab React + Vite PWA with rich Markdown, avatars, AG-UI SSE, Coworker Permissions table & **Playwright real-browser E2E suite** |
 | Full CLI & MCP Server Parity | **Implemented & Tested** | 45+ MCP tools over stdio (`npm run mcp`) and HTTP (`POST /mcp`) + matching CLI commands |
 | BYOM Model Router, Spend Circuit Breakers & Inline DLP | **Implemented & Tested** | Ollama, MLX, vLLM, Bedrock, Vertex, OpenAI, Anthropic, Gemini + regex/secret DLP |
 | Computer Supervisor, Egress/IMDS Proxy, KMS Secret Broker & SCIM 2.0 | **Wired (Alpha Runtime)** | Enforced in Control Plane; native Firecracker/gVisor VM & cloud KMS SDK drivers next |
@@ -231,9 +239,9 @@ workforce/
 ├── e2e/
 │   └── workforce.spec.ts               # Full real-browser E2E test suite (onboarding, approvals, restarts, channels, bridges, settings)
 ├── apps/
-│   └── web/                            # React + Vite 6-tab Workspace, AG-UI client, Markdown renderer & Desktop/Mobile PWA
+│   └── web/                            # React + Vite 6-tab Workspace, Teams & Access, Audit & Spend, AG-UI client & Desktop/Mobile PWA
 ├── packages/
-│   ├── control-plane/                  # HTTP/SSE/AG-UI server, GrantboundKernel, SQLite store, PG adapter, Slack/Teams bridges, MCP server, routines, handoffs, SIEM, CLI & 41 tests
+│   ├── control-plane/                  # HTTP/SSE/AG-UI server, GrantboundKernel, 7-role RBAC, SQLite store, PG adapter, Slack/Teams bridges, MCP server, routines, handoffs, SIEM, CLI & 56 tests
 │   ├── computer-supervisor/            # Per-bot computer lifecycle, derived HMAC tokens, Take Control lock & idle auto-suspend
 │   ├── computer-agent/                 # Egress filter proxy, IMDS/SSRF blocker, scrubbed-env PTY & browser state
 │   ├── model-router/                   # Sovereign BYOM router (Ollama/MLX/vLLM/Bedrock/Vertex/OpenAI/Anthropic/Gemini), DLP & circuit breakers
