@@ -212,19 +212,20 @@ node packages/control-plane/dist/src/cli.js daemon print-systemd
 
 ---
 
-## Implementation Status (`0.1.0-alpha.0`)
+## Implementation Status (`0.2.0`)
 
 | Area | Status | Notes |
 |---|---|---|
-| `@grantbound/core` v0.5.0 Kernel, Priority-50 Guardrails, Persistent HMAC Approvals & Hash-Chained Audit | **Implemented & Tested** | `policy.guardrail()` + `authorizeSync()`, persisted in SQLite + `vault.key` across restarts; **56 passing Node unit, adversarial & HTTP tests** |
+| `@grantbound/core` v0.5.0 Kernel, Priority-50 Guardrails, Persistent HMAC Approvals & Hash-Chained Audit | **Implemented & Tested** | `policy.guardrail()` + `authorizeSync()`, persisted in SQLite + `vault.key` across restarts; **70 passing Node unit, adversarial & HTTP tests** |
+| Opt-In Bot Self-Administration (`Manage Grantbound`) | **Implemented & Tested** | Intersects bot capability with messaging user's 7-role permissions, requires 1-click approval on high-risk role/security/delete actions, and hard-denies in unattended routines/handoffs |
 | 7-Role RBAC, Teams/Groups, Password Sessions & Effective Permissions Inspector | **Implemented & Tested** | Owner/Admin/Security Admin/Auditor/Team Admin/Member/Viewer, scrypt password login, `HttpOnly; SameSite=Strict` cookies, rate limiting, instant offboarding |
-| Multiplayer Channels, Channel Permissions, Coworker Settings/Sharing & Typed Handoffs | **Implemented & Tested** | Member/bot pickers, role/group-bound approvals, capability ceilings, loop breaker, `@grantbound/core` delegation grants |
-| Slack & Microsoft Teams Coworker Bridges | **Implemented & Tested** | Slack Socket Mode (native Node 22 `WebSocket`), Events API + Block Kit Approve/Deny, Teams Bot Framework + Adaptive Cards v1.4 |
-| Workspace UI, AG-UI Streaming, Collapsible Computer, Settings, SSO, Backups & Mobile PWA | **Implemented & Live** | 6-tab React + Vite PWA with rich Markdown, avatars, AG-UI SSE, Coworker Permissions table & **Playwright real-browser E2E suite** |
+| Multiplayer Channels, Channel Permissions, Coworker Settings/Sharing & Typed Handoffs | **Implemented & Tested** | Member/bot pickers, role/group-bound approvals, capability ceilings, loop breaker, `@grantbound/core` delegation grants, scrollable Coworker Settings modal |
+| Slack & Microsoft Teams Coworker Bridges | **Implemented & Tested** | Slack Socket Mode (native Node 22 `WebSocket`), Events API + Block Kit Approve/Deny, Teams Bot Framework + Adaptive Cards v1.4, one-click manifest copy & connection test |
+| Workspace UI, AG-UI Streaming, Collapsible Computer, Settings, SSO, Backups & Mobile PWA | **Implemented & Live** | 6-tab React + Vite PWA with Light/Dark theme, Cron + Timezone + Signed Webhook automations, filtered CSV/OCSF/CEF/JSON exports, Backup & Restore, & **Playwright real-browser E2E suite** |
 | Full CLI & MCP Server Parity | **Implemented & Tested** | 45+ MCP tools over stdio (`npm run mcp`) and HTTP (`POST /mcp`) + matching CLI commands |
-| BYOM Model Router, Spend Circuit Breakers & Inline DLP | **Implemented & Tested** | Ollama, MLX, vLLM, Bedrock, Vertex, OpenAI, Anthropic, Gemini + regex/secret DLP |
-| Computer Supervisor, Egress/IMDS Proxy, KMS Secret Broker & SCIM 2.0 | **Wired (Alpha Runtime)** | Enforced in Control Plane; native Firecracker/gVisor VM & cloud KMS SDK drivers next |
-| Docker, Helm, Terraform & Air-Gap Packaging | **Reference Blueprints Ready** | Production `Dockerfile`, Helm chart + NetworkPolicy, AWS/GCP/Azure TF starters, offline bundle script |
+| BYOM Model Router, Spend Circuit Breakers & Inline DLP | **Implemented & Tested** | Ollama, MLX, vLLM, Bedrock, Vertex, Azure AI Foundry, OpenAI, Anthropic, Gemini + regex/secret DLP |
+| Computer Supervisor, Egress/IMDS Proxy, KMS Secret Broker & SCIM 2.0 | **Wired (Runtime)** | Enforced in Control Plane; native Firecracker/gVisor VM & cloud KMS SDK drivers next |
+| Docker, Helm, Terraform & Air-Gap Packaging | **Production Ready** | Hardened non-root `Dockerfile`, Helm chart + NetworkPolicy + PodSecurity, AWS/GCP/Azure TF starters, offline bundle script |
 
 ---
 
