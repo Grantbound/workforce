@@ -1,8 +1,9 @@
 # Grantbound Workforce — Segmented Multi-Network Docker Compose
 # Network isolation:
-# - `data` network: PostgreSQL 16 + pgvector + MinIO + Control Plane ONLY (no bot sandboxes)
-# - `control` network: Control Plane <-> Computer Supervisor ONLY
-# - `sandbox` network: Isolated bot computers (zero route to Postgres, MinIO, or Supervisor)
+# - `data` network (internal): PostgreSQL 16 + pgvector + MinIO + Control Plane ONLY (no bot sandboxes)
+# - `control` network (internal): Control Plane <-> Computer Supervisor ONLY
+# - `egress` network (bridge): Control Plane inbound port publish + outbound LLM / Slack / Teams / OIDC calls
+# - `sandbox` network (bridge): Isolated bot computers (zero route to Postgres, MinIO, or Supervisor)
 
 services:
   postgres:
@@ -12,6 +13,12 @@ services:
       POSTGRES_DB: grantbound_workforce
       POSTGRES_USER: grantbound
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U grantbound -d grantbound_workforce"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     volumes:
       - pg_data:/var/lib/postgresql/data
     networks:
@@ -24,13 +31,22 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-grantbound}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     volumes:
       - minio_data:/data
     networks:
       - data
 
   control-plane:
-    image: ${GRANTBOUND_IMAGE:-ghcr.io/grantbound/workforce-control-plane:0.1.0}
+    image: ${GRANTBOUND_IMAGE:-grantbound/workforce-control-plane:0.1.0}
+    build:
+      context: ../..
+      dockerfile: Dockerfile
     user: "10001:10001"
     read_only: true
     security_opt:
@@ -46,6 +62,7 @@ services:
       HOST: "0.0.0.0"
       PORT: "4110"
       GRANTBOUND_DATA_DIR: /data
+      GRANTBOUND_PUBLIC_URL: ${GRANTBOUND_PUBLIC_URL:-http://127.0.0.1:4110}
       GRANTBOUND_MASTER_KEY: ${GRANTBOUND_MASTER_KEY:?set GRANTBOUND_MASTER_KEY}
       GRANTBOUND_SCIM_TOKEN: ${GRANTBOUND_SCIM_TOKEN:-}
       DATABASE_URL: postgres://grantbound:${POSTGRES_PASSWORD}@postgres:5432/grantbound_workforce
@@ -58,17 +75,22 @@ services:
     tmpfs:
       - /tmp
     depends_on:
-      - postgres
-      - minio
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     networks:
       - data
       - control
+      - egress
 
 networks:
   data:
     internal: true
   control:
     internal: true
+  egress:
+    driver: bridge
   sandbox:
     driver: bridge
 

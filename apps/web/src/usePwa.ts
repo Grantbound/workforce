@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -75,6 +75,7 @@ export function usePwa(): PwaState {
     window.addEventListener('offline', onOffline);
     mq.addEventListener('change', onModeChange);
 
+    let onControllerChange: (() => void) | undefined;
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker
         .register('/sw.js', { scope: '/' })
@@ -99,12 +100,13 @@ export function usePwa(): PwaState {
 
       const hadController = Boolean(navigator.serviceWorker.controller);
       let refreshing = false;
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
+      onControllerChange = () => {
         if (hadController && !refreshing) {
           refreshing = true;
           window.location.reload();
         }
-      });
+      };
+      navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
     }
 
     return () => {
@@ -113,6 +115,9 @@ export function usePwa(): PwaState {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       mq.removeEventListener('change', onModeChange);
+      if ('serviceWorker' in navigator && onControllerChange) {
+        navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+      }
     };
   }, []);
 
@@ -144,15 +149,18 @@ export function usePwa(): PwaState {
     }
   }, []);
 
-  return {
-    isInstalled,
-    canPromptInstall,
-    isIosInstallable,
-    isOnline,
-    swRegistered,
-    updateAvailable,
-    triggerInstall,
-    applyUpdate,
-    syncAppBadge,
-  };
+  return useMemo(
+    () => ({
+      isInstalled,
+      canPromptInstall,
+      isIosInstallable,
+      isOnline,
+      swRegistered,
+      updateAvailable,
+      triggerInstall,
+      applyUpdate,
+      syncAppBadge,
+    }),
+    [isInstalled, canPromptInstall, isIosInstallable, isOnline, swRegistered, updateAvailable, triggerInstall, applyUpdate, syncAppBadge],
+  );
 }

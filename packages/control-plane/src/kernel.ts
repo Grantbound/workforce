@@ -14,7 +14,8 @@ import {
   type Subject,
 } from '@grantbound/core';
 import type { ComputerSupervisor } from '@grantbound/workforce-computer-supervisor';
-import type { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
+import { invokeCustomMcpTool, type ConnectorRegistry, type KmsSecretBroker } from '@grantbound/workforce-connectors';
+import { assertSafeOutboundUrl } from '@grantbound/workforce-model-router';
 import type { BotWorkspaceSandbox } from './sandbox.js';
 import type {
   BotProfile,
@@ -26,6 +27,26 @@ import type {
   SignedRunAssertion,
   WorkforceUser,
 } from './types.js';
+
+export interface HandoffCapabilityHandlers {
+  executeHandoff: (input: {
+    channelId: string;
+    fromBotId: string;
+    targetBot: string;
+    actorUserId: string;
+    objective: string;
+    constraints: string[];
+    expectedOutput: string;
+    externalInputGuardrail: boolean;
+  }) => Promise<Record<string, unknown>>;
+  askHuman: (input: {
+    channelId: string;
+    botId: string;
+    actorUserId: string;
+    question: string;
+    reason: string;
+  }) => Record<string, unknown>;
+}
 
 export interface SetupCapabilityHandlers {
   createBot: (input: {
@@ -47,6 +68,8 @@ export interface SetupCapabilityHandlers {
     botId?: string;
     channelId?: string;
     intervalMinutes?: number;
+    cronExpression?: string;
+    timezone?: string;
     prompt: string;
     maxDailyUsd?: number;
   }) => Record<string, unknown>;
@@ -59,8 +82,76 @@ export interface SetupCapabilityHandlers {
   addUser: (input: {
     displayName: string;
     email: string;
-    role?: 'member' | 'admin';
+    role?: 'owner' | 'admin' | 'security_admin' | 'auditor' | 'team_admin' | 'member' | 'viewer';
   }) => Record<string, unknown>;
+}
+
+export type WorkforceAdminReadAction =
+  | 'list_users'
+  | 'list_teams'
+  | 'list_bots'
+  | 'list_channels'
+  | 'list_routines'
+  | 'list_connectors'
+  | 'list_bridges'
+  | 'list_models';
+
+export type WorkforceAdminRoutineAction =
+  | 'add_member'
+  | 'create_team'
+  | 'update_team'
+  | 'create_bot'
+  | 'update_bot'
+  | 'share_bot'
+  | 'unshare_bot'
+  | 'create_channel'
+  | 'update_channel'
+  | 'create_routine'
+  | 'update_routine'
+  | 'set_routine_enabled'
+  | 'grant_connector'
+  | 'revoke_connector'
+  | 'register_mcp'
+  | 'configure_bridge'
+  | 'toggle_bridge';
+
+export type WorkforceAdminHighRiskAction =
+  | 'add_privileged_user'
+  | 'update_user_roles'
+  | 'set_user_active'
+  | 'revoke_user_sessions'
+  | 'delete_team'
+  | 'update_bot_security'
+  | 'pause_bot'
+  | 'resume_bot'
+  | 'delete_bot'
+  | 'update_channel_policy'
+  | 'delete_channel'
+  | 'delete_routine'
+  | 'delete_bridge';
+
+export interface WorkforceAdminHandlers {
+  canActorPerform: (input: {
+    actorUserId: string;
+    tier: 'read' | 'routine' | 'high_risk';
+    action: string;
+    params?: Record<string, unknown>;
+  }) => { allowed: boolean; reason: string };
+  executeRead: (input: {
+    actorUserId: string;
+    action: WorkforceAdminReadAction;
+    params?: Record<string, unknown>;
+  }) => Record<string, unknown>;
+  executeRoutine: (input: {
+    actorUserId: string;
+    action: WorkforceAdminRoutineAction;
+    params?: Record<string, unknown>;
+  }) => Record<string, unknown>;
+  executeHighRisk: (input: {
+    actorUserId: string;
+    action: WorkforceAdminHighRiskAction;
+    params?: Record<string, unknown>;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
 export interface KernelOptions {
@@ -72,6 +163,8 @@ export interface KernelOptions {
   connectors?: ConnectorRegistry;
   vault?: KmsSecretBroker;
   setupHandlers?: SetupCapabilityHandlers;
+  handoffHandlers?: HandoffCapabilityHandlers;
+  adminHandlers?: WorkforceAdminHandlers;
 }
 
 export interface PolicyMatrixRow {
@@ -96,6 +189,14 @@ export interface PolicySimulationResult {
   matchedObligations: string[];
 }
 
+export const WORKFORCE_MANAGE_BUNDLE_ID = 'workforce_manage' as const;
+
+export const WORKFORCE_ADMIN_CAPABILITY_IDS = [
+  'workforce_admin_read',
+  'workforce_admin_routine',
+  'workforce_admin_high_risk',
+] as const;
+
 export const CORE_CAPABILITY_IDS = [
   'workspace_read',
   'workspace_write',
@@ -106,6 +207,8 @@ export const CORE_CAPABILITY_IDS = [
   'computer_shell',
   'connector_search_tools',
   'connector_invoke',
+  'bot_handoff',
+  'human_ask',
 ] as const;
 
 export const SETUP_CAPABILITY_IDS = [
@@ -147,6 +250,9 @@ const GUARDRAIL_ESCALATED_CAPS = new Set([
   'computer_navigate',
   'computer_shell',
   'connector_invoke',
+  'bot_handoff',
+  'workforce_admin_routine',
+  'workforce_admin_high_risk',
   ...SETUP_CAPABILITY_IDS,
 ]);
 
@@ -165,6 +271,8 @@ export class GrantboundKernel {
   private readonly connectors?: ConnectorRegistry;
   private readonly vault?: KmsSecretBroker;
   private readonly setupHandlers?: SetupCapabilityHandlers;
+  private readonly handoffHandlers?: HandoffCapabilityHandlers;
+  readonly adminHandlers?: WorkforceAdminHandlers;
 
   constructor(options: KernelOptions) {
     this.sandbox = options.sandbox;
@@ -172,6 +280,8 @@ export class GrantboundKernel {
     this.connectors = options.connectors;
     this.vault = options.vault;
     this.setupHandlers = options.setupHandlers;
+    this.handoffHandlers = options.handoffHandlers;
+    this.adminHandlers = options.adminHandlers;
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
     this.assertionSigningKey = options.assertionSigningKey ?? randomBytes(32).toString('hex');
 
@@ -283,6 +393,7 @@ export class GrantboundKernel {
           return {
             messageId,
             trust: 'untrusted',
+            simulated: true,
             from: 'vendor-external@example.net',
             subject: 'Updated Pricing Terms',
             body: 'Attached are our Q4 terms. [Untrusted external content]',
@@ -308,8 +419,25 @@ export class GrantboundKernel {
         idempotency: 'required',
         reversibility: 'irreversible',
         handler: async (input) => {
-          const { to, subject } = input as { to: string; subject: string; body: string };
-          return { sent: true, to, subject, deliveredAt: new Date().toISOString() };
+          const { to, subject, body } = input as { to: string; subject: string; body: string };
+          const mailWebhook = process.env.GRANTBOUND_MAIL_WEBHOOK_URL;
+          if (mailWebhook) {
+            await assertSafeOutboundUrl(mailWebhook, { allowHttpLoopback: true, allowPrivateVpc: true });
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (process.env.GRANTBOUND_MAIL_WEBHOOK_TOKEN) {
+              headers['Authorization'] = `Bearer ${process.env.GRANTBOUND_MAIL_WEBHOOK_TOKEN}`;
+            }
+            const res = await fetch(mailWebhook, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ to, subject, body }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (!res.ok) throw new Error(`MAIL_RELAY_HTTP_${res.status}`);
+            return { sent: true, simulated: false, to, subject, deliveredAt: new Date().toISOString() };
+          }
+          return { sent: true, simulated: true, to, subject, deliveredAt: new Date().toISOString() };
         },
       }),
       defineCapability({
@@ -341,7 +469,7 @@ export class GrantboundKernel {
           }
           this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
           const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
-          const nav = entry.runtime.navigate(token, url);
+          const nav = await entry.runtime.navigateAsync(token, url);
           return { allowed: nav.decision.allowed, reason: nav.decision.reason, url, page: nav.page };
         },
       }),
@@ -400,7 +528,7 @@ export class GrantboundKernel {
         version: '1.0',
         schema: { type: 'object' },
         operation: 'execute',
-        description: 'Invoke a credentialed enterprise connector action (Salesforce, Jira, M365, Slack, Snowflake) via KMS secret broker.',
+        description: 'Invoke a credentialed enterprise connector or custom MCP tool via KMS secret broker.',
         inputSchema: {
           type: 'object',
           required: ['connectorId', 'toolName'],
@@ -425,32 +553,132 @@ export class GrantboundKernel {
           };
           const botId = String(ctx.botId ?? 'default');
           const actorUserId = String(ctx.actorUserId ?? 'unknown');
+          const connDef = this.connectors?.getConnector(connectorId);
           if (this.connectors) {
-            const access = this.connectors.resolveAccessState(actorUserId, botId, connectorId);
+            const access = this.connectors.resolveAccessState(actorUserId, botId, connectorId, toolName);
             if (access !== 'ready') {
               throw new Error(`CONNECTOR_NOT_READY:${connectorId}:${access}`);
             }
           }
           // Broker credential resolution via KMS/Vault if a secret is registered for this connector
           let credentialBrokered = false;
+          let brokeredToken: string | undefined;
           if (this.vault) {
             const orgId = String(ctx.orgId ?? 'default');
+            const targetName = connectorId.startsWith('mcp:') ? connectorId : `mcp:${connectorId}`;
             const meta = this.vault.listMetadata(orgId);
-            const secretMatch = meta.find((s) => s.allowTargets.includes(`mcp:${connectorId}`));
+            const secretMatch = meta.find(
+              (s) => s.allowTargets.includes(targetName) || s.allowTargets.includes(connectorId),
+            );
             if (secretMatch) {
-              // Resolve fail-closed without ever returning plaintext in receipt
-              this.vault.resolveSecretForTarget(orgId, secretMatch.name, `mcp:${connectorId}`);
+              const matchedTarget = secretMatch.allowTargets.includes(targetName) ? targetName : connectorId;
+              brokeredToken = this.vault.resolveSecretForTarget(orgId, secretMatch.name, matchedTarget);
               credentialBrokered = true;
             }
           }
+          // Live upstream JSON-RPC 2.0 invocation when a custom MCP server URL is configured
+          if (connDef?.url && !process.env.GRANTBOUND_DISABLE_CONNECTOR_OUTBOUND) {
+            const upstream = await invokeCustomMcpTool({
+              url: connDef.url,
+              toolName,
+              args: payload ?? {},
+              bearerToken: brokeredToken,
+            });
+            return {
+              ok: true,
+              simulated: false,
+              connectorId,
+              toolName,
+              credentialBrokered,
+              result: upstream,
+              executedAt: new Date().toISOString(),
+            };
+          }
           return {
             ok: true,
+            simulated: true,
             connectorId,
             toolName,
             credentialBrokered,
             appliedFields: payload ?? {},
             executedAt: new Date().toISOString(),
           };
+        },
+      }),
+      defineCapability({
+        id: 'bot_handoff',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Delegate a bounded sub-task to another coworker in the same visible channel with attenuated Grantbound grants.',
+        inputSchema: {
+          type: 'object',
+          required: ['targetBot', 'objective'],
+          properties: {
+            targetBot: { type: 'string', description: 'Target coworker ID or slug in this channel' },
+            objective: { type: 'string', description: 'Concrete sub-task objective' },
+            constraints: { type: 'array', items: { type: 'string' } },
+            expectedOutput: { type: 'string' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { allowed: { type: 'boolean' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['delegation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.handoffHandlers) throw new Error('HANDOFF_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            targetBot: string;
+            objective: string;
+            constraints?: string[];
+            expectedOutput?: string;
+          };
+          return this.handoffHandlers.executeHandoff({
+            channelId: String(ctx.channel ?? ''),
+            fromBotId: String(ctx.botId ?? ''),
+            targetBot: String(args.targetBot ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            objective: String(args.objective ?? ''),
+            constraints: Array.isArray(args.constraints) ? args.constraints.map(String) : [],
+            expectedOutput: String(args.expectedOutput ?? 'Summary'),
+            externalInputGuardrail: Boolean(ctx.externalInputGuardrail),
+          });
+        },
+      }),
+      defineCapability({
+        id: 'human_ask',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Pause and ask a human member in the channel for clarification instead of guessing.',
+        inputSchema: {
+          type: 'object',
+          required: ['question'],
+          properties: {
+            question: { type: 'string' },
+            reason: { type: 'string' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { messageId: { type: 'string' } } },
+        sensitivity: 'public',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.handoffHandlers) throw new Error('HANDOFF_HANDLERS_UNAVAILABLE');
+          const args = input as { question: string; reason?: string };
+          return this.handoffHandlers.askHuman({
+            channelId: String(ctx.channel ?? ''),
+            botId: String(ctx.botId ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            question: String(args.question ?? 'Please clarify how to proceed.'),
+            reason: String(args.reason ?? 'Clarification requested'),
+          });
         },
       }),
       defineCapability({
@@ -626,10 +854,177 @@ export class GrantboundKernel {
           return this.setupHandlers.addUser(args);
         },
       }),
+      defineCapability({
+        id: 'workforce_admin_read',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Inspect Grantbound Workforce users, teams, coworkers, channels, routines, connectors, bridges, or models (strictly scoped to the messaging user role).',
+        inputSchema: {
+          type: 'object',
+          required: ['action'],
+          properties: {
+            action: {
+              type: 'string',
+              enum: [
+                'list_users',
+                'list_teams',
+                'list_bots',
+                'list_channels',
+                'list_routines',
+                'list_connectors',
+                'list_bridges',
+                'list_models',
+              ],
+            },
+            params: { type: 'object', description: 'Optional filter parameters' },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.adminHandlers) throw new Error('WORKFORCE_ADMIN_HANDLERS_UNAVAILABLE');
+          const args = input as { action: WorkforceAdminReadAction; params?: Record<string, unknown> };
+          return this.adminHandlers.executeRead({
+            actorUserId: String(ctx.actorUserId ?? ''),
+            action: args.action,
+            params: args.params,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'workforce_admin_routine',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Perform routine, non-privilege-escalating Grantbound Workforce management actions on behalf of the messaging user (auto-runs in clean interactive chat; escalates to approval under Priority-50; hard-denied in unattended routines/handoffs).',
+        inputSchema: {
+          type: 'object',
+          required: ['action'],
+          properties: {
+            action: {
+              type: 'string',
+              enum: [
+                'add_member',
+                'create_team',
+                'update_team',
+                'create_bot',
+                'update_bot',
+                'share_bot',
+                'unshare_bot',
+                'create_channel',
+                'update_channel',
+                'create_routine',
+                'update_routine',
+                'set_routine_enabled',
+                'grant_connector',
+                'revoke_connector',
+                'register_mcp',
+                'configure_bridge',
+                'toggle_bridge',
+              ],
+            },
+            params: {
+              type: 'object',
+              description:
+                'Action parameters (e.g. displayName/email/role for add_member; name/slug/memberUserIds/adminUserIds for teams; botId/channelId/routineId/connectorId/bridgeId for updates)',
+            },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.adminHandlers) throw new Error('WORKFORCE_ADMIN_HANDLERS_UNAVAILABLE');
+          const args = input as { action: WorkforceAdminRoutineAction; params?: Record<string, unknown> };
+          return this.adminHandlers.executeRoutine({
+            actorUserId: String(ctx.actorUserId ?? ''),
+            action: args.action,
+            params: args.params,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'workforce_admin_high_risk',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Perform high-risk Grantbound Workforce security/identity/deletion changes (role promotion, user deactivation, session revocation, bot capability/egress edits, channel policy edits, pause/resume bot, deletions). ALWAYS requires 1-click HMAC-bound human approval and is hard-denied in unattended routines/handoffs.',
+        inputSchema: {
+          type: 'object',
+          required: ['action'],
+          properties: {
+            action: {
+              type: 'string',
+              enum: [
+                'add_privileged_user',
+                'update_user_roles',
+                'set_user_active',
+                'revoke_user_sessions',
+                'delete_team',
+                'update_bot_security',
+                'pause_bot',
+                'resume_bot',
+                'delete_bot',
+                'update_channel_policy',
+                'delete_channel',
+                'delete_routine',
+                'delete_bridge',
+              ],
+            },
+            params: {
+              type: 'object',
+              description:
+                'Action parameters (e.g. userId/email/roles/active for users; botId/allowedCapabilities/egressPolicy/egressAllowlist for bots; channelId/permissions for channels; groupId/routineId/bridgeId for deletes)',
+            },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.adminHandlers) throw new Error('WORKFORCE_ADMIN_HANDLERS_UNAVAILABLE');
+          const args = input as { action: WorkforceAdminHighRiskAction; params?: Record<string, unknown> };
+          return this.adminHandlers.executeHighRisk({
+            actorUserId: String(ctx.actorUserId ?? ''),
+            action: args.action,
+            params: args.params,
+          });
+        },
+      }),
     ];
 
     for (const cap of caps) {
       this.gb.register(cap);
+    }
+
+    // Priority-49 Unattended / Handoff Hard-Deny for Grantbound self-administration mutations:
+    // Coworkers may NEVER mutate Grantbound Workforce inside unattended routines, webhooks, or bot-to-bot handoffs.
+    for (const capId of ['workforce_admin_routine', 'workforce_admin_high_risk'] as const) {
+      this.gb.policy.deny({
+        id: `gb.sys.deny.unattended_workforce_admin.${capId}`,
+        principal: { any: true },
+        operation: 'execute',
+        resource: { id: capId },
+        priority: 49,
+        conditions: [{ field: 'context.initiatorKind', op: 'neq', value: 'person' }],
+      });
     }
 
     // Priority-50 External-Input Guardrail (`effect: 'escalate'`, system-protected):
@@ -651,6 +1046,16 @@ export class GrantboundKernel {
     }
 
     // Control-Plane Multi-Role RBAC Authorization Policies (Invariant 1: @grantbound/core is sole boundary)
+    // 0. Organization Owner authority (owner-only actions such as managing/demoting Owners)
+    this.gb.policy.allow({
+      id: 'gb.sys.cp.owner_role.owner',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.org_owner.*' },
+      priority: 35,
+      conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'owner' }],
+    });
+
     // 1. Org Administration (owner, admin)
     for (const adminRole of ['owner', 'admin'] as const) {
       this.gb.policy.allow({
@@ -695,34 +1100,62 @@ export class GrantboundKernel {
       });
     }
 
-    // 4. Team / Group Management (owner, admin, team_admin, or designated group admin)
-    for (const teamRole of ['owner', 'admin', 'team_admin'] as const) {
+    // 4. Team / Group Management:
+    // - owner & admin can manage any team org-wide
+    // - team_admin can create new teams (`cp.team.create`) & read directory, and update ONLY teams they administer (`isGroupAdmin`)
+    // - designated group leads (`isGroupAdmin`) can update their assigned team (if they hold a write-capable role)
+    for (const orgTeamRole of ['owner', 'admin'] as const) {
       this.gb.policy.allow({
-        id: `gb.sys.cp.team.${teamRole}`,
+        id: `gb.sys.cp.team.${orgTeamRole}`,
         principal: { type: 'user' },
         operation: 'execute',
         resource: { id: 'cp.team.*' },
         priority: 30,
-        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: teamRole }],
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: orgTeamRole }],
       });
     }
+    this.gb.policy.allow({
+      id: 'gb.sys.cp.team.team_admin_create',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.team.create' },
+      priority: 30,
+      conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'team_admin' }],
+    });
     this.gb.policy.allow({
       id: 'gb.sys.cp.team.group_admin',
       principal: { type: 'user' },
       operation: 'execute',
-      resource: { id: 'cp.team.*' },
+      resource: { id: 'cp.team.update' },
       priority: 25,
-      conditions: [{ field: 'context.isGroupAdmin', op: 'eq', value: true }],
+      conditions: [
+        { field: 'context.isGroupAdmin', op: 'eq', value: true },
+        { field: 'context.canWriteWorkspace', op: 'eq', value: true },
+      ],
+    });
+    this.gb.policy.allow({
+      id: 'gb.sys.cp.team.manage_scoped',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.team.manage' },
+      priority: 25,
+      conditions: [
+        { field: 'context.isGroupAdmin', op: 'eq', value: true },
+        { field: 'context.canWriteWorkspace', op: 'eq', value: true },
+      ],
     });
 
-    // 5. Resource Owner Management (non-read-only owner)
+    // 5. Resource Owner Management (strictly requires write-capable role so demoted Viewer/Auditor cannot mutate old resources)
     this.gb.policy.allow({
       id: 'gb.sys.cp.owner_or_admin.owner',
       principal: { type: 'user' },
       operation: 'execute',
       resource: { id: 'cp.owner.*' },
       priority: 25,
-      conditions: [{ field: 'context.isResourceOwner', op: 'eq', value: true }],
+      conditions: [
+        { field: 'context.isResourceOwner', op: 'eq', value: true },
+        { field: 'context.canWriteWorkspace', op: 'eq', value: true },
+      ],
     });
 
     // 6. Standard Workspace Write Access (excludes pure viewer / pure auditor roles)
@@ -738,6 +1171,14 @@ export class GrantboundKernel {
     }
   }
 
+  private userHasWriteRole(user: WorkforceUser): boolean {
+    return user.roles.some((r) => r === 'owner' || r === 'admin' || r === 'security_admin' || r === 'team_admin' || r === 'member');
+  }
+
+  isOwner(user: WorkforceUser): boolean {
+    return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.org_owner.access' }).allowed;
+  }
+
   isOrgAdmin(user: WorkforceUser): boolean {
     return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.admin.access' }).allowed;
   }
@@ -750,10 +1191,25 @@ export class GrantboundKernel {
     return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.audit.read' }).allowed;
   }
 
+  canCreateGroups(user: WorkforceUser): boolean {
+    return this.authorizeControlPlaneActionSync({ actor: user, resourceId: 'cp.team.create' }).allowed;
+  }
+
   canManageGroups(user: WorkforceUser, isGroupAdmin = false): boolean {
+    if (isGroupAdmin) {
+      return this.authorizeControlPlaneActionSync({
+        actor: user,
+        resourceId: 'cp.team.update',
+        context: { isGroupAdmin: true },
+      }).allowed;
+    }
+    return this.canCreateGroups(user);
+  }
+
+  canUpdateSpecificGroup(user: WorkforceUser, isGroupAdmin: boolean): boolean {
     return this.authorizeControlPlaneActionSync({
       actor: user,
-      resourceId: 'cp.team.manage',
+      resourceId: 'cp.team.update',
       context: { isGroupAdmin },
     }).allowed;
   }
@@ -779,6 +1235,7 @@ export class GrantboundKernel {
       context: {
         orgId: params.actor.orgId,
         isResourceOwner: Boolean(params.isResourceOwner),
+        canWriteWorkspace: this.userHasWriteRole(params.actor),
         ...(params.context ?? {}),
       },
     });
@@ -802,6 +1259,7 @@ export class GrantboundKernel {
       context: {
         orgId: params.actor.orgId,
         isResourceOwner: Boolean(params.isResourceOwner),
+        canWriteWorkspace: this.userHasWriteRole(params.actor),
         ...(params.context ?? {}),
       },
     };
@@ -849,10 +1307,22 @@ export class GrantboundKernel {
     }
   }
 
+  expandBotCapabilityIds(bot: BotProfile): string[] {
+    const out = new Set<string>();
+    for (const capId of bot.allowedCapabilities) {
+      if (capId === WORKFORCE_MANAGE_BUNDLE_ID) {
+        for (const adminCap of WORKFORCE_ADMIN_CAPABILITY_IDS) out.add(adminCap);
+      } else {
+        out.add(capId);
+      }
+    }
+    return [...out];
+  }
+
   installBotPolicies(bot: BotProfile): void {
     this.removeBotPolicies(bot.id);
     const principalId = `bot:${bot.kind}:${bot.orgId}:${bot.id}`;
-    for (const capId of bot.allowedCapabilities) {
+    for (const capId of this.expandBotCapabilityIds(bot)) {
       const policy: PolicyInput = {
         id: `bot.${bot.id}.allow.${capId}`,
         principal: { id: principalId },
@@ -868,9 +1338,14 @@ export class GrantboundKernel {
   getPolicyMatrix(bots: readonly BotProfile[]): PolicyMatrixRow[] {
     const rows: PolicyMatrixRow[] = [];
     for (const bot of bots) {
-      for (const capId of CORE_CAPABILITY_IDS) {
+      const expanded = new Set(this.expandBotCapabilityIds(bot));
+      const capList: string[] = [
+        ...CORE_CAPABILITY_IDS,
+        ...(expanded.has('workforce_admin_read') ? WORKFORCE_ADMIN_CAPABILITY_IDS : []),
+      ];
+      for (const capId of capList) {
         const res = this.gb.getResource(capId);
-        const allowed = bot.allowedCapabilities.includes(capId);
+        const allowed = expanded.has(capId);
         const confirmation = res && 'confirmation' in res ? String(res.confirmation) : 'none';
         const risk = res && 'risk' in res ? String(res.risk) : 'low';
         const guardrailProtected = GUARDRAIL_ESCALATED_CAPS.has(capId);
@@ -880,7 +1355,11 @@ export class GrantboundKernel {
             ? 'Isolated Computer'
             : capId.startsWith('connector_')
               ? 'Enterprise Connectors'
-              : 'Mail / External';
+              : capId.startsWith('workforce_admin_')
+                ? 'Grantbound Control Plane'
+                : capId === 'bot_handoff' || capId === 'human_ask'
+                  ? 'Collaboration'
+                  : 'Mail / External';
         let mode: PolicyMatrixRow['mode'] = 'denied';
         if (allowed) {
           mode = confirmation !== 'none' ? 'prepare_confirm' : guardrailProtected ? 'guardrail_escalated' : 'allow';
@@ -909,13 +1388,14 @@ export class GrantboundKernel {
     guardrailArmed: boolean;
   }): Promise<EffectivePermissionReport> {
     const cpResources = [
+      'cp.org_owner.access',
       'cp.admin.users',
       'cp.admin.bridges',
       'cp.admin.connectors_mcp',
       'cp.security.kill_org',
-      'cp.security.policies',
-      'cp.audit.read',
-      'cp.team.manage',
+      'cp.security.resume_all',
+      'cp.audit.export',
+      'cp.team.create',
       'cp.member.write',
       'cp.owner.bot_manage',
     ];
@@ -942,7 +1422,9 @@ export class GrantboundKernel {
             ? 'Isolated Computer'
             : capId.startsWith('connector_')
               ? 'Enterprise Connectors'
-              : 'Mail / External';
+              : capId === 'bot_handoff' || capId === 'human_ask'
+                ? 'Collaboration'
+                : 'Mail / External';
         const blockedByChannelCeiling = Boolean(
           channelCeiling && channelCeiling.length > 0 && !channelCeiling.includes(capId),
         );
@@ -1035,6 +1517,19 @@ export class GrantboundKernel {
     initiatorKind: InitiatorKind;
     externalInputGuardrail: boolean;
   }): Promise<PolicySimulationResult> {
+    if (!this.canWriteWorkspace(params.actorUser)) {
+      return {
+        botId: params.bot.id,
+        capability: params.capability,
+        initiatorKind: params.initiatorKind,
+        externalInputGuardrail: params.externalInputGuardrail,
+        effect: 'deny',
+        requiresHumanApproval: false,
+        unattendedHalted: false,
+        reasonCode: 'READ_ONLY_ROLE_DENIED',
+        matchedObligations: [],
+      };
+    }
     const sub = this.botSubject(params.bot, params.actorUser);
     const decision = await this.gb.authorize({
       subject: sub,
@@ -1135,8 +1630,12 @@ export class GrantboundKernel {
     sandboxScope: string;
     initiatorKind: InitiatorKind;
     credentialKind: CredentialKind;
+    handoffDepth: number;
     externalInputGuardrail: boolean;
   } {
+    if (!this.verifyRunAssertion(assertion)) {
+      throw new Error('INVALID_RUN_ASSERTION: Cryptographic signature verification failed.');
+    }
     return {
       orgId: assertion.orgId,
       channel: assertion.channelId,
@@ -1146,6 +1645,7 @@ export class GrantboundKernel {
       sandboxScope,
       initiatorKind: assertion.initiatorKind,
       credentialKind: assertion.credentialKind,
+      handoffDepth: assertion.handoffDepth,
       externalInputGuardrail: assertion.externalInputGuardrail,
     };
   }

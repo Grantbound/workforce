@@ -25,26 +25,39 @@ export interface TypedHandoffResult {
 
 export const HANDOFF_MAX_DEPTH = 3;
 
-// Server-tracked active handoff depth per org:channel so callers cannot reset depth to 0 during nested handoffs.
-const activeChannelHandoffDepth = new Map<string, number>();
+// Per-engine active handoff depth per org:channel so callers cannot reset depth to 0 during nested handoffs
+// and separate engine instances never collide.
+const engineHandoffDepths = new WeakMap<WorkforceEngine, Map<string, number>>();
+
+function getDepthMap(engine: WorkforceEngine): Map<string, number> {
+  let m = engineHandoffDepths.get(engine);
+  if (!m) {
+    m = new Map<string, number>();
+    engineHandoffDepths.set(engine, m);
+  }
+  return m;
+}
 
 /**
  * Typed Multi-Bot Handoff (`bot.handoff`) & Safe Exit (`human.ask`).
- * Enforces four Control Plane invariants (never trusted to the LLM):
- * 1. Visibility check: actor must have access to targetBotId and be a member of channelId.
- * 2. Depth ceiling: refuses when `effectiveDepth >= HANDOFF_MAX_DEPTH`.
- * 3. Attenuated `@grantbound/core` delegation grant (`maxDepth: 0`, fail-closed, revoked immediately on completion).
- * 4. Transitive Priority-50 External-Input Guardrail propagation (cannot be stripped by caller).
+ * Enforces five Control Plane invariants (never trusted to the LLM):
+ * 1. Write-role check: read-only roles (`viewer`, `auditor`) cannot trigger handoffs.
+ * 2. Visibility check: actor must have access to both bots and be a member of channelId.
+ * 3. Depth ceiling: refuses when `effectiveDepth >= HANDOFF_MAX_DEPTH`.
+ * 4. Attenuated `@grantbound/core` delegation grant (`maxDepth: 0`, shared capability only, fail-closed, revoked in `finally`).
+ * 5. Transitive Priority-50 External-Input Guardrail propagation (cannot be stripped by caller).
  */
 export async function executeTypedBotHandoff(
   engine: WorkforceEngine,
   req: TypedHandoffRequest,
 ): Promise<TypedHandoffResult> {
+  const depthMap = getDepthMap(engine);
   const depthKey = `${engine.orgId}:${req.channelId}`;
-  const trackedDepth = activeChannelHandoffDepth.get(depthKey) ?? 0;
-  const requestedDepth = typeof req.currentDepth === 'number' && Number.isFinite(req.currentDepth) && req.currentDepth >= 0
-    ? Math.floor(req.currentDepth)
-    : 0;
+  const trackedDepth = depthMap.get(depthKey) ?? 0;
+  const requestedDepth =
+    typeof req.currentDepth === 'number' && Number.isFinite(req.currentDepth) && req.currentDepth >= 0
+      ? Math.floor(req.currentDepth)
+      : 0;
   const depth = Math.max(trackedDepth, requestedDepth);
 
   const liveChannelGuardrail = Boolean(engine.store.getChannelGuardrail(req.channelId, engine.orgId)?.armed);
@@ -87,13 +100,30 @@ export async function executeTypedBotHandoff(
   }
 
   const actor = engine.store.getUser(req.actorUserId, engine.orgId);
+  if (!actor || !actor.active || !engine.kernel.canWriteWorkspace(actor)) {
+    engine.store.appendAuditEvent({
+      orgId: engine.orgId,
+      channelId: req.channelId,
+      botId: req.fromBotId,
+      actorId: req.actorUserId,
+      initiatorKind: 'handoff',
+      credentialKind: 'system',
+      guardrailTriggered: inheritedGuardrail,
+      capability: 'bot.handoff',
+      decision: 'denied',
+      summary: `Refused bot.handoff: actor "${req.actorUserId}" has read-only or inactive role`,
+    });
+    return { allowed: false, reason: 'READ_ONLY_ROLE_DENIED', inheritedGuardrail };
+  }
+
   const fromBot = engine.store.getBot(req.fromBotId, engine.orgId);
   const targetBot = engine.store.getBot(req.targetBotId, engine.orgId);
+  if (fromBot && targetBot && fromBot.id === targetBot.id) {
+    return { allowed: false, reason: 'HANDOFF_SELF_LOOP_DENIED', inheritedGuardrail };
+  }
   const botsInChannel =
     channel.botIds.includes(req.fromBotId) && channel.botIds.includes(req.targetBotId);
   if (
-    !actor ||
-    !actor.active ||
     !channel.memberUserIds.includes(actor.id) ||
     !fromBot ||
     !targetBot ||
@@ -118,8 +148,8 @@ export async function executeTypedBotHandoff(
 
   const fromSub = engine.kernel.botSubject(fromBot, actor);
   const toSub = engine.kernel.botSubject(targetBot, actor);
-  const sharedCap = fromBot.allowedCapabilities.find((c) => targetBot.allowedCapabilities.includes(c))
-    ?? fromBot.allowedCapabilities[0];
+  // Strictly attenuate: ONLY delegate a capability BOTH bots already hold (never escalate targetBot)
+  const sharedCap = fromBot.allowedCapabilities.find((c) => targetBot.allowedCapabilities.includes(c));
   if (!sharedCap) {
     engine.store.appendAuditEvent({
       orgId: engine.orgId,
@@ -131,7 +161,7 @@ export async function executeTypedBotHandoff(
       guardrailTriggered: inheritedGuardrail,
       capability: 'bot.handoff',
       decision: 'denied',
-      summary: `Refused bot.handoff: source bot "${fromBot.id}" has no delegatable capabilities`,
+      summary: `Refused bot.handoff: "${fromBot.id}" and "${targetBot.id}" share no delegatable capabilities`,
     });
     return { allowed: false, reason: 'DELEGATION_GRANT_DENIED', inheritedGuardrail };
   }
@@ -167,10 +197,11 @@ export async function executeTypedBotHandoff(
     engine.armChannelGuardrail(req.channelId, req.guardrailTriggerUri ?? `handoff://${fromBot.slug}->${targetBot.slug}`);
   }
 
-  activeChannelHandoffDepth.set(depthKey, depth + 1);
+  const nextDepth = depth + 1;
+  depthMap.set(depthKey, nextDepth);
   try {
     const prompt = [
-      `@${targetBot.slug} [Handoff from ${fromBot.name} | depth=${depth + 1} | guardrail=${inheritedGuardrail}]`,
+      `@${targetBot.slug} [Handoff from ${fromBot.name} | depth=${nextDepth} | guardrail=${inheritedGuardrail}]`,
       `Objective: ${req.objective}`,
       req.constraints.length > 0 ? `Constraints: ${req.constraints.join('; ')}` : '',
       `Expected output: ${req.expectedOutput}`,
@@ -182,8 +213,11 @@ export async function executeTypedBotHandoff(
       channelId: req.channelId,
       actorUserId: req.actorUserId,
       content: prompt,
+      targetBotId: targetBot.id,
       initiatorKind: 'handoff',
       credentialKind: 'system',
+      handoffDepth: nextDepth,
+      originBotId: fromBot.id,
     });
 
     engine.store.appendAuditEvent({
@@ -196,7 +230,7 @@ export async function executeTypedBotHandoff(
       guardrailTriggered: inheritedGuardrail,
       capability: 'bot.handoff',
       decision: 'allowed',
-      summary: `Completed handoff ${fromBot.slug} -> ${targetBot.slug} (depth ${depth + 1}, grant ${grantId} revoked)`,
+      summary: `Completed handoff ${fromBot.slug} -> ${targetBot.slug} (depth ${nextDepth}, grant ${grantId} revoked)`,
     });
 
     return {
@@ -206,10 +240,11 @@ export async function executeTypedBotHandoff(
       inheritedGuardrail,
     };
   } finally {
-    if (trackedDepth === 0) {
-      activeChannelHandoffDepth.delete(depthKey);
+    const cur = depthMap.get(depthKey) ?? nextDepth;
+    if (cur <= 1) {
+      depthMap.delete(depthKey);
     } else {
-      activeChannelHandoffDepth.set(depthKey, trackedDepth);
+      depthMap.set(depthKey, cur - 1);
     }
     await engine.kernel.revokeGrant(grantId).catch(() => {});
   }

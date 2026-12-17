@@ -5,7 +5,7 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY vendor ./vendor
 COPY packages ./packages
 COPY apps ./apps
-RUN npm ci --allow-git=all --allow-remote=all && npm run build && npm prune --omit=dev \
+RUN npm ci && npm run build && npm prune --omit=dev \
   && rm -rf packages/*/src packages/*/test apps/web/src e2e
 
 FROM node:22-alpine AS runner
@@ -24,5 +24,5 @@ ENV HOST=0.0.0.0
 ENV PORT=4110
 ENV GRANTBOUND_DATA_DIR=/data
 EXPOSE 4110
-HEALTHCHECK --interval=15s --timeout=3s --start-period=5s CMD wget -qO- http://127.0.0.1:4110/api/v1/health || exit 1
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 CMD node -e "fetch('http://127.0.0.1:4110/api/v1/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "packages/control-plane/dist/src/cli.js", "serve", "--port", "4110"]

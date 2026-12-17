@@ -42,7 +42,7 @@
       "name": "Pending Approvals",
       "short_name": "Approvals",
       "description": "Review HMAC-bound Priority-50 approvals and Kill Switch",
-      "url": "/?tab=mobile",
+      "url": "/?tab=approvals",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
@@ -53,10 +53,10 @@
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "name": "Security Control Plane",
-      "short_name": "Control Plane",
+      "name": "Activity & Safety",
+      "short_name": "Activity",
       "description": "Inspect Policy Matrix, Dry-Run Simulator, and Audit Ledger",
-      "url": "/?tab=control-plane",
+      "url": "/?tab=activity",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]

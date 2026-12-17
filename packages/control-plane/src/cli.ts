@@ -129,7 +129,7 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     id: 'usr_alice',
     email: 'alice@acme.local',
     displayName: 'Alice Chen (Admin)',
-    roles: ['admin', 'member'],
+    roles: ['owner', 'admin', 'member'],
     groups: ['all-employees', 'approvers', 'secops'],
   });
   engine.store.setUserPasswordHash(alice.id, hashPassword(process.env.GRANTBOUND_DEMO_ADMIN_PASSWORD ?? 'demo-admin-pass-2026'));
@@ -141,6 +141,55 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     groups: ['all-employees', 'sales'],
   });
   engine.store.setUserPasswordHash(bob.id, hashPassword(process.env.GRANTBOUND_DEMO_MEMBER_PASSWORD ?? 'demo-member-pass-2026'));
+
+  // Sync demo users into persisted ws_groups so Teams & Groups displays accurate membership counts
+  const nowIso = new Date().toISOString();
+  const allEmpGrp = engine.store.getGroup('all-employees', engine.orgId);
+  if (allEmpGrp) {
+    engine.store.saveGroup({
+      ...allEmpGrp,
+      memberUserIds: [alice.id, bob.id],
+      adminUserIds: [alice.id],
+      updatedAt: nowIso,
+    });
+  }
+  const approversGrp = engine.store.getGroup('approvers', engine.orgId);
+  if (approversGrp) {
+    engine.store.saveGroup({
+      ...approversGrp,
+      memberUserIds: [alice.id],
+      adminUserIds: [alice.id],
+      updatedAt: nowIso,
+    });
+  }
+  if (!engine.store.getGroup('secops', engine.orgId)) {
+    engine.store.saveGroup({
+      id: 'grp_secops',
+      orgId: engine.orgId,
+      name: 'SecOps',
+      slug: 'secops',
+      description: 'Security Operations and incident triage reviewers.',
+      memberUserIds: [alice.id],
+      adminUserIds: [alice.id],
+      createdByUserId: alice.id,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+  if (!engine.store.getGroup('sales', engine.orgId)) {
+    engine.store.saveGroup({
+      id: 'grp_sales',
+      orgId: engine.orgId,
+      name: 'Sales & RevOps',
+      slug: 'sales',
+      description: 'Deal Desk and revenue operations team.',
+      memberUserIds: [bob.id],
+      adminUserIds: [alice.id],
+      createdByUserId: alice.id,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
 
   const dealDesk = engine.createBot({
     id: 'bot_deal_desk',
@@ -162,7 +211,7 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     rolePrompt: 'You triage security alerts and enforce least-privilege Grantbound guardrails.',
     egressPolicy: 'internal_only',
     egressAllowlist: ['siem.acme.internal', 'jira.acme.internal'],
-    allowedCapabilities: ['workspace_read', 'workspace_write', 'external_inbox_read', 'computer_navigate', 'connector_search_tools'],
+    allowedCapabilities: ['workspace_read', 'workspace_write', 'external_inbox_read', 'computer_navigate', 'connector_search_tools', 'bot_handoff', 'human_ask'],
     dailyBudgetUsd: 15.0,
   });
   const releaseMgr = engine.createBot({
@@ -174,7 +223,7 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     rolePrompt: 'You audit pull requests, verify release checklists, and prepare change logs.',
     egressPolicy: 'allowlist_only',
     egressAllowlist: ['api.github.com'],
-    allowedCapabilities: ['workspace_read', 'workspace_write', 'workspace_delete', 'computer_shell', 'connector_search_tools', 'connector_invoke'],
+    allowedCapabilities: ['workspace_read', 'workspace_write', 'workspace_delete', 'computer_shell', 'connector_search_tools', 'connector_invoke', 'bot_handoff', 'human_ask'],
     dailyBudgetUsd: 8.0,
   });
 
@@ -207,7 +256,7 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     botIds: [dealDesk.id],
   });
 
-  // Seed enterprise connectors, OAuth connections & KMS-brokered secret metadata
+  // Seed enterprise connectors, OAuth connections & persisted KMS-brokered secret metadata
   engine.connectors.grantConnectorToBot(dealDesk.id, 'salesforce');
   engine.connectors.grantConnectorToBot(dealDesk.id, 'm365');
   engine.connectors.grantConnectorToBot(secOps.id, 'slack');
@@ -218,10 +267,11 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
   engine.connectors.connectUserOAuth(alice.id, 'slack');
   engine.connectors.connectUserOAuth(alice.id, 'github');
   engine.connectors.fileAccessRequest(engine.orgId, bob.id, dealDesk.id, 'snowflake', 'Read-only Q4 ARR rollups for renewal desk');
-  engine.vault.setSecret(engine.orgId, 'SALESFORCE_OAUTH_SECRET', 'sf-demo-brokered-token-941', ['mcp:salesforce']);
-  engine.vault.setSecret(engine.orgId, 'GITHUB_APP_PRIVATE_KEY', 'gh-demo-brokered-key-2026', ['mcp:github']);
+  engine.persistConnectorsState();
+  engine.setVaultSecret('SALESFORCE_OAUTH_SECRET', 'sf-demo-brokered-token-941', ['mcp:salesforce']);
+  engine.setVaultSecret('GITHUB_APP_PRIVATE_KEY', 'gh-demo-brokered-key-2026', ['mcp:github']);
 
-  // Seed sample OIDC IdP metadata (encrypted secret at rest)
+  // Seed sample OIDC IdP metadata (encrypted secret at rest & persisted)
   engine.identity.registerProvider({
     id: 'okta-acme',
     orgId: engine.orgId,
@@ -233,6 +283,7 @@ async function seedDemoWorkspace(engine: WorkforceEngine): Promise<void> {
     clientSecretOrCert: 'okta-demo-client-secret',
     actorIsAdmin: true,
   });
+  engine.persistIdentityState();
 
   // Seed isolated bot computers with real activity
   engine.supervisor.ensure({
@@ -556,7 +607,7 @@ async function main(): Promise<void> {
         await runCliTool('workforce_add_user', {
           displayName: String(flags.name ?? positional[1] ?? ''),
           email: String(flags.email ?? positional[2] ?? ''),
-          role: flags.role === 'admin' ? 'admin' : 'member',
+          role: typeof flags.role === 'string' ? flags.role : 'member',
         }),
       );
     } else if (sub === 'update' && positional[1]) {
@@ -570,7 +621,7 @@ async function main(): Promise<void> {
         }),
       );
     } else {
-      console.error('Usage: users list | users add --name ... --email ... | users update <id> ...');
+      console.error('Usage: users list | users add --name ... --email ... [--role owner|admin|security_admin|team_admin|member|auditor|viewer] | users update <id> ...');
       process.exitCode = 1;
     }
     engine.close();
@@ -645,6 +696,7 @@ async function main(): Promise<void> {
     const parsePermissions = () => {
       const p: Record<string, unknown> = {};
       if (typeof flags['approval-policy'] === 'string') p.approvalPolicy = flags['approval-policy'];
+      if (typeof flags['approver-group'] === 'string') p.approverGroupId = flags['approver-group'];
       if (typeof flags['memory-scope'] === 'string') p.memoryScope = flags['memory-scope'];
       if (flags.handoffs !== undefined) p.allowBotHandoffs = flags.handoffs !== 'false' && flags.handoffs !== false;
       if (flags['require-write-approval'] !== undefined) {
@@ -841,13 +893,23 @@ async function main(): Promise<void> {
     if (sub === 'list') {
       printJson(await runCliTool('workforce_list_routines'));
     } else if (sub === 'create') {
+      const triggerKind =
+        typeof flags.cron === 'string'
+          ? 'cron'
+          : typeof flags.trigger === 'string'
+            ? flags.trigger
+            : 'interval';
       printJson(
         await runCliTool('workforce_create_routine', {
           name: String(flags.name ?? ''),
           botId: String(flags.bot ?? ''),
           channelId: String(flags.channel ?? ''),
           prompt: String(flags.prompt ?? ''),
+          triggerKind,
           intervalMinutes: flags.interval ? Number(flags.interval) : 60,
+          cronExpression: typeof flags.cron === 'string' ? flags.cron : undefined,
+          timezone: typeof flags.timezone === 'string' ? flags.timezone : undefined,
+          webhookSecret: typeof flags['webhook-secret'] === 'string' ? flags['webhook-secret'] : undefined,
           maxDailyUsd: flags.budget ? Number(flags.budget) : 2.0,
         }),
       );
@@ -860,8 +922,10 @@ async function main(): Promise<void> {
           enabled: sub === 'enable',
         }),
       );
+    } else if (sub === 'delete' && positional[1]) {
+      printJson(await runCliTool('workforce_delete_routine', { routineId: positional[1] }));
     } else {
-      console.error('Usage: routines list | create ... | run <id> | enable <id> | pause <id>');
+      console.error('Usage: routines list | create [--cron "0 9 * * 1-5" --timezone UTC | --interval 60 | --trigger webhook] ... | run <id> | enable <id> | pause <id> | delete <id>');
       process.exitCode = 1;
     }
     engine.close();
@@ -915,13 +979,21 @@ async function main(): Promise<void> {
       );
     } else if (sub === 'verify') {
       printJson(await runCliTool('workforce_verify_audit_chain'));
-    } else if (sub === 'export-csv') {
-      const res = (await runCliTool('workforce_export_audit_csv')) as { csv: string };
-      console.log(res.csv);
+    } else if (sub === 'export-csv' || sub === 'export') {
+      const format = sub === 'export-csv' ? 'csv' : typeof flags.format === 'string' ? flags.format : 'csv';
+      const res = (await runCliTool('workforce_export_audit', {
+        format,
+        from: typeof flags.from === 'string' ? flags.from : undefined,
+        to: typeof flags.to === 'string' ? flags.to : undefined,
+        decision: typeof flags.decision === 'string' ? flags.decision : undefined,
+        capability: typeof flags.capability === 'string' ? flags.capability : undefined,
+        limit: flags.limit ? Number(flags.limit) : undefined,
+      })) as { data: string };
+      console.log(res.data);
     } else if (sub === 'revert' && positional[1]) {
       printJson(await runCliTool('workforce_revert_checkpoint', { checkpointId: positional[1] }));
     } else {
-      console.error('Usage: audit list | verify | export-csv | revert <checkpointId>');
+      console.error('Usage: audit list | verify | export [--format csv|ocsf|cef|json] [--from ISO] [--to ISO] | export-csv | revert <checkpointId>');
       process.exitCode = 1;
     }
     engine.close();
@@ -1022,11 +1094,22 @@ async function main(): Promise<void> {
         admin = engine.createUser({
           displayName,
           email,
-          roles: ['admin', 'member'],
+          roles: ['owner', 'admin', 'member'],
           groups: ['all-employees', 'approvers'],
         });
         engine.store.setUserPasswordHash(admin.id, hashPassword(adminPassword));
-        console.log(`✓ Created admin user ${admin.displayName} (${admin.email})`);
+        for (const gSlug of admin.groups) {
+          const grp = engine.store.getGroup(gSlug, engine.orgId);
+          if (grp) {
+            engine.store.saveGroup({
+              ...grp,
+              memberUserIds: [...new Set([...grp.memberUserIds, admin.id])],
+              adminUserIds: [...new Set([...grp.adminUserIds, admin.id])],
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        }
+        console.log(`✓ Created owner/admin user ${admin.displayName} (${admin.email})`);
       } else {
         console.log(`Using existing admin user: ${admin.displayName} (${admin.email})`);
       }
@@ -1132,6 +1215,11 @@ async function main(): Promise<void> {
       singleUserMode: process.env.GRANTBOUND_SINGLE_USER !== 'false',
       requireAuth: true,
     });
+    if (process.env.DATABASE_URL) {
+      console.warn(
+        '[grantbound-workforce] Notice: DATABASE_URL is set, but the built-in CLI server uses embedded SQLite (GRANTBOUND_DATA_DIR). Mount a persistent volume at /data and keep replicaCount=1 unless running a custom PostgreSQL adapter.',
+      );
+    }
 
     engine.routines.start(15_000);
     const maintenanceTimer = setInterval(() => {
@@ -1185,3 +1273,4 @@ async function main(): Promise<void> {
 }
 
 void main();
+

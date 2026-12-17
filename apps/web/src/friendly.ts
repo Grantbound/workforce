@@ -78,6 +78,45 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     category: 'Apps & Integrations',
     description: 'Perform an action in a connected app or MCP server.',
   },
+  bot_handoff: {
+    title: 'Hand off task to another coworker',
+    shortLabel: 'Coworker Handoff',
+    category: 'Collaboration',
+    description: 'Delegate a scoped subtask to another coworker in the same channel.',
+  },
+  human_ask: {
+    title: 'Ask a human for clarification',
+    shortLabel: 'Ask Human',
+    category: 'Collaboration',
+    description: 'Pause and post a question for a teammate before continuing.',
+  },
+  workforce_manage: {
+    title: 'Manage Grantbound Workforce',
+    shortLabel: 'Manage Grantbound',
+    category: 'Workspace Admin',
+    description:
+      'Allow this coworker to inspect and manage users, roles, teams, coworkers, channels, routines, apps, and bridges (strictly bounded by the messaging user role; high-risk changes require approval).',
+  },
+  workforce_admin_read: {
+    title: 'Inspect Grantbound workspace',
+    shortLabel: 'Inspect Workspace',
+    category: 'Workspace Admin',
+    description: 'List users, teams, coworkers, channels, routines, apps, or bridges scoped to the messaging user.',
+  },
+  workforce_admin_routine: {
+    title: 'Routine Grantbound management',
+    shortLabel: 'Routine Admin',
+    category: 'Workspace Admin',
+    description:
+      'Perform routine workspace updates (add members, create/edit teams, channels, routines, shares, connectors) when authorized; escalates to approval under Priority-50.',
+  },
+  workforce_admin_high_risk: {
+    title: 'High-risk Grantbound security change',
+    shortLabel: 'High-Risk Admin',
+    category: 'Workspace Admin',
+    description:
+      'Modify roles, deactivate users, revoke sessions, edit coworker/channel security policies, or delete resources (always requires 1-click human approval).',
+  },
 };
 
 export function getCapabilityMeta(capability: string): FriendlyCapabilityMeta {
@@ -89,6 +128,27 @@ export function getCapabilityMeta(capability: string): FriendlyCapabilityMeta {
       description: 'Perform a workspace action.',
     }
   );
+}
+
+const ROLE_PRIORITY = ['owner', 'admin', 'security_admin', 'auditor', 'team_admin', 'viewer', 'member'] as const;
+const ROLE_LABELS: Record<string, string> = {
+  owner: 'Owner',
+  admin: 'Admin',
+  security_admin: 'Security Admin',
+  auditor: 'Auditor',
+  team_admin: 'Team Admin',
+  member: 'Member',
+  viewer: 'Viewer',
+};
+
+export function getPrimaryRole(roles: readonly string[] | undefined): string {
+  if (!roles || roles.length === 0) return 'member';
+  return ROLE_PRIORITY.find((r) => roles.includes(r)) ?? roles[0] ?? 'member';
+}
+
+export function formatRoleLabel(roles: readonly string[] | undefined): string {
+  const primary = getPrimaryRole(roles);
+  return ROLE_LABELS[primary] ?? primary.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 export function formatWebAccess(mode: string): string {
@@ -265,6 +325,28 @@ export function formatApprovalTitle(capability: string, input: Record<string, un
   if (capability === 'computer_shell' && typeof input.command === 'string') {
     return `Run command: ${input.command}`;
   }
+  if (
+    (capability === 'workforce_admin_routine' || capability === 'workforce_admin_high_risk') &&
+    typeof input.action === 'string'
+  ) {
+    const label = input.action.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+    const p = input.params && typeof input.params === 'object' ? (input.params as Record<string, unknown>) : {};
+    const target =
+      typeof p.email === 'string'
+        ? p.email
+        : typeof p.name === 'string'
+          ? p.name
+          : typeof p.displayName === 'string'
+            ? p.displayName
+            : typeof p.botId === 'string'
+              ? p.botId
+              : typeof p.channelId === 'string'
+                ? p.channelId
+                : typeof p.userId === 'string'
+                  ? p.userId
+                  : '';
+    return target ? `Grantbound Admin: ${label} (${target})` : `Grantbound Admin: ${label}`;
+  }
   return meta.title;
 }
 
@@ -276,7 +358,12 @@ export function formatApprovalFields(input: Record<string, unknown>): Array<{ la
           toolName: input.toolName,
           ...(input.payload as Record<string, unknown>),
         }
-      : input;
+      : input.params && typeof input.params === 'object'
+        ? {
+            action: input.action,
+            ...(input.params as Record<string, unknown>),
+          }
+        : input;
 
   const rows: Array<{ label: string; value: string }> = [];
   for (const [key, raw] of Object.entries(flat)) {

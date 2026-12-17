@@ -18,6 +18,7 @@ export class InProcessRealtimeBus implements RealtimeBus {
   private readonly history = new Map<string, WorkforceEvent[]>();
   private seq = 0;
   private readonly maxPerChannel: number;
+  private readonly maxChannels = 2_000;
 
   constructor(maxPerChannel = 500) {
     this.maxPerChannel = maxPerChannel;
@@ -38,8 +39,15 @@ export class InProcessRealtimeBus implements RealtimeBus {
       bucket.splice(0, bucket.length - this.maxPerChannel);
     }
     this.history.set(channelId, bucket);
+    while (this.history.size > this.maxChannels) {
+      const oldest = this.history.keys().next().value;
+      if (oldest === undefined) break;
+      this.history.delete(oldest);
+    }
     this.emitter.emit(`ch:${channelId}`, event);
-    this.emitter.emit('ch:*', event);
+    if (channelId !== '*') {
+      this.emitter.emit('ch:*', event);
+    }
     return event;
   }
 

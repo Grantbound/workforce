@@ -2,6 +2,8 @@
 # Scale replicaCount >= 2 ONLY when using shared PostgreSQL (DATABASE_URL) + PostgresNotifyRealtimeBus.
 replicaCount: 1
 
+publicUrl: ""
+
 image:
   repository: ghcr.io/grantbound/workforce-control-plane
   tag: "0.1.0"
@@ -11,15 +13,54 @@ service:
   type: ClusterIP
   port: 4110
 
+persistence:
+  enabled: true
+  accessMode: ReadWriteOnce
+  size: 10Gi
+  storageClassName: ""
+  existingClaim: ""
+
 sandbox:
   # Use "kata-fc" for Firecracker microVMs on AWS/Bare-Metal or "gvisor" on GKE Sandbox
   runtimeClassName: gvisor
   egressProxyCidr: "10.0.10.0/24"
+  egressProxyIpv6Cidr: ""
+  egressProxyPort: 3128
+
+networkPolicy:
+  enabled: true
+  # Additional VPC egress ports for Control Plane (e.g. MinIO/S3 9000, Ollama/vLLM 11434)
+  extraEgressPorts:
+    - 9000
+    - 11434
 
 serviceAccount:
   create: true
   name: grantbound-control-plane
   automountServiceAccountToken: false
+
+# Enable PDB only when replicaCount >= 2 (enabling with 1 replica blocks node drain)
+pdb:
+  enabled: false
+  minAvailable: 1
+
+# Enable HPA only when backed by shared PostgreSQL (DATABASE_URL), not single-writer SQLite
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: workforce.internal.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
 
 securityContext:
   runAsNonRoot: true

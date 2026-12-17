@@ -8,6 +8,25 @@ export interface DlpRule {
   label: string;
   pattern: RegExp;
   replacement: string;
+  validateMatch?: (match: string) => boolean;
+}
+
+function passesLuhn(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 13 || digits.length > 19) return false;
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let digit = digits.charCodeAt(i) - 48;
+    if (digit < 0 || digit > 9) return false;
+    if (shouldDouble) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
 }
 
 export const DEFAULT_DLP_RULES: readonly DlpRule[] = [
@@ -47,6 +66,7 @@ export const DEFAULT_DLP_RULES: readonly DlpRule[] = [
     label: 'Payment Card',
     pattern: /\b(?:\d{4}(?:[ -]\d{4}){2,3}|\d{13,16})\b/g,
     replacement: '[REDACTED:CARD]',
+    validateMatch: passesLuhn,
   },
 ];
 
@@ -78,9 +98,13 @@ export function redactText(
   }
 
   for (const rule of rules) {
-    const re = new RegExp(rule.pattern.source, rule.pattern.flags);
+    // Reset lastIndex instead of recompiling RegExp on every message
+    rule.pattern.lastIndex = 0;
     let count = 0;
-    text = text.replace(re, () => {
+    text = text.replace(rule.pattern, (match) => {
+      if (rule.validateMatch && !rule.validateMatch(match)) {
+        return match;
+      }
       count += 1;
       return rule.replacement;
     });

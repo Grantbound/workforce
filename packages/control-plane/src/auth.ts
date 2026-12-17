@@ -1,7 +1,16 @@
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 
 export const SESSION_COOKIE_NAME = 'gb_wf_session';
 export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+
+function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
 
 /**
  * Hashes a user password with Node built-in scrypt + 16-byte random salt (zero external deps).
@@ -12,6 +21,12 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt}$${derived}`;
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
 const DUMMY_SCRYPT_SALT = '00000000000000000000000000000000';
 
 /**
@@ -19,6 +34,10 @@ const DUMMY_SCRYPT_SALT = '00000000000000000000000000000000';
  */
 export function verifyPasswordDummy(password: string): void {
   scryptSync(password || 'dummy', DUMMY_SCRYPT_SALT, 64);
+}
+
+export async function verifyPasswordDummyAsync(password: string): Promise<void> {
+  await scryptAsync(password || 'dummy', DUMMY_SCRYPT_SALT, 64);
 }
 
 /**
@@ -36,6 +55,23 @@ export function verifyPassword(password: string, stored: string): boolean {
     return false;
   }
   const actual = scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (actual.length !== expected.length) return false;
+  return timingSafeEqual(actual, expected);
+}
+
+export async function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    await verifyPasswordDummyAsync(password);
+    return false;
+  }
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) {
+    await verifyPasswordDummyAsync(password);
+    return false;
+  }
+  const actual = await scryptAsync(password, salt, 64);
   const expected = Buffer.from(expectedHex, 'hex');
   if (actual.length !== expected.length) return false;
   return timingSafeEqual(actual, expected);

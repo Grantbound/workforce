@@ -1,11 +1,13 @@
+{{- if .Values.networkPolicy.enabled }}
 # Default-deny egress NetworkPolicy for isolated Bot Computer sandboxes.
-# Unconditionally blocks Cloud IMDS (169.254.169.254/32) and private RFC1918 SSRF.
+# Permits ONLY DNS (kube-system UDP/TCP 53) and the explicit enterprise egress proxy CIDR.
+# Cloud IMDS (169.254.169.254/32, fd00:ec2::254/128), Postgres, MinIO, and RFC1918 subnets are unreachable by default.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: grantbound-sandbox-isolation
   labels:
-    app.kubernetes.io/name: grantbound-workforce
+    {{- include "grantbound.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -22,7 +24,7 @@ spec:
         - protocol: TCP
           port: 4100
   egress:
-    # Allow DNS resolution
+    # Allow DNS resolution (UDP + TCP for large DNSSEC/SRV responses)
     - to:
         - namespaceSelector:
             matchLabels:
@@ -30,29 +32,24 @@ spec:
       ports:
         - protocol: UDP
           port: 53
-    # Route all permitted outbound traffic strictly through the enterprise egress proxy
+        - protocol: TCP
+          port: 53
+    # Route all permitted IPv4 outbound traffic strictly through the enterprise egress proxy CIDR
     - to:
         - ipBlock:
             cidr: {{ .Values.sandbox.egressProxyCidr | quote }}
-            except:
-              - 169.254.169.254/32
-              - 169.254.170.2/32
-              - 100.100.100.200/32
       ports:
         - protocol: TCP
-          port: 3128
-    # Explicitly exclude IPv6 IMDS (fd00:ec2::254/128) on dual-stack clusters
+          port: {{ .Values.sandbox.egressProxyPort | default 3128 }}
+    {{- if .Values.sandbox.egressProxyIpv6Cidr }}
+    # Optional dual-stack IPv6 egress proxy CIDR (never opens ::/0)
     - to:
         - ipBlock:
-            cidr: "::/0"
-            except:
-              - "fd00:ec2::254/128"
-              - "fe80::/10"
-              - "fc00::/7"
-              - "::1/128"
+            cidr: {{ .Values.sandbox.egressProxyIpv6Cidr | quote }}
       ports:
         - protocol: TCP
-          port: 3128
+          port: {{ .Values.sandbox.egressProxyPort | default 3128 }}
+    {{- end }}
 ---
 # Restrict ingress/egress for the Control Plane pods and block Cloud IMDS SSRF (IPv4 + IPv6).
 apiVersion: networking.k8s.io/v1
@@ -60,7 +57,7 @@ kind: NetworkPolicy
 metadata:
   name: grantbound-control-plane-isolation
   labels:
-    app.kubernetes.io/name: grantbound-workforce
+    {{- include "grantbound.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -91,7 +88,7 @@ spec:
       ports:
         - protocol: TCP
           port: 4100
-    # Allow outbound HTTPS (model APIs, connectors, webhooks, Postgres/S3 inside VPC) while blocking IMDS
+    # Allow outbound HTTPS, PostgreSQL, and configured VPC service ports (S3/MinIO, BYOM LLM) while blocking IMDS
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -104,6 +101,10 @@ spec:
           port: 443
         - protocol: TCP
           port: 5432
+        {{- range .Values.networkPolicy.extraEgressPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
     - to:
         - ipBlock:
             cidr: "::/0"
@@ -113,3 +114,6 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+        - protocol: TCP
+          port: 5432
+{{- end }}

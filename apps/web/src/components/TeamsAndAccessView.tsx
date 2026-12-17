@@ -87,6 +87,7 @@ interface SimpleShare {
 }
 
 interface Props {
+  orgId?: string;
   activeUser: SimpleUser;
   users: SimpleUser[];
   groups: GroupView[];
@@ -104,6 +105,7 @@ interface Props {
 
 export function TeamsAndAccessView(props: Props) {
   const {
+    orgId = 'default',
     activeUser,
     users,
     groups,
@@ -118,12 +120,15 @@ export function TeamsAndAccessView(props: Props) {
     onRefresh,
     onNotify,
   } = props;
+  const orgPrefix = `/api/v1/orgs/${encodeURIComponent(orgId)}`;
 
   // Create/Edit team state
   const [teamName, setTeamName] = useState('');
   const [teamDesc, setTeamDesc] = useState('');
   const [teamMembers, setTeamMembers] = useState<string[]>([activeUser.id]);
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editGroupName, setEditGroupName] = useState('');
+  const [editGroupDesc, setEditGroupDesc] = useState('');
   const [editMemberIds, setEditMemberIds] = useState<string[]>([]);
   const [editAdminIds, setEditAdminIds] = useState<string[]>([]);
   const [savingGroup, setSavingGroup] = useState(false);
@@ -160,7 +165,7 @@ export function TeamsAndAccessView(props: Props) {
       });
       if (inspectBotId) qs.set('botId', inspectBotId);
       if (inspectChannelId) qs.set('channelId', inspectChannelId);
-      const res = await fetch(`/api/v1/orgs/default/permissions/effective?${qs.toString()}`);
+      const res = await fetch(`${orgPrefix}/permissions/effective?${qs.toString()}`);
       if (res.ok) {
         const data = (await res.json()) as { report: EffectivePermissionReportView };
         setReport(data.report);
@@ -177,7 +182,7 @@ export function TeamsAndAccessView(props: Props) {
     setSessionTargetUserId(targetUid);
     setLoadingSessions(true);
     try {
-      const res = await fetch(`/api/v1/orgs/default/users/${encodeURIComponent(targetUid)}/sessions`);
+      const res = await fetch(`${orgPrefix}/users/${encodeURIComponent(targetUid)}/sessions`);
       if (res.ok) {
         const data = (await res.json()) as { sessions: UserSessionView[] };
         setSessions(data.sessions);
@@ -192,13 +197,19 @@ export function TeamsAndAccessView(props: Props) {
   }, [activeUser.id]);
 
   async function revokeSession(uid: string, prefix?: string) {
+    if (!prefix && uid !== activeUser.id) {
+      if (!window.confirm('Revoke all active sessions for this user? They will need to sign in again.')) return;
+    }
     const qs = prefix ? `?prefix=${encodeURIComponent(prefix)}` : uid === activeUser.id ? '?keepCurrent=1' : '';
-    const res = await fetch(`/api/v1/orgs/default/users/${encodeURIComponent(uid)}/sessions${qs}`, {
+    const res = await fetch(`${orgPrefix}/users/${encodeURIComponent(uid)}/sessions${qs}`, {
       method: 'DELETE',
     });
     if (res.ok) {
       onNotify(prefix ? 'Session revoked.' : 'Active sessions revoked.');
       await loadUserSessions(uid);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      onNotify(err.detail ?? 'Could not revoke sessions.');
     }
   }
 
@@ -207,22 +218,23 @@ export function TeamsAndAccessView(props: Props) {
     if (!teamName.trim()) return;
     setSavingGroup(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/groups', {
+      const res = await fetch(`${orgPrefix}/groups`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: teamName.trim(),
           description: teamDesc.trim() || undefined,
-          memberUserIds: teamMembers,
+          memberUserIds: teamMembers.length > 0 ? teamMembers : [activeUser.id],
           adminUserIds: [activeUser.id],
         }),
       });
       if (res.ok) {
+        const createdName = teamName.trim();
         setTeamName('');
         setTeamDesc('');
         setTeamMembers([activeUser.id]);
         await onRefresh();
-        onNotify(`Created team "${teamName.trim()}".`);
+        onNotify(`Created team "${createdName}".`);
       } else {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
         onNotify(err.detail ?? 'Could not create team.');
@@ -235,15 +247,20 @@ export function TeamsAndAccessView(props: Props) {
   async function handleSaveGroupEdit(groupId: string) {
     setSavingGroup(true);
     try {
-      const res = await fetch(`/api/v1/orgs/default/groups/${encodeURIComponent(groupId)}`, {
+      const res = await fetch(`${orgPrefix}/groups/${encodeURIComponent(groupId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memberUserIds: editMemberIds, adminUserIds: editAdminIds }),
+        body: JSON.stringify({
+          name: editGroupName.trim() || undefined,
+          description: editGroupDesc.trim(),
+          memberUserIds: editMemberIds,
+          adminUserIds: editAdminIds,
+        }),
       });
       if (res.ok) {
         setEditingGroupId(null);
         await onRefresh();
-        onNotify('Updated team membership.');
+        onNotify('Updated team settings and membership.');
       } else {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
         onNotify(err.detail ?? 'Could not update team.');
@@ -255,7 +272,7 @@ export function TeamsAndAccessView(props: Props) {
 
   async function handleDeleteGroup(g: GroupView) {
     if (!confirm(`Delete team "${g.name}" (@${g.slug})?`)) return;
-    const res = await fetch(`/api/v1/orgs/default/groups/${encodeURIComponent(g.id)}`, {
+    const res = await fetch(`${orgPrefix}/groups/${encodeURIComponent(g.id)}`, {
       method: 'DELETE',
     });
     if (res.ok) {
@@ -273,7 +290,7 @@ export function TeamsAndAccessView(props: Props) {
       onNotify('Password must be at least 8 characters.');
       return;
     }
-    const res = await fetch('/api/v1/orgs/default/auth/password', {
+    const res = await fetch(`${orgPrefix}/auth/password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetUserId: resetPwdUserId, newPassword: resetPwdValue }),
@@ -292,7 +309,7 @@ export function TeamsAndAccessView(props: Props) {
     if (!confirm(`Offboard ${u.displayName}? This deactivates the account, revokes sessions & OAuth apps, pauses routines, and freezes personal coworkers.`)) {
       return;
     }
-    const res = await fetch(`/api/v1/orgs/default/users/${encodeURIComponent(u.id)}/offboard`, {
+    const res = await fetch(`${orgPrefix}/users/${encodeURIComponent(u.id)}/offboard`, {
       method: 'POST',
     });
     if (res.ok) {
@@ -340,7 +357,7 @@ export function TeamsAndAccessView(props: Props) {
                   <tr key={b.id}>
                     <td>
                       <strong>{b.name}</strong>
-                      <div style={{ fontSize: 11.5, color: '#64748b' }}>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         {b.kind === 'specialist' ? 'Shared Specialist' : 'Personal'}
                       </div>
                     </td>
@@ -366,7 +383,7 @@ export function TeamsAndAccessView(props: Props) {
                             ? 'Internal only'
                             : 'Allowlist only'}
                       </div>
-                      <div style={{ fontSize: 11, color: '#64748b' }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         ${(b.dailyBudgetUsd ?? 5).toFixed(2)}/day cap
                       </div>
                     </td>
@@ -397,7 +414,7 @@ export function TeamsAndAccessView(props: Props) {
                           Edit Permissions
                         </button>
                       ) : (
-                        <span style={{ fontSize: 11.5, color: '#9ca3af' }}>Owner / Admin</span>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Owner / Admin</span>
                       )}
                     </td>
                   </tr>
@@ -423,37 +440,31 @@ export function TeamsAndAccessView(props: Props) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
           {groups.map((g) => {
             const sharedBotCount = shares.filter((s) => s.targetType === 'group' && s.targetId === g.slug).length;
-            const canEditThis = canManageGroups || g.adminUserIds.includes(activeUser.id);
+            const canEditThis = isAdmin || g.adminUserIds.includes(activeUser.id);
             const isEditing = editingGroupId === g.id;
             return (
-              <div
-                key={g.id}
-                style={{
-                  border: '1px solid #e2e8f0',
-                  borderRadius: 10,
-                  padding: '12px 14px',
-                  background: '#fafbfc',
-                }}
-              >
+              <div key={g.id} className="perm-box">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <div>
                     <strong style={{ fontSize: 14 }}>{g.name}</strong>{' '}
-                    <code style={{ fontSize: 12, color: '#64748b' }}>@{g.slug}</code>
+                    <code style={{ fontSize: 12, color: 'var(--text-muted)' }}>@{g.slug}</code>
                     {sharedBotCount > 0 && (
                       <span className="pill" style={{ marginLeft: 8, fontSize: 11 }}>
                         {sharedBotCount} shared coworker{sharedBotCount === 1 ? '' : 's'}
                       </span>
                     )}
-                    {g.description && <div style={{ fontSize: 12, color: '#475569', marginTop: 2 }}>{g.description}</div>}
+                    {g.description && <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>{g.description}</div>}
                   </div>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                    <span style={{ fontSize: 12, color: '#64748b' }}>{g.memberUserIds.length} member(s)</span>
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{g.memberUserIds.length} member(s)</span>
                     {canEditThis && !isEditing && (
                       <button
                         type="button"
                         className="btn-secondary btn-sm"
                         onClick={() => {
                           setEditingGroupId(g.id);
+                          setEditGroupName(g.name);
+                          setEditGroupDesc(g.description ?? '');
                           setEditMemberIds([...g.memberUserIds]);
                           setEditAdminIds([...g.adminUserIds]);
                         }}
@@ -470,7 +481,7 @@ export function TeamsAndAccessView(props: Props) {
                 </div>
 
                 {!isEditing && g.memberUserIds.length > 0 && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
                     {g.memberUserIds.map((uid) => {
                       const u = userById.get(uid);
                       const isLead = g.adminUserIds.includes(uid);
@@ -485,8 +496,28 @@ export function TeamsAndAccessView(props: Props) {
                 )}
 
                 {isEditing && (
-                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #e2e8f0' }}>
-                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Select team members &amp; team leads</div>
+                  <div style={{ marginTop: 6, paddingTop: 10, borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div className="form-grid-2">
+                      <label className="field-label">
+                        Team Name
+                        <input
+                          type="text"
+                          value={editGroupName}
+                          onChange={(e) => setEditGroupName(e.target.value)}
+                          placeholder="Team name"
+                        />
+                      </label>
+                      <label className="field-label">
+                        Description
+                        <input
+                          type="text"
+                          value={editGroupDesc}
+                          onChange={(e) => setEditGroupDesc(e.target.value)}
+                          placeholder="Team description"
+                        />
+                      </label>
+                    </div>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>Select team members &amp; team leads</div>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 6 }}>
                       {users.map((u) => {
                         const checked = editMemberIds.includes(u.id);
@@ -494,16 +525,8 @@ export function TeamsAndAccessView(props: Props) {
                         return (
                           <div
                             key={u.id}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              padding: '6px 8px',
-                              border: '1px solid #e2e8f0',
-                              borderRadius: 6,
-                              background: '#fff',
-                              fontSize: 12,
-                            }}
+                            className="check-picker-row"
+                            style={{ justifyContent: 'space-between', fontSize: 12 }}
                           >
                             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                               <input
@@ -520,7 +543,7 @@ export function TeamsAndAccessView(props: Props) {
                               <span>{u.displayName}</span>
                             </label>
                             {checked && (
-                              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: '#475569', cursor: 'pointer' }}>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-secondary)', cursor: 'pointer' }}>
                                 <input
                                   type="checkbox"
                                   checked={isLead}
@@ -536,7 +559,7 @@ export function TeamsAndAccessView(props: Props) {
                         );
                       })}
                     </div>
-                    <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                    <div style={{ display: 'flex', gap: 8 }}>
                       <button
                         type="button"
                         className="btn-primary btn-sm"
@@ -557,9 +580,9 @@ export function TeamsAndAccessView(props: Props) {
         </div>
 
         {canManageGroups && (
-          <form onSubmit={handleCreateTeam} style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <form onSubmit={handleCreateTeam} style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontSize: 13, fontWeight: 600 }}>Create a new team</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.5fr auto', gap: 8 }}>
+            <div className="form-grid-team">
               <input
                 type="text"
                 placeholder="Team name (e.g. Finance Approvers)"
@@ -577,6 +600,33 @@ export function TeamsAndAccessView(props: Props) {
                 + Create Team
               </button>
             </div>
+            {users.length > 1 && (
+              <div>
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 4 }}>
+                  Initial Members ({teamMembers.length} selected)
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {users.map((u) => {
+                    const selected = teamMembers.includes(u.id);
+                    return (
+                      <button
+                        key={u.id}
+                        type="button"
+                        className={`bot-grant-chip ${selected ? 'granted' : ''}`}
+                        onClick={() =>
+                          setTeamMembers((prev) =>
+                            prev.includes(u.id) ? prev.filter((id) => id !== u.id) : [...prev, u.id],
+                          )
+                        }
+                      >
+                        {selected ? '✓ ' : '+ '}
+                        {u.displayName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </form>
         )}
       </div>

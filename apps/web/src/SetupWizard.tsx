@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react';
 
-export type ProviderPreset = 'openai-compat' | 'anthropic' | 'gemini' | 'ollama' | 'mlx' | 'bedrock' | 'vertex';
+export type ProviderPreset =
+  | 'openai-compat'
+  | 'anthropic'
+  | 'gemini'
+  | 'azure-foundry'
+  | 'ollama'
+  | 'mlx'
+  | 'bedrock'
+  | 'vertex';
 
 export interface ProviderDraft {
   provider: ProviderPreset;
@@ -29,7 +37,7 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
     baseUrl: 'https://api.openai.com/v1',
     sovereign: false,
     needsKey: true,
-    hint: 'Works with OpenAI, OpenRouter, Azure OpenAI, vLLM, or any /v1/chat/completions endpoint.',
+    hint: 'Works with OpenAI, OpenRouter, vLLM, or any /v1/chat/completions endpoint.',
   },
   anthropic: {
     label: 'Anthropic (Claude API)',
@@ -37,7 +45,7 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
     baseUrl: 'https://api.anthropic.com',
     sovereign: false,
     needsKey: true,
-    hint: 'Direct Anthropic Messages API with tool calling.',
+    hint: 'Direct Anthropic Messages API with multi-step tool calling.',
   },
   gemini: {
     label: 'Google Gemini API',
@@ -46,6 +54,14 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
     sovereign: false,
     needsKey: true,
     hint: 'Google AI Studio Gemini API (gemini-2.5-flash, gemini-2.5-pro).',
+  },
+  'azure-foundry': {
+    label: 'Azure AI Foundry / Azure OpenAI',
+    model: 'gpt-4.1',
+    baseUrl: 'https://YOUR-RESOURCE.openai.azure.com/openai/deployments/gpt-4.1',
+    sovereign: true,
+    needsKey: true,
+    hint: 'Connect to Azure AI Foundry or Azure OpenAI using api-key authentication and private endpoints.',
   },
   ollama: {
     label: 'Local Ollama',
@@ -69,7 +85,7 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
     baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
     sovereign: true,
     needsKey: true,
-    hint: 'Connect to AWS Bedrock in your company cloud.',
+    hint: 'Connect to AWS Bedrock via SigV4 (IAM/VPC PrivateLink) or bearer token.',
   },
   vertex: {
     label: 'Google Vertex AI (Private Cloud)',
@@ -77,7 +93,7 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
     baseUrl: 'https://us-central1-aiplatform.googleapis.com/v1',
     sovereign: true,
     needsKey: true,
-    hint: 'Connect to Google Cloud Vertex AI.',
+    hint: 'Connect to Google Cloud Vertex AI via Private Service Connect or IAM access token.',
   },
 };
 
@@ -91,7 +107,7 @@ export function ModelProviderForm(props: {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
 
-  const meta = PROVIDER_DEFAULTS[draft.provider];
+  const meta = PROVIDER_DEFAULTS[draft.provider] ?? PROVIDER_DEFAULTS['openai-compat'];
 
   function selectProvider(p: ProviderPreset) {
     const def = PROVIDER_DEFAULTS[p];
@@ -139,14 +155,26 @@ export function ModelProviderForm(props: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: draft.provider,
-          model: draft.model,
-          baseUrl: draft.baseUrl || undefined,
-          apiKey: draft.apiKey || undefined,
+          model: draft.model.trim(),
+          baseUrl: draft.baseUrl.trim() || undefined,
+          apiKey: draft.apiKey.trim() || undefined,
           sovereignVpcOnly: draft.sovereignVpcOnly,
         }),
       });
-      const data = (await res.json()) as TestResult;
-      setTestResult(data);
+      const data = (await res.json().catch(() => ({}))) as Partial<TestResult> & { detail?: string };
+      if (!res.ok) {
+        setTestResult({
+          ok: false,
+          latencyMs: 0,
+          message: data.detail ?? data.message ?? `Connection test failed (HTTP ${res.status})`,
+        });
+      } else {
+        setTestResult({
+          ok: Boolean(data.ok),
+          latencyMs: Number(data.latencyMs ?? 0),
+          message: data.message ?? (data.ok ? 'Connected' : 'Connection failed'),
+        });
+      }
     } catch (err) {
       setTestResult({ ok: false, latencyMs: 0, message: err instanceof Error ? err.message : 'Connection failed' });
     } finally {
@@ -169,6 +197,7 @@ export function ModelProviderForm(props: {
             ['openai-compat', 'OpenAI / Compat'],
             ['anthropic', 'Anthropic'],
             ['gemini', 'Google Gemini'],
+            ['azure-foundry', 'Azure Foundry'],
             ['ollama', 'Local Ollama'],
             ['mlx', 'Apple MLX'],
             ['bedrock', 'AWS Bedrock'],
@@ -186,7 +215,7 @@ export function ModelProviderForm(props: {
         ))}
       </div>
 
-      <div style={{ fontSize: 12, color: '#6b7280' }}>{meta.hint}</div>
+      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{meta.hint}</div>
 
       {(draft.provider === 'ollama' || draft.provider === 'mlx') && (
         <div className="detect-box">
@@ -243,7 +272,7 @@ export function ModelProviderForm(props: {
 
       {meta.needsKey && (
         <label className="field-label">
-          {draft.provider === 'bedrock' || draft.provider === 'vertex' ? 'Access Token' : 'API Key'}
+          {draft.provider === 'bedrock' || draft.provider === 'vertex' ? 'Access Token / Credentials' : 'API Key'}
           <input
             className="field-input"
             type="password"
@@ -256,7 +285,7 @@ export function ModelProviderForm(props: {
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: 11.5, color: '#4b5563' }}>
+        <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
           🔒 Your key is encrypted locally and never shared with coworkers.
         </span>
         <button
@@ -271,6 +300,7 @@ export function ModelProviderForm(props: {
 
       {testResult && (
         <div
+          role="status"
           style={{
             padding: '8px 10px',
             borderRadius: 7,
@@ -294,6 +324,10 @@ export function SetupWizard(props: {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Idempotency markers so retrying Step 3 never duplicates user or model creation
+  const [createdUser, setCreatedUser] = useState<{ id: string; displayName: string } | null>(null);
+  const [modelSaved, setModelSaved] = useState(false);
 
   // Step 1: Admin Account
   const [adminName, setAdminName] = useState('');
@@ -323,26 +357,31 @@ export function SetupWizard(props: {
     setBusy(true);
     setError(null);
     try {
-      // 1. Create Admin user (sets HttpOnly session cookie automatically for first user)
-      const uRes = await fetch('/api/v1/orgs/default/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          displayName: adminName.trim(),
-          email: adminEmail.trim(),
-          password: adminPassword,
-          roles: ['admin', 'member'],
-          groups: ['all-employees', 'approvers'],
-        }),
-      });
-      if (!uRes.ok) {
-        const err = (await uRes.json()) as { detail?: string };
-        throw new Error(err.detail ?? 'Failed to create admin user');
+      // 1. Create initial Owner/Admin user (sets HttpOnly session cookie automatically for first user)
+      let user = createdUser;
+      if (!user) {
+        const uRes = await fetch('/api/v1/orgs/default/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            displayName: adminName.trim(),
+            email: adminEmail.trim(),
+            password: adminPassword,
+            roles: ['owner', 'admin', 'member'],
+            groups: ['all-employees', 'approvers'],
+          }),
+        });
+        if (!uRes.ok) {
+          const err = (await uRes.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(err.detail ?? 'Failed to create owner account');
+        }
+        const created = (await uRes.json()) as { user: { id: string; displayName: string } };
+        user = created.user;
+        setCreatedUser(user);
       }
-      const { user } = (await uRes.json()) as { user: { id: string; displayName: string } };
 
-      // 2. Save encrypted model endpoint (if not skipped)
-      if (!skipModel && providerDraft.model.trim()) {
+      // 2. Save encrypted model endpoint (if not skipped and not already saved)
+      if (!skipModel && !modelSaved && providerDraft.model.trim()) {
         const mRes = await fetch('/api/v1/orgs/default/models', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -357,9 +396,10 @@ export function SetupWizard(props: {
           }),
         });
         if (!mRes.ok) {
-          const err = (await mRes.json()) as { detail?: string };
+          const err = (await mRes.json().catch(() => ({}))) as { detail?: string };
           throw new Error(err.detail ?? 'Failed to save AI model');
         }
+        setModelSaved(true);
       }
 
       // 3. Provision Setup Architect OR optional manual coworker
@@ -371,11 +411,13 @@ export function SetupWizard(props: {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ownerUserId: user.id }),
         });
-        if (aRes.ok) {
-          const provisioned = (await aRes.json()) as { channel: { id: string } };
-          channelId = provisioned.channel.id;
-          msg = 'Setup Architect is ready — describe your team and approve any suggested changes below.';
+        if (!aRes.ok) {
+          const err = (await aRes.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(err.detail ?? 'Failed to launch Setup Architect');
         }
+        const provisioned = (await aRes.json()) as { channel: { id: string } };
+        channelId = provisioned.channel.id;
+        msg = 'Setup Architect is ready — describe your team and approve any suggested changes below.';
       } else if (manualBotName.trim()) {
         const bRes = await fetch('/api/v1/orgs/default/bots', {
           method: 'POST',
@@ -389,10 +431,12 @@ export function SetupWizard(props: {
             createDirectChannel: true,
           }),
         });
-        if (bRes.ok) {
-          const created = (await bRes.json()) as { channel?: { id: string } };
-          channelId = created.channel?.id;
+        if (!bRes.ok) {
+          const err = (await bRes.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(err.detail ?? 'Failed to create initial coworker');
         }
+        const created = (await bRes.json()) as { channel?: { id: string } };
+        channelId = created.channel?.id;
       }
 
       await props.onComplete({ userId: user.id, channelId, message: msg });
@@ -427,7 +471,7 @@ export function SetupWizard(props: {
         </div>
 
         {error && (
-          <div style={{ marginBottom: 12, padding: '8px 10px', borderRadius: 7, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontSize: 12.5 }}>
+          <div role="alert" style={{ marginBottom: 12, padding: '8px 10px', borderRadius: 7, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontSize: 12.5 }}>
             {error}
           </div>
         )}
@@ -438,7 +482,20 @@ export function SetupWizard(props: {
             className="modal-form"
             onSubmit={(e) => {
               e.preventDefault();
-              if (adminName.trim() && adminEmail.trim() && adminPassword.length >= 8) setStep(2);
+              if (!adminName.trim()) {
+                setError('Please enter your full name.');
+                return;
+              }
+              if (!adminEmail.trim() || !adminEmail.includes('@')) {
+                setError('Please enter a valid email address.');
+                return;
+              }
+              if (adminPassword.length < 8) {
+                setError('Password must be at least 8 characters.');
+                return;
+              }
+              setError(null);
+              setStep(2);
             }}
           >
             <label className="field-label">
@@ -497,6 +554,7 @@ export function SetupWizard(props: {
                   className="btn btn-secondary"
                   onClick={() => {
                     setSkipModel(true);
+                    setError(null);
                     setStep(3);
                   }}
                 >
@@ -508,6 +566,7 @@ export function SetupWizard(props: {
                   disabled={!providerDraft.model.trim()}
                   onClick={() => {
                     setSkipModel(false);
+                    setError(null);
                     setStep(3);
                   }}
                 >
@@ -553,7 +612,7 @@ export function SetupWizard(props: {
             </div>
 
             {setupMode === 'manual' && (
-              <div style={{ padding: 12, borderRadius: 10, background: '#f9fafb', border: '1px solid #e5e7eb', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="perm-box">
                 <label className="field-label">
                   Optional First Coworker Name (leave blank to start empty)
                   <input

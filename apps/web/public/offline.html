@@ -41,7 +41,8 @@
       }
       h1 { margin: 0 0 8px; font-size: 18px; }
       p { margin: 0 0 18px; font-size: 13.5px; line-height: 1.5; color: #94a3b8; }
-      button {
+      .retry-btn {
+        display: block;
         width: 100%;
         padding: 11px 16px;
         border: none;
@@ -50,8 +51,11 @@
         color: #ffffff;
         font-size: 14px;
         font-weight: 600;
+        text-decoration: none;
         cursor: pointer;
       }
+      .retry-btn:hover { background: #1d4ed8; }
+      .retry-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
     </style>
   </head>
   <body>
@@ -62,7 +66,7 @@
         Grantbound Workforce enforces fail-closed authorization and never approves guarded actions offline.
         Reconnect to your VPC, VPN, or Tailnet to resume.
       </p>
-      <button onclick="window.location.reload()">Retry Connection</button>
+      <a class="retry-btn" href="/">Retry Connection</a>
     </div>
   </body>
 </html>

@@ -359,7 +359,8 @@ export interface WorkforceEvent {
     | 'audit_logged'
     | 'agui_event'
     | 'user_revoked'
-    | 'group_updated';
+    | 'group_updated'
+    | 'org_resumed';
   payload: Record<string, unknown>;
   at: string;
 }

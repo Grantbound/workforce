@@ -1,37 +1,47 @@
+{{- if .Values.serviceAccount.create }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: grantbound-control-plane
+  name: {{ include "grantbound.serviceAccountName" . }}
   labels:
-    app.kubernetes.io/name: grantbound-workforce
-automountServiceAccountToken: false
+    {{- include "grantbound.labels" . | nindent 4 }}
+automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default false }}
+{{- end }}
+{{- if or .Values.pdb.enabled (gt (int .Values.replicaCount) 1) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: grantbound-control-plane-pdb
+  labels:
+    {{- include "grantbound.labels" . | nindent 4 }}
 spec:
-  minAvailable: 1
+  minAvailable: {{ .Values.pdb.minAvailable | default 1 }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: grantbound-workforce
+      app.kubernetes.io/name: {{ include "grantbound.name" . }}
       grantbound.workforce/plane: control-plane
+{{- end }}
+{{- if .Values.autoscaling.enabled }}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: grantbound-control-plane-hpa
+  labels:
+    {{- include "grantbound.labels" . | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
     name: grantbound-control-plane
-  minReplicas: {{ .Values.replicaCount }}
-  maxReplicas: 10
+  minReplicas: {{ .Values.autoscaling.minReplicas | default 2 }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas | default 10 }}
   metrics:
     - type: Resource
       resource:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: 70
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage | default 70 }}
+{{- end }}

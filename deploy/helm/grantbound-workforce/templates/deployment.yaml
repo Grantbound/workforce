@@ -3,28 +3,35 @@ kind: Deployment
 metadata:
   name: grantbound-control-plane
   labels:
-    app.kubernetes.io/name: grantbound-workforce
+    {{- include "grantbound.labels" . | nindent 4 }}
     grantbound.workforce/plane: control-plane
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  {{- if and .Values.persistence.enabled (eq (int .Values.replicaCount) 1) (not .Values.autoscaling.enabled) }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: grantbound-workforce
+      app.kubernetes.io/name: {{ include "grantbound.name" . }}
       grantbound.workforce/plane: control-plane
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: grantbound-workforce
+        {{- include "grantbound.labels" . | nindent 8 }}
         grantbound.workforce/plane: control-plane
     spec:
-      serviceAccountName: {{ .Values.serviceAccount.name | default "grantbound-control-plane" }}
+      serviceAccountName: {{ include "grantbound.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default false }}
       containers:
         - name: control-plane
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
-            - containerPort: {{ .Values.service.port }}
+            - name: http
+              containerPort: {{ .Values.service.port }}
           securityContext:
             runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
             runAsUser: {{ .Values.securityContext.runAsUser }}
@@ -49,11 +56,34 @@ spec:
               value: {{ .Values.service.port | quote }}
             - name: GRANTBOUND_DATA_DIR
               value: "/data"
+            {{- if .Values.publicUrl }}
+            - name: GRANTBOUND_PUBLIC_URL
+              value: {{ .Values.publicUrl | quote }}
+            {{- end }}
+            - name: GRANTBOUND_SANDBOX_RUNTIME_CLASS
+              value: {{ .Values.sandbox.runtimeClassName | default "gvisor" | quote }}
+            {{- if .Values.kms.provider }}
+            - name: GRANTBOUND_KMS_PROVIDER
+              value: {{ .Values.kms.provider | quote }}
+            {{- end }}
+            {{- if .Values.kms.keyArn }}
+            - name: GRANTBOUND_KMS_KEY_ARN
+              value: {{ .Values.kms.keyArn | quote }}
+            {{- end }}
+            {{- if .Values.byom.provider }}
+            - name: GRANTBOUND_BYOM_PROVIDER
+              value: {{ .Values.byom.provider | quote }}
+            {{- end }}
+            {{- if .Values.byom.vpcEndpointUrl }}
+            - name: GRANTBOUND_BYOM_VPC_URL
+              value: {{ .Values.byom.vpcEndpointUrl | quote }}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.database.existingSecret }}
                   key: {{ .Values.database.urlKey }}
+                  optional: true
             - name: GRANTBOUND_MASTER_KEY
               valueFrom:
                 secretKeyRef:
@@ -73,11 +103,25 @@ spec:
           readinessProbe:
             httpGet:
               path: /api/v1/health
-              port: {{ .Values.service.port }}
+              port: http
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
       volumes:
         - name: control-plane-data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default "grantbound-control-plane-data" }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
         - name: tmp
           emptyDir: {}

@@ -3,15 +3,15 @@ kind: Service
 metadata:
   name: grantbound-control-plane
   labels:
-    app.kubernetes.io/name: grantbound-workforce
+    {{- include "grantbound.labels" . | nindent 4 }}
     grantbound.workforce/plane: control-plane
 spec:
   type: {{ .Values.service.type }}
   selector:
-    app.kubernetes.io/name: grantbound-workforce
+    app.kubernetes.io/name: {{ include "grantbound.name" . }}
     grantbound.workforce/plane: control-plane
   ports:
     - name: http
       port: {{ .Values.service.port }}
-      targetPort: {{ .Values.service.port }}
+      targetPort: http
       protocol: TCP

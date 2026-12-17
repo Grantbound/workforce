@@ -4,7 +4,7 @@ import {
   type EgressPolicyConfig,
 } from '@grantbound/workforce-computer-agent';
 
-export type SandboxDriverKind = 'firecracker-kata' | 'gvisor-docker' | 'apple-virt-arm64' | 'in-process-sim';
+export type SandboxDriverKind = 'firecracker-kata' | 'gvisor-docker' | 'apple-virt-arm64' | 'subprocess-jail' | 'in-process-sim';
 
 export interface BotComputerRecord {
   computerId: string;
@@ -12,7 +12,7 @@ export interface BotComputerRecord {
   botId: string;
   scopeKey: string;
   driver: SandboxDriverKind;
-  isolationMode: 'hardware' | 'simulated';
+  isolationMode: 'hardware' | 'subprocess' | 'simulated';
   status: 'running' | 'suspended' | 'stopped';
   egressPolicy: EgressPolicyConfig;
   controlledByUserId?: string;
@@ -33,20 +33,22 @@ export function deriveComputerToken(masterKey: string, orgId: string, botId: str
 
 /**
  * Per-Bot Isolated Computer Supervisor.
- * Supports Firecracker/Kata, gVisor, Apple Virtualization (16GB Mac mini M4), and in-process sim.
+ * Supports Firecracker/Kata, gVisor, Apple Virtualization (16GB Mac mini M4), scrubbed-env subprocesses, and in-process sim.
  * Enforces:
  * - Separate computer per (orgId, botId, scopeKey) — solving shared-computer login leakage
- * - Automatic idle suspension (default 10 minutes) for low-RAM single-node Mac mini M4 servers
+ * - Automatic idle suspension (default 10 minutes) & stopped-entry eviction for low-RAM servers
  * - Single-holder "Take Control" lock (`computer.control_taken` / `computer.control_released`)
  */
 export class ComputerSupervisor {
   private readonly masterKey: string;
   private readonly driver: SandboxDriverKind;
+  private readonly enableLiveFetch: boolean;
   private readonly computers = new Map<string, { record: BotComputerRecord; runtime: ComputerAgentRuntime }>();
 
-  constructor(options: { masterKey: string; driver?: SandboxDriverKind }) {
+  constructor(options: { masterKey: string; driver?: SandboxDriverKind; enableLiveFetch?: boolean }) {
     this.masterKey = options.masterKey;
     this.driver = options.driver ?? 'in-process-sim';
+    this.enableLiveFetch = Boolean(options.enableLiveFetch);
   }
 
   private key(orgId: string, botId: string, scopeKey: string): string {
@@ -62,6 +64,7 @@ export class ComputerSupervisor {
     botId: string;
     scopeKey: string;
     egressPolicy: EgressPolicyConfig;
+    sandboxDir?: string;
   }): BotComputerRecord {
     const k = this.key(params.orgId, params.botId, params.scopeKey);
     const existing = this.computers.get(k);
@@ -76,19 +79,24 @@ export class ComputerSupervisor {
     }
 
     const now = new Date().toISOString();
+    const useSubprocess = this.driver === 'subprocess-jail' && Boolean(params.sandboxDir);
     const record: BotComputerRecord = {
       computerId: `vm_${params.botId}_${params.scopeKey}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
       orgId: params.orgId,
       botId: params.botId,
       scopeKey: params.scopeKey,
       driver: this.driver,
-      isolationMode: 'simulated',
+      isolationMode: useSubprocess ? 'subprocess' : 'simulated',
       status: 'running',
       egressPolicy: params.egressPolicy,
       lastActivityAt: now,
       createdAt: now,
     };
-    const runtime = new ComputerAgentRuntime(token, params.egressPolicy);
+    const runtime = new ComputerAgentRuntime(token, params.egressPolicy, {
+      executionMode: useSubprocess ? 'subprocess' : 'simulated',
+      sandboxDir: params.sandboxDir,
+      enableLiveFetch: this.enableLiveFetch,
+    });
     this.computers.set(k, { record, runtime });
     return record;
   }
@@ -181,6 +189,17 @@ export class ComputerSupervisor {
     return stopped;
   }
 
+  removeAllForBot(orgId: string, botId: string): number {
+    let removed = 0;
+    for (const [k, entry] of [...this.computers.entries()]) {
+      if (entry.record.orgId === orgId && entry.record.botId === botId) {
+        this.computers.delete(k);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
   stopAllForScope(orgId: string, scopeKey: string): string[] {
     const stopped: string[] = [];
     for (const entry of this.computers.values()) {
@@ -194,18 +213,21 @@ export class ComputerSupervisor {
   }
 
   /**
-   * Auto-suspends idle computers (crucial for 16GB Mac mini M4 unified memory budget).
+   * Auto-suspends idle computers and evicts long-stopped entries to keep memory bounded.
    */
   cullIdle(maxIdleMs = 10 * 60_000, now = new Date()): string[] {
     const suspended: string[] = [];
     const nowMs = now.getTime();
-    for (const entry of this.computers.values()) {
+    const evictStoppedMs = Math.max(maxIdleMs * 6, 60 * 60_000);
+    for (const [k, entry] of [...this.computers.entries()]) {
+      const idleMs = nowMs - new Date(entry.record.lastActivityAt).getTime();
       if (entry.record.status === 'running' && !entry.record.controlledByUserId) {
-        const idleMs = nowMs - new Date(entry.record.lastActivityAt).getTime();
         if (idleMs >= maxIdleMs) {
           entry.record.status = 'suspended';
           suspended.push(entry.record.computerId);
         }
+      } else if (entry.record.status === 'stopped' && idleMs >= evictStoppedMs) {
+        this.computers.delete(k);
       }
     }
     return suspended;

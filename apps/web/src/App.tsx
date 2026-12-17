@@ -1,10 +1,10 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './styles.css';
 import { MarkdownText } from './MarkdownText';
 import { ModelProviderForm, SetupWizard, type ProviderDraft } from './SetupWizard';
 import { usePwa } from './usePwa';
-import { AuditAndSpendView } from './components/AuditAndSpendView';
-import { TeamsAndAccessView, type GroupView, type RoleDefinitionView } from './components/TeamsAndAccessView';
+import { ChatComposer } from './components/ChatComposer';
+import type { GroupView, RoleDefinitionView } from './components/TeamsAndAccessView';
 import {
   cleanDirectChannelName,
   formatApprovalFields,
@@ -14,10 +14,19 @@ import {
   formatModelLocation,
   formatNetworkEventKind,
   formatPolicyMode,
+  formatRoleLabel,
   formatSecretLabel,
   formatWebAccess,
   getCapabilityMeta,
+  getPrimaryRole,
 } from './friendly';
+
+const AuditAndSpendView = lazy(() =>
+  import('./components/AuditAndSpendView').then((m) => ({ default: m.AuditAndSpendView })),
+);
+const TeamsAndAccessView = lazy(() =>
+  import('./components/TeamsAndAccessView').then((m) => ({ default: m.TeamsAndAccessView })),
+);
 
 interface User {
   id: string;
@@ -145,11 +154,17 @@ interface Routine {
   ownerUserId?: string;
   triggerKind: string;
   intervalMs?: number;
+  cronExpression?: string;
+  timezone?: string;
+  webhookSecret?: string;
   prompt: string;
   enabled: boolean;
   maxDailyUsd: number;
   lastRunAt?: string;
   nextRunAt?: string;
+  lastStatus?: string;
+  lastError?: string;
+  runCount?: number;
 }
 interface Checkpoint {
   id: string;
@@ -300,8 +315,10 @@ interface MessagingBridgeSnapshot {
 
 interface WorkspaceState {
   orgId: string;
+  orgFrozen?: boolean;
   activeUser?: User;
   permissions?: {
+    isOwner?: boolean;
     isAdmin: boolean;
     isSecurityAdmin: boolean;
     canReadOrgAudit: boolean;
@@ -331,6 +348,7 @@ interface WorkspaceState {
   dlpStats: { totalRedactions: number; rulesCount: number };
   usage: Record<string, UsageRec>;
   pushSubscribersCount: number;
+  userPushSubscribed?: boolean;
   activeRuns?: ActiveRunState[];
   bridges?: MessagingBridgeSnapshot[];
 }
@@ -345,6 +363,8 @@ const ALL_COWORKER_CAPABILITIES = [
   'computer_shell',
   'connector_search_tools',
   'connector_invoke',
+  'bot_handoff',
+  'human_ask',
 ];
 
 const BOT_ACCENTS = ['#4f46e5', '#059669', '#0284c7', '#7c3aed', '#d97706', '#e11d48', '#0d9488'];
@@ -362,7 +382,9 @@ function getBotAccent(slug: string): string {
 }
 
 function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
+  // Strip parenthetical labels like "Alice Chen (Admin)" -> "Alice Chen" -> "AC"
+  const cleaned = name.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
   if (parts.length === 0) return '?';
   if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
   return `${parts[0]![0] ?? ''}${parts[parts.length - 1]![0] ?? ''}`.toUpperCase();
@@ -433,8 +455,10 @@ function BotAvatar(props: { slug: string; name?: string; size?: 'sm' | 'md'; pul
 
 type NavTab = 'workspace' | 'approvals' | 'apps' | 'automations' | 'activity' | 'settings';
 type SettingsSubTab = 'preferences' | 'team' | 'workspace';
+type ThemeMode = 'system' | 'light' | 'dark';
 
 const PREF_SHOW_COMPUTER_KEY = 'gb_show_computer_default';
+const PREF_THEME_KEY = 'gb_theme_mode';
 
 function readInitialTab(): NavTab {
   if (typeof window === 'undefined') return 'workspace';
@@ -456,6 +480,16 @@ function readComputerDefaultPref(): boolean {
   } catch {
     return false;
   }
+}
+
+function readThemePref(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(PREF_THEME_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'system';
 }
 
 function ApprovalCard(props: {
@@ -522,9 +556,9 @@ function ApprovalCard(props: {
           style={{
             padding: '9px 12px',
             borderRadius: 8,
-            background: '#fffbeb',
-            border: '1px solid #fde68a',
-            color: '#92400e',
+            background: 'var(--accent-amber-bg)',
+            border: '1px solid var(--accent-amber-border)',
+            color: 'var(--accent-amber)',
             fontSize: 12.5,
             fontWeight: 600,
           }}
@@ -555,10 +589,15 @@ export function App() {
   const [sendingChannels, setSendingChannels] = useState<Record<string, boolean>>({});
   const activeChannelIdRef = useRef<string>('');
   const userIdRef = useRef<string>('');
-  const [draft, setDraft] = useState('');
+  // Tracks channels currently receiving a direct POST /agui SSE stream so global EventSource doesn't double-append text
+  const activePostStreamsRef = useRef<Set<string>>(new Set());
+  const messageFeedEndRef = useRef<HTMLDivElement | null>(null);
+  const prefDirtyRef = useRef<boolean>(false);
+
   const [tab, setTab] = useState<NavTab>(() => readInitialTab());
   const [settingsTab, setSettingsTab] = useState<SettingsSubTab>('preferences');
   const [computerTab, setComputerTab] = useState<'screen' | 'terminal' | 'network'>('screen');
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readThemePref());
   const [showComputerDefault, setShowComputerDefault] = useState<boolean>(() => readComputerDefaultPref());
   const [showComputerPane, setShowComputerPane] = useState<boolean>(() => readComputerDefaultPref());
   const [mobilePane, setMobilePane] = useState<'chat' | 'computer'>('chat');
@@ -577,9 +616,32 @@ export function App() {
     userIdRef.current = userId;
   }, [userId]);
 
+  // Apply Light / Dark / System theme to documentElement
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = () => {
+      const effective = themeMode === 'system' ? (mq.matches ? 'dark' : 'light') : themeMode;
+      document.documentElement.dataset.theme = effective;
+    };
+    apply();
+    mq.addEventListener('change', apply);
+    return () => mq.removeEventListener('change', apply);
+  }, [themeMode]);
+
+  function updateThemeMode(next: ThemeMode) {
+    setThemeMode(next);
+    try {
+      localStorage.setItem(PREF_THEME_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   // Creation Modals
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [newBotName, setNewBotName] = useState('');
+  const [newBotKind, setNewBotKind] = useState<'personal' | 'specialist'>('specialist');
   const [newBotPrompt, setNewBotPrompt] = useState(
     'You are a helpful AI coworker that asks for approval before sensitive actions.',
   );
@@ -624,6 +686,9 @@ export function App() {
 
   const [backupOpen, setBackupOpen] = useState(false);
   const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restorePassphrase, setRestorePassphrase] = useState('');
+  const [restorePayload, setRestorePayload] = useState('');
 
   const [createUserOpen, setCreateUserOpen] = useState(false);
   const [newUserName, setNewUserName] = useState('');
@@ -659,14 +724,25 @@ export function App() {
   const [mcpGrantAll, setMcpGrantAll] = useState(true);
 
   const [addRoutineOpen, setAddRoutineOpen] = useState(false);
+  const [editingRoutineId, setEditingRoutineId] = useState<string | null>(null);
   const [routineName, setRoutineName] = useState('');
   const [routineBotId, setRoutineBotId] = useState('');
   const [routineChannelId, setRoutineChannelId] = useState('');
+  const [routineTriggerKind, setRoutineTriggerKind] = useState<'interval' | 'cron' | 'webhook'>('interval');
   const [routineIntervalMin, setRoutineIntervalMin] = useState('60');
+  const [routineCron, setRoutineCron] = useState('0 9 * * 1-5');
+  const [routineTimezone, setRoutineTimezone] = useState(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch {
+      return 'UTC';
+    }
+  });
   const [routinePrompt, setRoutinePrompt] = useState('');
   const [routineBudget, setRoutineBudget] = useState('2.00');
 
   const [addBridgeOpen, setAddBridgeOpen] = useState(false);
+  const [editingBridgeId, setEditingBridgeId] = useState<string | null>(null);
   const [bridgeProvider, setBridgeProvider] = useState<'slack' | 'teams'>('slack');
   const [bridgeBotId, setBridgeBotId] = useState('');
   const [bridgeName, setBridgeName] = useState('');
@@ -685,6 +761,8 @@ export function App() {
 
   // Activity & Safety filters & Simulator
   const [policySearch, setPolicySearch] = useState('');
+  const [showAllMatrix, setShowAllMatrix] = useState(false);
+  const [showAllRecentAudit, setShowAllRecentAudit] = useState(false);
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [automaticOnly, setAutomaticOnly] = useState(false);
   const [simBotId, setSimBotId] = useState('');
@@ -693,17 +771,53 @@ export function App() {
   const [simGuardrail, setSimGuardrail] = useState(true);
   const [simResult, setSimResult] = useState<PolicySimulation | null>(null);
 
-  function notify(text: string) {
+  // Global Escape key closes any open modal or mobile drawer
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (installModalOpen) setInstallModalOpen(false);
+      else if (createBotOpen) setCreateBotOpen(false);
+      else if (channelModalMode !== null) setChannelModalMode(null);
+      else if (editBotId) setEditBotId(null);
+      else if (addIdpOpen) setAddIdpOpen(false);
+      else if (backupOpen) setBackupOpen(false);
+      else if (restoreOpen) setRestoreOpen(false);
+      else if (createUserOpen) setCreateUserOpen(false);
+      else if (addModelOpen) setAddModelOpen(false);
+      else if (addMcpOpen) setAddMcpOpen(false);
+      else if (addRoutineOpen) setAddRoutineOpen(false);
+      else if (addBridgeOpen) setAddBridgeOpen(false);
+      else if (drawerOpen) setDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    installModalOpen,
+    createBotOpen,
+    channelModalMode,
+    editBotId,
+    addIdpOpen,
+    backupOpen,
+    restoreOpen,
+    createUserOpen,
+    addModelOpen,
+    addMcpOpen,
+    addRoutineOpen,
+    addBridgeOpen,
+    drawerOpen,
+  ]);
+
+  const notify = useCallback((text: string) => {
     setToast(text);
-    setTimeout(() => setToast((cur) => (cur === text ? null : cur)), 3800);
-  }
+    setTimeout(() => setToast((cur) => (cur === text ? null : cur)), 4200);
+  }, []);
 
   function selectTab(next: NavTab) {
     setTab(next);
     setDrawerOpen(false);
   }
 
-  async function selectCoworker(bot: Bot) {
+  async function selectCoworker(bot: Bot, allowCreateDirect = true) {
     if (!state) return;
     const direct = state.channels.find(
       (c) => c.kind !== 'group_multi_bot' && c.botIds.includes(bot.id) && c.memberUserIds.includes(userId),
@@ -713,6 +827,18 @@ export function App() {
       setTab('workspace');
       setMobilePane('chat');
       setDrawerOpen(false);
+      return;
+    }
+    if (!allowCreateDirect) {
+      const fallback = state.channels.find((c) => c.botIds.includes(bot.id));
+      if (fallback) {
+        setActiveChannelId(fallback.id);
+        setTab('workspace');
+        setMobilePane('chat');
+        setDrawerOpen(false);
+      } else {
+        notify('Read-only roles cannot start new direct chats.');
+      }
       return;
     }
     // Lazily create a private 1-on-1 direct channel for this user with a shared coworker
@@ -782,6 +908,13 @@ export function App() {
       setAuthIdpProviders(data.idpProviders ?? []);
       if (data.authenticated && data.user) {
         setUserId(data.user.id);
+        // Auditors land directly on Activity & Safety unless a specific tab query param was requested
+        if (
+          !new URLSearchParams(window.location.search).get('tab') &&
+          getPrimaryRole(data.user.roles) === 'auditor'
+        ) {
+          setTab('activity');
+        }
         await refreshState(data.user.id);
       } else {
         setState(null);
@@ -818,7 +951,8 @@ export function App() {
       setMessagesByChannel({});
       setLiveRunsByChannel({});
       setSettingsTab('preferences');
-      setTab('workspace');
+      prefDirtyRef.current = false;
+      setTab(getPrimaryRole(data.user.roles) === 'auditor' ? 'activity' : 'workspace');
       await refreshState(data.user.id);
       notify(`Signed in as ${data.user.displayName}.`);
     } finally {
@@ -843,6 +977,7 @@ export function App() {
       setDrawerOpen(false);
       setLoginPassword('');
       setLoginError(null);
+      prefDirtyRef.current = false;
     } finally {
       setBusy(false);
     }
@@ -909,8 +1044,10 @@ export function App() {
       }
       if (data.activeUser) {
         if (data.activeUser.id !== uid) setUserId(data.activeUser.id);
-        setPrefName(data.activeUser.displayName);
-        setPrefEmail(data.activeUser.email);
+        if (!prefDirtyRef.current) {
+          setPrefName(data.activeUser.displayName);
+          setPrefEmail(data.activeUser.email);
+        }
       }
       if (data.bots.length > 0) {
         setSimBotId((prev) => (prev && data.bots.some((b) => b.id === prev) ? prev : data.bots[0]!.id));
@@ -945,6 +1082,9 @@ export function App() {
         setTab('workspace');
         setDrawerOpen(false);
         notify('Setup Architect is ready — describe what coworkers or channels you need.');
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(err.detail ?? 'Could not launch Setup Architect.');
       }
     } finally {
       setBusy(false);
@@ -974,6 +1114,9 @@ export function App() {
         setModelDraft((prev) => ({ ...prev, apiKey: '' }));
         await refreshState(userId);
         notify(`Saved AI model "${modelDraft.model}" and set as active.`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not save AI model: ${err.detail ?? 'Request failed'}`);
       }
     } finally {
       setBusy(false);
@@ -981,15 +1124,26 @@ export function App() {
   }
 
   async function setDefaultModel(ep: ModelEndpoint) {
-    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(ep.id)}/default`, { method: 'POST' });
-    await refreshState(userId);
-    notify(`Now using ${ep.label} (${ep.model}) as the active AI model.`);
+    const res = await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(ep.id)}/default`, { method: 'POST' });
+    if (res.ok) {
+      await refreshState(userId);
+      notify(`Now using ${ep.label} (${ep.model}) as the active AI model.`);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not switch default model: ${err.detail ?? 'Permission denied'}`);
+    }
   }
 
   async function deleteModel(ep: ModelEndpoint) {
-    await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(ep.id)}`, { method: 'DELETE' });
-    await refreshState(userId);
-    notify(`Removed ${ep.label}.`);
+    if (!window.confirm(`Remove AI model "${ep.label}" (${ep.model})?`)) return;
+    const res = await fetch(`/api/v1/orgs/default/models/${encodeURIComponent(ep.id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      await refreshState(userId);
+      notify(`Removed ${ep.label}.`);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not remove model: ${err.detail ?? 'Permission denied'}`);
+    }
   }
 
   async function handleCreateBot(e: React.FormEvent) {
@@ -1001,12 +1155,15 @@ export function App() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const isAdminActor = Boolean(
+        state?.permissions?.isAdmin ?? (state?.activeUser?.roles.includes('admin') || state?.activeUser?.roles.includes('owner')),
+      );
       const res = await fetch('/api/v1/orgs/default/bots', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: newBotName.trim(),
-          kind: 'specialist',
+          kind: isAdminActor ? newBotKind : 'personal',
           ownerUserId: userId,
           rolePrompt: newBotPrompt.trim(),
           egressPolicy: newBotEgress,
@@ -1025,6 +1182,9 @@ export function App() {
           setTab('workspace');
         }
         notify(`Created coworker "${data.bot.name}".`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not create coworker: ${err.detail ?? 'Permission denied'}`);
       }
     } finally {
       setBusy(false);
@@ -1243,12 +1403,17 @@ export function App() {
 
   async function handleRevokeBotShare(botId: string, shareId: string) {
     if (!userId) return;
-    await fetch(
+    const res = await fetch(
       `/api/v1/orgs/default/bots/${encodeURIComponent(botId)}/shares/${encodeURIComponent(shareId)}?actorUserId=${encodeURIComponent(userId)}`,
       { method: 'DELETE' },
     );
-    await refreshState(userId);
-    notify('Revoked coworker sharing access.');
+    if (res.ok) {
+      await refreshState(userId);
+      notify('Revoked coworker sharing access.');
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not revoke access: ${err.detail ?? 'Permission denied'}`);
+    }
   }
 
   async function handleDeleteBot(bot: Bot) {
@@ -1349,6 +1514,44 @@ export function App() {
     }
   }
 
+  async function handleRestoreBackup(e: React.FormEvent) {
+    e.preventDefault();
+    if (!restorePayload.trim() || restorePassphrase.trim().length < 8) {
+      notify('Select an encrypted backup file and enter your passphrase (8+ characters).');
+      return;
+    }
+    if (!window.confirm('Restore workspace from this encrypted backup? Current workspace records will be overwritten.')) {
+      return;
+    }
+    setBusy(true);
+    try {
+      let parsedBackup: unknown;
+      try {
+        parsedBackup = JSON.parse(restorePayload);
+      } catch {
+        notify('Invalid backup JSON file.');
+        return;
+      }
+      const res = await fetch('/api/v1/orgs/default/backup/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backup: parsedBackup, passphrase: restorePassphrase.trim() }),
+      });
+      if (res.ok) {
+        setRestoreOpen(false);
+        setRestorePassphrase('');
+        setRestorePayload('');
+        await refreshState(userId);
+        notify('Restored workspace from encrypted backup.');
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not restore backup: ${err.detail ?? 'Invalid passphrase or corrupted file'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleCreateUser(e: React.FormEvent) {
     e.preventDefault();
     if (!newUserName.trim() || !newUserEmail.trim()) return;
@@ -1395,6 +1598,7 @@ export function App() {
         body: JSON.stringify(patch),
       });
       if (res.ok) {
+        if (targetId === userId) prefDirtyRef.current = false;
         await refreshState(userId);
         notify(successMsg);
       } else {
@@ -1424,19 +1628,27 @@ export function App() {
     setBusy(true);
     try {
       if (c.userConnected) {
-        await fetch('/api/v1/orgs/default/connectors/disconnect', {
+        const res = await fetch('/api/v1/orgs/default/connectors/disconnect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ userId, connectorId: c.id }),
         });
-        notify(`Disconnected ${c.name}.`);
+        if (res.ok) notify(`Disconnected ${c.name}.`);
+        else {
+          const err = (await res.json().catch(() => ({}))) as { detail?: string };
+          notify(err.detail ?? `Could not disconnect ${c.name}.`);
+        }
       } else {
-        await fetch('/api/v1/orgs/default/connectors/connect', {
+        const res = await fetch('/api/v1/orgs/default/connectors/connect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ userId, connectorId: c.id, grantAllBots: true }),
         });
-        notify(`Connected ${c.name}.`);
+        if (res.ok) notify(`Connected ${c.name}.`);
+        else {
+          const err = (await res.json().catch(() => ({}))) as { detail?: string };
+          notify(err.detail ?? `Could not connect ${c.name}.`);
+        }
       }
       await refreshState(userId);
     } finally {
@@ -1455,6 +1667,23 @@ export function App() {
       notify(err.detail ?? 'Could not update connector access.');
     }
     await refreshState(userId);
+  }
+
+  async function requestConnectorAccess(botId: string, connectorId: string, connectorName: string) {
+    const reason = window.prompt(`Why do you need ${connectorName} access for this coworker?`, `Needed for daily workflow with ${connectorName}`);
+    if (reason === null) return;
+    const res = await fetch('/api/v1/orgs/default/connectors/access-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, botId, connectorId, reason: reason.trim() || `Access requested for ${connectorName}` }),
+    });
+    if (res.ok) {
+      notify(`Submitted access request for ${connectorName}.`);
+      await refreshState(userId);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(err.detail ?? 'Could not submit access request.');
+    }
   }
 
   async function handleAddMcp(e: React.FormEvent) {
@@ -1487,78 +1716,176 @@ export function App() {
             body: JSON.stringify({ userId, connectorId: `mcp:${slugId}`, grantAllBots: mcpGrantAll }),
           });
         }
+        const savedName = mcpName.trim();
         setAddMcpOpen(false);
         setMcpName('');
         setMcpUrl('');
         setMcpApiKey('');
         await refreshState(userId);
-        notify(`Connected MCP server "${mcpName.trim()}".`);
+        notify(`Connected MCP server "${savedName}".`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not connect MCP server: ${err.detail ?? 'Invalid URL or permission denied'}`);
       }
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleCreateRoutine(e: React.FormEvent) {
+  function openNewRoutineModal() {
+    setEditingRoutineId(null);
+    setRoutineName('');
+    setRoutineTriggerKind('interval');
+    setRoutineIntervalMin('60');
+    setRoutineCron('0 9 * * 1-5');
+    setRoutinePrompt('');
+    setRoutineBudget('2.00');
+    setAddRoutineOpen(true);
+  }
+
+  function openEditRoutineModal(r: Routine) {
+    setEditingRoutineId(r.id);
+    setRoutineName(r.name);
+    setRoutineBotId(r.botId);
+    setRoutineChannelId(r.channelId);
+    setRoutineTriggerKind(
+      r.triggerKind === 'cron' ? 'cron' : r.triggerKind === 'webhook' ? 'webhook' : 'interval',
+    );
+    setRoutineIntervalMin(String(Math.max(1, Math.round((r.intervalMs ?? 3_600_000) / 60_000))));
+    setRoutineCron(r.cronExpression ?? '0 9 * * 1-5');
+    setRoutineTimezone(r.timezone ?? 'UTC');
+    setRoutinePrompt(r.prompt);
+    setRoutineBudget(String(r.maxDailyUsd));
+    setAddRoutineOpen(true);
+  }
+
+  async function handleSaveRoutine(e: React.FormEvent) {
     e.preventDefault();
     if (!routineName.trim() || !routineBotId || !routineChannelId || !routinePrompt.trim() || !userId) return;
     setBusy(true);
     try {
       const intervalMs = Math.max(1, Number(routineIntervalMin) || 60) * 60_000;
       const maxDailyUsd = Math.max(0.5, Number(routineBudget) || 2.0);
-      const res = await fetch('/api/v1/orgs/default/routines', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: routineName.trim(),
-          botId: routineBotId,
-          channelId: routineChannelId,
-          ownerUserId: userId,
-          triggerKind: 'interval',
-          intervalMs,
-          prompt: routinePrompt.trim(),
-          maxDailyUsd,
-        }),
-      });
+      const payload = {
+        name: routineName.trim(),
+        botId: routineBotId,
+        channelId: routineChannelId,
+        ownerUserId: userId,
+        triggerKind: routineTriggerKind,
+        intervalMs: routineTriggerKind === 'interval' ? intervalMs : undefined,
+        cronExpression: routineTriggerKind === 'cron' ? routineCron.trim() : undefined,
+        timezone: routineTriggerKind === 'cron' ? routineTimezone.trim() || 'UTC' : undefined,
+        prompt: routinePrompt.trim(),
+        maxDailyUsd,
+      };
+      const res = editingRoutineId
+        ? await fetch(`/api/v1/orgs/default/routines/${encodeURIComponent(editingRoutineId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+        : await fetch('/api/v1/orgs/default/routines', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
       if (res.ok) {
+        const savedName = routineName.trim();
         setAddRoutineOpen(false);
+        setEditingRoutineId(null);
         setRoutineName('');
         setRoutinePrompt('');
         await refreshState(userId);
-        notify(`Created automation "${routineName.trim()}".`);
+        notify(editingRoutineId ? `Updated automation "${savedName}".` : `Created automation "${savedName}".`);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
+        notify(`Could not save automation: ${err.detail ?? 'Invalid schedule or permission denied'}`);
       }
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleCreateBridge(e: React.FormEvent) {
+  async function handleDeleteRoutine(r: Routine) {
+    if (!window.confirm(`Delete automation "${r.name}"?`)) return;
+    const res = await fetch(`/api/v1/orgs/default/routines/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      await refreshState(userId);
+      notify(`Deleted automation "${r.name}".`);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not delete automation: ${err.detail ?? 'Permission denied'}`);
+    }
+  }
+
+  function openNewBridgeModal(defaultBotId?: string) {
+    setEditingBridgeId(null);
+    setBridgeProvider('slack');
+    setBridgeMode('socket_mode');
+    if (defaultBotId) setBridgeBotId(defaultBotId);
+    setBridgeName('');
+    setBridgeBotToken('');
+    setBridgeAppToken('');
+    setBridgeSigningSecret('');
+    setBridgeAppId('');
+    setBridgeTenantId('');
+    setBridgeAllowlist('');
+    setBridgeExternalPolicy('deny');
+    setAddBridgeOpen(true);
+  }
+
+  function openEditBridgeModal(b: MessagingBridgeSnapshot) {
+    setEditingBridgeId(b.id);
+    setBridgeProvider(b.provider);
+    setBridgeMode(b.mode);
+    setBridgeBotId(b.botId);
+    setBridgeName(b.name);
+    setBridgeBotToken('');
+    setBridgeAppToken('');
+    setBridgeSigningSecret('');
+    setBridgeAppId(b.appId ?? '');
+    setBridgeTenantId(b.tenantId ?? '');
+    setBridgeAllowlist((b.externalChannelAllowlist ?? []).join(', '));
+    setBridgeExternalPolicy(b.externalSenderPolicy);
+    setAddBridgeOpen(true);
+  }
+
+  async function handleSaveBridge(e: React.FormEvent) {
     e.preventDefault();
     if (!bridgeBotId) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/bridges', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: bridgeProvider,
-          botId: bridgeBotId,
-          name: bridgeName.trim() || undefined,
-          mode: bridgeProvider === 'teams' ? 'bot_framework' : bridgeMode,
-          externalSenderPolicy: bridgeExternalPolicy,
-          externalChannelAllowlist: bridgeAllowlist
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-          appId: bridgeAppId.trim() || undefined,
-          tenantId: bridgeTenantId.trim() || undefined,
-          botToken: bridgeBotToken.trim() || undefined,
-          appToken: bridgeAppToken.trim() || undefined,
-          signingSecret: bridgeSigningSecret.trim() || undefined,
-        }),
-      });
+      const allowlist = bridgeAllowlist
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const bodyPayload = {
+        provider: bridgeProvider,
+        botId: bridgeBotId,
+        name: bridgeName.trim() || undefined,
+        mode: bridgeProvider === 'teams' ? 'bot_framework' : bridgeMode,
+        externalSenderPolicy: bridgeExternalPolicy,
+        externalChannelAllowlist: allowlist,
+        appId: bridgeAppId.trim() || undefined,
+        tenantId: bridgeTenantId.trim() || undefined,
+        botToken: bridgeBotToken.trim() || undefined,
+        appToken: bridgeAppToken.trim() || undefined,
+        signingSecret: bridgeSigningSecret.trim() || undefined,
+      };
+      const res = editingBridgeId
+        ? await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(editingBridgeId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyPayload),
+          })
+        : await fetch('/api/v1/orgs/default/bridges', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyPayload),
+          });
       if (res.ok) {
         setAddBridgeOpen(false);
+        setEditingBridgeId(null);
         setBridgeName('');
         setBridgeBotToken('');
         setBridgeAppToken('');
@@ -1568,9 +1895,11 @@ export function App() {
         setBridgeAllowlist('');
         await refreshState(userId);
         notify(
-          bridgeProvider === 'slack'
-            ? 'Connected coworker to Slack.'
-            : 'Connected coworker to Microsoft Teams.',
+          editingBridgeId
+            ? 'Updated messaging bridge settings.'
+            : bridgeProvider === 'slack'
+              ? 'Connected coworker to Slack.'
+              : 'Connected coworker to Microsoft Teams.',
         );
       } else {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -1581,25 +1910,80 @@ export function App() {
     }
   }
 
+  async function testBridgeConnection(b: MessagingBridgeSnapshot) {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(b.id)}/test`, { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; teamName?: string };
+      if (res.ok && data.ok) {
+        notify(`✓ ${b.name}: ${data.detail ?? 'Connected'}${data.teamName ? ` (${data.teamName})` : ''}`);
+      } else {
+        notify(`✕ ${b.name}: ${data.detail ?? 'Connection test failed'}`);
+      }
+      await refreshState(userId);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyBridgeManifest(provider: 'slack' | 'teams', botId?: string) {
+    const qs = botId ? `?botId=${encodeURIComponent(botId)}` : '';
+    const res = await fetch(`/api/v1/orgs/default/bridges/manifests/${provider}${qs}`);
+    if (!res.ok) {
+      notify(`Could not generate ${provider === 'slack' ? 'Slack' : 'Teams'} manifest.`);
+      return;
+    }
+    const data = (await res.json()) as { manifest?: string | Record<string, unknown> };
+    const text =
+      typeof data.manifest === 'string'
+        ? data.manifest
+        : JSON.stringify(data.manifest ?? data, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(
+        provider === 'slack'
+          ? 'Copied Slack App Manifest YAML — paste into api.slack.com/apps → Create from Manifest.'
+          : 'Copied Microsoft Teams App Manifest JSON — import into Teams Developer Portal.',
+      );
+    } catch {
+      notify('Manifest generated (clipboard blocked by browser permissions).');
+    }
+  }
+
   async function toggleBridge(b: MessagingBridgeSnapshot) {
-    await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(b.id)}`, {
+    const res = await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(b.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: !b.enabled }),
     });
-    notify(b.enabled ? `Paused ${b.name}.` : `Enabled ${b.name}.`);
-    await refreshState(userId);
+    if (res.ok) {
+      notify(b.enabled ? `Paused ${b.name}.` : `Enabled ${b.name}.`);
+      await refreshState(userId);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not update bridge: ${err.detail ?? 'Permission denied'}`);
+    }
   }
 
   async function deleteBridge(b: MessagingBridgeSnapshot) {
-    await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(b.id)}`, { method: 'DELETE' });
-    notify(`Removed ${b.name}.`);
-    await refreshState(userId);
+    if (!window.confirm(`Remove messaging connection "${b.name}"?`)) return;
+    const res = await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(b.id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      notify(`Removed ${b.name}.`);
+      await refreshState(userId);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not remove bridge: ${err.detail ?? 'Permission denied'}`);
+    }
   }
 
-  function applyAgUiEvent(ev: AgUiWireEvent) {
+  function applyAgUiEvent(ev: AgUiWireEvent, source: 'post' | 'sse' = 'post') {
     const cid = ev.threadId;
     if (!cid) return;
+    // Prevent doubled streaming text & redundant refreshes when a direct POST /agui stream is active for this channel
+    if (source === 'sse' && activePostStreamsRef.current.has(cid)) {
+      return;
+    }
     if (ev.type === 'RUN_STARTED') {
       setLiveRunsByChannel((prev) => ({
         ...prev,
@@ -1714,8 +2098,11 @@ export function App() {
       if (ev.type === 'RUN_ERROR' && ev.message) {
         notify(`Coworker error: ${ev.message}`);
       }
-      void refreshMessages(cid);
-      void refreshState(userIdRef.current);
+      // Only trigger refresh from SSE events (direct POST stream refreshes once cleanly after stream ends)
+      if (source === 'sse') {
+        void refreshMessages(cid);
+        void refreshState(userIdRef.current);
+      }
     }
   }
 
@@ -1738,6 +2125,14 @@ export function App() {
   useEffect(() => {
     if (authenticated && activeChannelId) void refreshMessages(activeChannelId);
   }, [authenticated, activeChannelId]);
+
+  // Smooth auto-scroll message feed when new messages or live streaming chunks arrive
+  const activeMessagesLen = activeChannelId ? (messagesByChannel[activeChannelId]?.length ?? 0) : 0;
+  const activeStreamingLen = activeChannelId ? (liveRunsByChannel[activeChannelId]?.streamingText.length ?? 0) : 0;
+  useEffect(() => {
+    if (tab !== 'workspace') return;
+    messageFeedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [tab, activeChannelId, activeMessagesLen, activeStreamingLen]);
 
   useEffect(() => {
     if (!state) return;
@@ -1771,7 +2166,7 @@ export function App() {
       try {
         const envelope = JSON.parse((raw as MessageEvent).data) as { payload?: { event?: AgUiWireEvent } };
         if (envelope.payload?.event) {
-          applyAgUiEvent(envelope.payload.event);
+          applyAgUiEvent(envelope.payload.event, 'sse');
         }
       } catch {
         // ignore malformed event
@@ -1780,7 +2175,30 @@ export function App() {
 
     const onWorkspaceEvent = (raw: Event) => {
       try {
-        const envelope = JSON.parse((raw as MessageEvent).data) as { channelId?: string; type?: string };
+        const envelope = JSON.parse((raw as MessageEvent).data) as {
+          channelId?: string;
+          type?: string;
+          payload?: { capability?: string; summary?: string };
+        };
+        if (
+          envelope.type === 'approval_required' &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted' &&
+          document.visibilityState !== 'visible'
+        ) {
+          const capLabel = envelope.payload?.capability
+            ? getCapabilityMeta(envelope.payload.capability).title
+            : 'Action awaiting approval';
+          try {
+            new Notification('Grantbound Approval Needed', {
+              body: capLabel,
+              icon: '/icons/icon-192.png',
+              tag: 'grantbound-approval',
+            });
+          } catch {
+            // ignore browser notification errors
+          }
+        }
         const evCid = envelope.channelId;
         const msgChannel =
           evCid && evCid !== '*'
@@ -1799,6 +2217,7 @@ export function App() {
       'guardrail_armed',
       'run_completed',
       'run_killed',
+      'org_resumed',
       'computer_updated',
       'checkpoint_reverted',
       'memory_proposed',
@@ -1812,16 +2231,15 @@ export function App() {
     };
   }, [pwa.isOnline, authenticated]);
 
-  async function send(overrideText?: string) {
-    const text = (overrideText ?? draft).trim();
-    const targetChannelId = activeChannelId;
-    if (!text || !targetChannelId || sendingChannels[targetChannelId]) return;
-    if (!overrideText) setDraft('');
+  const sendMessage = useCallback(async (text: string) => {
+    const targetChannelId = activeChannelIdRef.current;
+    const senderId = userIdRef.current;
+    if (!text || !targetChannelId || activePostStreamsRef.current.has(targetChannelId)) return;
 
-    const senderId = userId;
     const targetChan = state?.channels.find((c) => c.id === targetChannelId);
     const targetBot = targetChan?.botIds[0] ? state?.bots.find((b) => b.id === targetChan.botIds[0]) : undefined;
 
+    activePostStreamsRef.current.add(targetChannelId);
     setSendingChannels((prev) => ({ ...prev, [targetChannelId]: true }));
     const optimisticId = `opt_${Date.now()}`;
     setMessagesByChannel((prev) => ({
@@ -1880,7 +2298,7 @@ export function App() {
             if (!dataLine) continue;
             try {
               const ev = JSON.parse(dataLine.slice(6)) as AgUiWireEvent;
-              applyAgUiEvent(ev);
+              applyAgUiEvent(ev, 'post');
             } catch {
               // ignore non-JSON frame
             }
@@ -1892,6 +2310,7 @@ export function App() {
       notify(`Send failed: ${err instanceof Error ? err.message : 'Network error'}`);
       await refreshMessages(targetChannelId);
     } finally {
+      activePostStreamsRef.current.delete(targetChannelId);
       setSendingChannels((prev) => {
         const next = { ...prev };
         delete next[targetChannelId];
@@ -1904,7 +2323,7 @@ export function App() {
         return next;
       });
     }
-  }
+  }, [state?.channels, state?.bots, state?.activeUser?.displayName, notify]);
 
   async function resolveApproval(ap: Approval, decision: 'approve' | 'deny') {
     setResolvingId(ap.requestId);
@@ -1937,36 +2356,51 @@ export function App() {
 
   async function togglePauseBot(bot: Bot) {
     const action = bot.frozen ? 'resume' : 'kill';
-    await fetch(`/api/v1/orgs/default/bots/${bot.id}/${action}`, {
+    const res = await fetch(`/api/v1/orgs/default/bots/${bot.id}/${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ actorUserId: userId }),
     });
-    notify(bot.frozen ? `Resumed ${bot.name}.` : `Paused ${bot.name}.`);
-    await refreshState(userId);
+    if (res.ok) {
+      notify(bot.frozen ? `Resumed ${bot.name}.` : `Paused ${bot.name}.`);
+      await refreshState(userId);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not update coworker status: ${err.detail ?? 'Permission denied'}`);
+    }
   }
 
   async function pauseAllCoworkers() {
     if (!window.confirm('Pause all AI coworkers and stop their active computers? You can resume them anytime from Settings.')) {
       return;
     }
-    await fetch('/api/v1/orgs/default/kill-org', {
+    const res = await fetch('/api/v1/orgs/default/kill-org', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ actorUserId: userId }),
     });
-    notify('All coworkers have been paused.');
-    await refreshState(userId);
+    if (res.ok) {
+      notify('All coworkers have been paused.');
+      await refreshState(userId);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not pause coworkers: ${err.detail ?? 'Security admin role required'}`);
+    }
   }
 
   async function resumeAllCoworkers() {
-    await fetch('/api/v1/orgs/default/resume-all', {
+    const res = await fetch('/api/v1/orgs/default/resume-all', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ actorUserId: userId }),
     });
-    notify('All coworkers are active again.');
-    await refreshState(userId);
+    if (res.ok) {
+      notify('All coworkers are active again.');
+      await refreshState(userId);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not resume coworkers: ${err.detail ?? 'Security admin role required'}`);
+    }
   }
 
   async function toggleTakeControl(comp: ComputerSnapshot) {
@@ -2002,11 +2436,17 @@ export function App() {
         externalInputGuardrail: simGuardrail,
       }),
     });
-    const data = (await res.json()) as { simulation: PolicySimulation };
-    setSimResult(data.simulation);
+    if (res.ok) {
+      const data = (await res.json()) as { simulation: PolicySimulation };
+      setSimResult(data.simulation);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not test safety rule: ${err.detail ?? 'Request failed'}`);
+    }
   }
 
   async function revertCheckpoint(checkpointId: string) {
+    if (!window.confirm('Restore this file to its previous state before the coworker edit?')) return;
     const res = await fetch(`/api/v1/orgs/default/checkpoints/${checkpointId}/revert`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2015,17 +2455,25 @@ export function App() {
     if (res.ok) {
       const data = (await res.json()) as { relPath: string };
       notify(`Restored ${data.relPath} to its previous state.`);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Could not undo file change: ${err.detail ?? 'Permission denied'}`);
     }
     await refreshState(userId);
   }
 
   async function reviewMemory(id: string, status: 'approved' | 'paused') {
-    await fetch(`/api/v1/orgs/default/memories/${id}/review`, {
+    const res = await fetch(`/api/v1/orgs/default/memories/${id}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
     });
-    notify(status === 'approved' ? 'Saved knowledge approved.' : 'Saved knowledge paused.');
+    if (res.ok) {
+      notify(status === 'approved' ? 'Saved knowledge approved.' : 'Saved knowledge paused.');
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(err.detail ?? 'Could not review saved knowledge.');
+    }
     await refreshState(userId);
   }
 
@@ -2035,27 +2483,57 @@ export function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
-    const data = (await res.json()) as { fired: boolean; reason?: string };
-    notify(data.fired ? 'Automation ran successfully.' : `Automation skipped: ${data.reason ?? 'Budget or pause rule'}`);
-    await Promise.all([refreshState(userId), refreshMessages(activeChannelId)]);
+    if (res.ok) {
+      const data = (await res.json()) as { fired: boolean; reason?: string };
+      notify(data.fired ? 'Automation ran successfully.' : `Automation skipped: ${data.reason ?? 'Budget or pause rule'}`);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(`Automation failed: ${err.detail ?? 'Permission denied'}`);
+    }
+    await Promise.all([refreshState(userId), activeChannelId ? refreshMessages(activeChannelId) : Promise.resolve()]);
   }
 
   async function toggleRoutine(r: Routine) {
-    await fetch(`/api/v1/orgs/default/routines/${r.id}/toggle`, {
+    const res = await fetch(`/api/v1/orgs/default/routines/${r.id}/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: !r.enabled }),
     });
-    await refreshState(userId);
+    if (res.ok) {
+      await refreshState(userId);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(err.detail ?? 'Could not update automation.');
+    }
   }
 
   async function approveAccessReq(reqId: string) {
-    await fetch(`/api/v1/orgs/default/connectors/access-requests/${reqId}/approve`, {
+    const res = await fetch(`/api/v1/orgs/default/connectors/access-requests/${reqId}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
-    notify('App access approved for coworker.');
+    if (res.ok) {
+      notify('App access approved for coworker.');
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(err.detail ?? 'Could not approve app access.');
+    }
+    await refreshState(userId);
+  }
+
+  async function denyAccessReq(reqId: string) {
+    const res = await fetch(`/api/v1/orgs/default/connectors/access-requests/${reqId}/deny`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    if (res.ok) {
+      notify('App access request denied.');
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { detail?: string };
+      notify(err.detail ?? 'Could not deny app access.');
+    }
     await refreshState(userId);
   }
 
@@ -2063,7 +2541,7 @@ export function App() {
     if ('Notification' in window && Notification.permission === 'default') {
       await Notification.requestPermission().catch(() => {});
     }
-    await fetch('/api/v1/orgs/default/push/subscribe', {
+    const res = await fetch('/api/v1/orgs/default/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2072,18 +2550,34 @@ export function App() {
         subscribedAt: new Date().toISOString(),
       }),
     });
-    notify('Browser alerts enabled for approval requests.');
-    await refreshState(userId);
+    if (res.ok) {
+      notify('Browser alerts enabled for approval requests.');
+      await refreshState(userId);
+    } else {
+      notify('Could not enable browser alerts.');
+    }
   }
 
+  const botById = useMemo(() => new Map((state?.bots ?? []).map((b) => [b.id, b])), [state?.bots]);
+  const channelById = useMemo(() => new Map((state?.channels ?? []).map((c) => [c.id, c])), [state?.channels]);
+  const userById = useMemo(() => new Map((state?.users ?? []).map((u) => [u.id, u])), [state?.users]);
+  const checkpointById = useMemo(() => new Map((state?.checkpoints ?? []).map((c) => [c.id, c])), [state?.checkpoints]);
+
   const activeChannel = useMemo(
-    () => state?.channels.find((c) => c.id === activeChannelId),
-    [state, activeChannelId],
+    () => (activeChannelId ? channelById.get(activeChannelId) : undefined),
+    [channelById, activeChannelId],
   );
+
+  const activeChannelBots = useMemo(() => {
+    if (!activeChannel) return [];
+    return activeChannel.botIds
+      .map((bid) => botById.get(bid))
+      .filter((b): b is Bot => Boolean(b));
+  }, [activeChannel, botById]);
 
   const activeChannelGuardrail = useMemo(
     () => state?.channelGuardrails.find((g) => g.channelId === activeChannelId && g.armed),
-    [state, activeChannelId],
+    [state?.channelGuardrails, activeChannelId],
   );
 
   const activeComputer = useMemo(() => {
@@ -2093,9 +2587,10 @@ export function App() {
   }, [state, activeChannel]);
 
   const activeDirectBot = useMemo(() => {
-    if (!state || !activeChannel || activeChannel.kind === 'group_multi_bot') return undefined;
-    return state.bots.find((b) => b.id === activeChannel.botIds[0]);
-  }, [state, activeChannel]);
+    if (!activeChannel || activeChannel.kind === 'group_multi_bot') return undefined;
+    const bid = activeChannel.botIds[0];
+    return bid ? botById.get(bid) : undefined;
+  }, [activeChannel, botById]);
 
   if (!authChecked) {
     return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Loading Grantbound Workforce…</div>;
@@ -2191,26 +2686,41 @@ export function App() {
           </div>
 
           {authIdpProviders.length > 0 && (
-            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e5e7eb' }}>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: '#4b5563', marginBottom: 6 }}>
-                Configured Enterprise SSO
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                Single Sign-On (SSO)
               </div>
-              {authIdpProviders.map((idp) => (
-                <div
-                  key={idp.id}
-                  style={{
-                    fontSize: 12,
-                    padding: '6px 10px',
-                    borderRadius: 7,
-                    background: '#eff6ff',
-                    border: '1px solid #bfdbfe',
-                    color: '#1e40af',
-                    marginBottom: 4,
-                  }}
-                >
-                  <strong>{idp.name}</strong> ({idp.emailDomains.join(', ')})
-                </div>
-              ))}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {authIdpProviders.map((idp) =>
+                  idp.protocol === 'oidc' ? (
+                    <a
+                      key={idp.id}
+                      href={`/api/v1/orgs/default/auth/oidc/${encodeURIComponent(idp.id)}/start`}
+                      className="btn btn-secondary"
+                      style={{ width: '100%', justifyContent: 'space-between', fontSize: 12 }}
+                    >
+                      <span>
+                        Continue with <strong>{idp.name}</strong>
+                      </span>
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>({idp.emailDomains.join(', ')})</span>
+                    </a>
+                  ) : (
+                    <div
+                      key={idp.id}
+                      style={{
+                        fontSize: 12,
+                        padding: '6px 10px',
+                        borderRadius: 7,
+                        background: '#eff6ff',
+                        border: '1px solid #bfdbfe',
+                        color: '#1e40af',
+                      }}
+                    >
+                      <strong>{idp.name}</strong> ({idp.emailDomains.join(', ')})
+                    </div>
+                  ),
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -2219,7 +2729,7 @@ export function App() {
   }
 
   if (!state) {
-    return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Loading workspace…</div>;
+    return <div style={{ padding: 32, fontSize: 14, color: 'var(--text-muted)' }}>Loading workspace…</div>;
   }
 
   const activeUser = state.activeUser ?? state.users[0]!;
@@ -2247,9 +2757,6 @@ export function App() {
   const activeChannelRun = activeChannelId ? liveRunsByChannel[activeChannelId] : undefined;
   const isChannelSending = Boolean(activeChannelId && (sendingChannels[activeChannelId] || activeChannelRun));
   const groupChannels = state.channels.filter((ch) => ch.kind === 'group_multi_bot');
-  const botById = new Map(state.bots.map((b) => [b.id, b]));
-  const channelById = new Map(state.channels.map((c) => [c.id, c]));
-  const userById = new Map(state.users.map((u) => [u.id, u]));
   const canApproveItem = (ap: Approval): { ok: boolean; reason?: string } => {
     const ch = channelById.get(ap.channelId);
     if (ch?.permissions?.approvalPolicy === 'admins_only' && !isSecurityAdmin) {
@@ -2284,8 +2791,6 @@ export function App() {
   const filteredAudit = automaticOnly
     ? state.auditEvents.filter((e) => e.initiatorKind !== 'person')
     : state.auditEvents;
-
-  const checkpointById = new Map(state.checkpoints.map((c) => [c.id, c]));
 
   const activeChatTitle = activeChannel
     ? activeChannel.kind === 'group_multi_bot'
@@ -2368,7 +2873,7 @@ export function App() {
             >
               {state.activeUser?.displayName}
             </div>
-            <div style={{ fontSize: 10.5, color: '#9ca3af' }}>{isAdmin ? 'Admin' : 'Member'}</div>
+            <div style={{ fontSize: 10.5, color: '#9ca3af' }}>{formatRoleLabel(activeUser?.roles)}</div>
           </div>
           <button
             type="button"
@@ -2421,9 +2926,10 @@ export function App() {
                 (directCh && (liveRunsByChannel[directCh.id] || sendingChannels[directCh.id])) ||
                   Object.values(liveRunsByChannel).some((r) => r.botId === b.id),
               );
+              const canPauseThis = canManageBot(b) || isSecurityAdmin;
               return (
                 <div key={b.id} className={`coworker-item ${isSelected ? 'active' : ''}`}>
-                  <button type="button" className="coworker-select-btn" onClick={() => void selectCoworker(b)}>
+                  <button type="button" className="coworker-select-btn" onClick={() => void selectCoworker(b, canWriteWorkspace)}>
                     <span className="coworker-ico" style={{ color: getBotAccent(b.slug) }}>
                       {renderBotIconSvg(b.slug, 15)}
                     </span>
@@ -2436,7 +2942,7 @@ export function App() {
                       <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} title={b.frozen ? 'Paused' : 'Active'} />
                     )}
                   </button>
-                  {canManageBot(b) ? (
+                  {canPauseThis ? (
                     <button
                       type="button"
                       className={`kill-btn ${b.frozen ? 'resume' : ''}`}
@@ -2456,9 +2962,18 @@ export function App() {
                 </div>
               );
             })}
-          <button type="button" className="sidebar-add-btn" onClick={() => setCreateBotOpen(true)}>
-            + New Coworker
-          </button>
+          {canWriteWorkspace && (
+            <button
+              type="button"
+              className="sidebar-add-btn"
+              onClick={() => {
+                setNewBotKind(isAdmin ? 'specialist' : 'personal');
+                setCreateBotOpen(true);
+              }}
+            >
+              + New Coworker
+            </button>
+          )}
           {isAdmin && !state.bots.some((b) => b.slug === 'setup-architect') && (
             <button type="button" className="sidebar-add-btn" onClick={() => void launchSetupArchitect()}>
               ✨ Launch Setup Architect
@@ -2512,11 +3027,13 @@ export function App() {
               );
             })}
           {groupChannels.length === 0 && (
-            <div style={{ fontSize: 11.5, color: '#6b7280', padding: '4px 8px' }}>No team channels yet</div>
+            <div style={{ fontSize: 11.5, color: '#9ca3af', padding: '4px 8px' }}>No team channels yet</div>
           )}
-          <button type="button" className="sidebar-add-btn" onClick={() => openCreateChannelModal()}>
-            + New Channel
-          </button>
+          {canWriteWorkspace && (
+            <button type="button" className="sidebar-add-btn" onClick={() => openCreateChannelModal()}>
+              + New Channel
+            </button>
+          )}
         </div>
 
         {/* Primary Workspace Navigation */}
@@ -2565,6 +3082,16 @@ export function App() {
             <span>You&apos;re offline. Reconnect to chat with coworkers or approve actions.</span>
           </div>
         )}
+        {state.orgFrozen && (
+          <div className="pwa-banner offline" role="alert">
+            <span>Emergency Pause is active — all AI coworkers and automations are currently paused.</span>
+            {isSecurityAdmin && (
+              <button className="btn btn-secondary btn-sm" onClick={() => void resumeAllCoworkers()}>
+                Resume All
+              </button>
+            )}
+          </div>
+        )}
         {pwa.updateAvailable && (
           <div className="pwa-banner update" role="status">
             <span>A newer version of Grantbound Workforce is ready.</span>
@@ -2574,19 +3101,14 @@ export function App() {
           </div>
         )}
         {toast && (
-          <div
-            style={{
-              background: '#0f172a',
-              color: '#f8fafc',
-              padding: '9px 18px',
-              fontSize: 12.5,
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-            }}
-          >
+          <div className="toast-float" role="status" aria-live="polite">
             <span>{toast}</span>
-            <button onClick={() => setToast(null)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => setToast(null)}
+              style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: '0 2px' }}
+            >
               ✕
             </button>
           </div>
@@ -2680,7 +3202,7 @@ export function App() {
                   {activeChannel && (
                     <button
                       type="button"
-                      className="btn btn-secondary btn-sm"
+                      className="btn btn-secondary btn-sm desktop-only-btn"
                       onClick={() => setShowComputerPane((v) => !v)}
                       title="View this coworker's browser, terminal, and network activity"
                     >
@@ -2694,36 +3216,59 @@ export function App() {
                 {!activeChannel && (
                   <div className="empty-state-card">
                     <strong style={{ fontSize: 15 }}>Welcome to your workspace</strong>
-                    <div style={{ fontSize: 13, color: '#6b7280' }}>
-                      {isAdmin
-                        ? 'Use the Setup Architect to create coworkers and channels through chat, or add your first coworker manually.'
-                        : 'Select a shared coworker or team channel from the sidebar, or create your own personal coworker.'}
+                    <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                      {!canWriteWorkspace
+                        ? 'Your account has read-only access. Choose a channel from the sidebar or review Activity & Safety.'
+                        : isAdmin
+                          ? 'Use the Setup Architect to create coworkers and channels through chat, or add your first coworker manually.'
+                          : 'Select a shared coworker or team channel from the sidebar, or create your own personal coworker.'}
                     </div>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
-                      {isAdmin && (
-                        <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void launchSetupArchitect()}>
-                          ✨ Launch Setup Architect
+                    {canWriteWorkspace ? (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                        {isAdmin && (
+                          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void launchSetupArchitect()}>
+                            ✨ Launch Setup Architect
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={`btn ${isAdmin ? 'btn-secondary' : 'btn-primary'}`}
+                          onClick={() => {
+                            setNewBotKind(isAdmin ? 'specialist' : 'personal');
+                            setCreateBotOpen(true);
+                          }}
+                        >
+                          + New Coworker
                         </button>
-                      )}
-                      <button type="button" className={`btn ${isAdmin ? 'btn-secondary' : 'btn-primary'}`} onClick={() => setCreateBotOpen(true)}>
-                        + New Coworker
+                        {isAdmin ? (
+                          <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(true)}>
+                            Set Up AI Model
+                          </button>
+                        ) : (
+                          <button type="button" className="btn btn-secondary" onClick={() => openCreateChannelModal()}>
+                            + New Channel
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <button type="button" className="btn btn-primary btn-sm" onClick={() => selectTab('activity')}>
+                        Open Activity &amp; Safety
                       </button>
-                      {isAdmin ? (
-                        <button type="button" className="btn btn-secondary" onClick={() => setAddModelOpen(true)}>
-                          Set Up AI Model
-                        </button>
-                      ) : (
-                        <button type="button" className="btn btn-secondary" onClick={() => openCreateChannelModal()}>
-                          + New Channel
-                        </button>
-                      )}
-                    </div>
+                    )}
                   </div>
                 )}
 
                 {messages.map((m) => {
                   const msgBot = m.authorType === 'bot' ? botById.get(m.authorId) : undefined;
                   const slug = msgBot?.slug ?? m.authorName.toLowerCase().replace(/\s+/g, '-');
+                  const authorRoleLabel =
+                    m.authorType === 'bot'
+                      ? 'Coworker'
+                      : m.authorType === 'human'
+                        ? m.authorId === userId
+                          ? 'You'
+                          : 'Teammate'
+                        : 'System';
                   return (
                     <div key={m.id} className={`msg-card ${m.authorType}`}>
                       {m.authorType === 'bot' ? (
@@ -2741,7 +3286,7 @@ export function App() {
                         <div className="msg-meta">
                           <span className="msg-author">{m.authorName}</span>
                           <span>
-                            {m.authorType === 'bot' ? 'Coworker' : m.authorType === 'human' ? 'You' : 'System'} ·{' '}
+                            {authorRoleLabel} ·{' '}
                             {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                         </div>
@@ -2806,80 +3351,18 @@ export function App() {
                     />
                   );
                 })}
+                <div ref={messageFeedEndRef} />
               </div>
 
-              <div className="composer-wrap">
-                <div className="quick-chips">
-                  {activeChannel?.name.toLowerCase().includes('setup architect') ? (
-                    <>
-                      <button className="chip" onClick={() => void send('Create coworker named Deal Desk Bot')}>
-                        Create a coworker
-                      </button>
-                      <button className="chip" onClick={() => void send('Create channel #ops-war-room')}>
-                        Create #ops-war-room
-                      </button>
-                      <button className="chip" onClick={() => void send('Create routine for daily morning summary')}>
-                        Create daily summary
-                      </button>
-                    </>
-                  ) : activeChannel?.kind === 'group_multi_bot' && activeChannel.botIds.length > 0 ? (
-                    <>
-                      {activeChannel.botIds.map((bid) => {
-                        const b = botById.get(bid);
-                        if (!b) return null;
-                        return (
-                          <button
-                            key={bid}
-                            type="button"
-                            className="chip"
-                            onClick={() => setDraft((prev) => `${prev ? `${prev} ` : ''}@${b.slug} `)}
-                            title={`Address ${b.name} in this channel`}
-                          >
-                            @{b.slug}
-                          </button>
-                        );
-                      })}
-                      <button className="chip" onClick={() => void send('write note Channel status update')}>
-                        Save a note
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button className="chip" onClick={() => void send('write note Q4 planning summary')}>
-                        Save a note
-                      </button>
-                      <button className="chip" onClick={() => void send('browse https://na142.salesforce.com/opportunity/941')}>
-                        Open a web page
-                      </button>
-                      <button className="chip" onClick={() => void send('run shell whoami')}>
-                        Run a command
-                      </button>
-                    </>
-                  )}
-                </div>
-                <div className="composer-row">
-                  <input
-                    className="composer-input"
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void send();
-                    }}
-                    placeholder={
-                      activeChannel?.kind === 'group_multi_bot'
-                        ? `Message ${activeChannel.name} (use @coworker to address someone)…`
-                        : `Message ${activeChatTitle}…`
-                    }
-                  />
-                  <button
-                    className="btn btn-primary"
-                    disabled={isChannelSending || !activeChannel}
-                    onClick={() => void send()}
-                  >
-                    {isChannelSending ? 'Working…' : 'Send'}
-                  </button>
-                </div>
-              </div>
+              <ChatComposer
+                activeChannel={activeChannel}
+                activeChatTitle={activeChatTitle}
+                channelBots={activeChannelBots}
+                canWriteWorkspace={canWriteWorkspace}
+                isChannelSending={isChannelSending}
+                orgFrozen={state.orgFrozen}
+                onSend={sendMessage}
+              />
             </section>
 
             {/* Right Pane: Collapsible Coworker Computer */}
@@ -2898,7 +3381,7 @@ export function App() {
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                    {activeComputer && (
+                    {activeComputer && (canWriteWorkspace || isSecurityAdmin) && (
                       <button
                         className={`btn btn-sm ${activeComputer.controlledByUserId ? 'btn-primary' : 'btn-dark'}`}
                         onClick={() => void toggleTakeControl(activeComputer)}
@@ -2952,8 +3435,13 @@ export function App() {
                           )
                         ) : (
                           <>
-                            Watch what this coworker is doing in its private computer. Click <strong>Take Over Screen</strong>{' '}
-                            anytime to pause the coworker and take over yourself.
+                            Watch what this coworker is doing in its private computer.
+                            {(canWriteWorkspace || isSecurityAdmin) && (
+                              <>
+                                {' '}
+                                Click <strong>Take Over Screen</strong> anytime to pause the coworker and take over yourself.
+                              </>
+                            )}
                           </>
                         )}
                       </div>
@@ -3089,7 +3577,7 @@ export function App() {
                   {pendingApprovals.length} pending
                 </span>
                 <button className="btn btn-secondary btn-sm" onClick={() => void registerPush()}>
-                  {state.pushSubscribersCount > 0 ? 'Alerts Enabled' : 'Enable Browser Alerts'}
+                  {state.userPushSubscribed ? 'Alerts Enabled' : 'Enable Browser Alerts'}
                 </button>
               </div>
             </div>
@@ -3098,7 +3586,7 @@ export function App() {
               {pendingApprovals.length === 0 ? (
                 <div className="panel" style={{ textAlign: 'center', padding: 36 }}>
                   <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 6 }}>You&apos;re all caught up</div>
-                  <div style={{ fontSize: 13, color: '#6b7280' }}>
+                  <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
                     When a coworker wants to create something, send an email, or update a connected app, its request will appear here for your approval.
                   </div>
                 </div>
@@ -3151,23 +3639,41 @@ export function App() {
                     Add any coworker you manage to Slack DMs/channels or Microsoft Teams so your team can message them directly and approve actions with one click.
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={manageableBots.length === 0}
-                  onClick={() => {
-                    if (!manageableBots.some((b) => b.id === bridgeBotId) && manageableBots[0]) {
-                      setBridgeBotId(manageableBots[0].id);
-                    }
-                    setAddBridgeOpen(true);
-                  }}
-                >
-                  + Add to Slack / Teams
-                </button>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyBridgeManifest('slack', manageableBots[0]?.id)}
+                    title="Copy ready-to-import Slack App Manifest YAML"
+                  >
+                    Copy Slack Manifest
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyBridgeManifest('teams', manageableBots[0]?.id)}
+                    title="Copy ready-to-import Microsoft Teams App Manifest JSON"
+                  >
+                    Copy Teams Manifest
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={manageableBots.length === 0}
+                    onClick={() => {
+                      const defaultId = manageableBots.some((b) => b.id === bridgeBotId)
+                        ? bridgeBotId
+                        : manageableBots[0]?.id;
+                      openNewBridgeModal(defaultId);
+                    }}
+                  >
+                    + Add to Slack / Teams
+                  </button>
+                </div>
               </div>
 
               {(state.bridges ?? []).length === 0 ? (
-                <div style={{ padding: '18px 4px', fontSize: 13, color: '#6b7280' }}>
+                <div style={{ padding: '18px 4px', fontSize: 13, color: 'var(--text-muted)' }}>
                   No Slack or Microsoft Teams channels connected yet.
                   {manageableBots.length > 0 && (
                     <>
@@ -3206,7 +3712,7 @@ export function App() {
                                 <BotAvatar slug={b.botSlug ?? bot?.slug ?? 'coworker'} name={b.botName ?? bot?.name} size="sm" />
                                 <div>
                                   <strong>{b.name}</strong>
-                                  <div style={{ fontSize: 11.5, color: '#6b7280' }}>
+                                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                                     Coworker: {b.botName ?? bot?.name ?? b.botId}
                                   </div>
                                 </div>
@@ -3219,13 +3725,22 @@ export function App() {
                             </td>
                             <td style={{ fontSize: 11.5 }}>
                               {b.mode === 'socket_mode' ? (
-                                <div style={{ color: '#475569' }}>Outbound WebSocket (no public URL needed)</div>
+                                <div style={{ color: 'var(--text-secondary)' }}>Outbound WebSocket (no public URL needed)</div>
                               ) : (
-                                <div>
-                                  <code style={{ fontSize: 11, wordBreak: 'break-all' }}>{origin}{b.webhookPath}</code>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                  <div>
+                                    <span style={{ color: 'var(--text-muted)' }}>Events: </span>
+                                    <code style={{ fontSize: 11, wordBreak: 'break-all' }}>{origin}{b.webhookPath}</code>
+                                  </div>
+                                  {b.interactivePath && (
+                                    <div>
+                                      <span style={{ color: 'var(--text-muted)' }}>Interactivity: </span>
+                                      <code style={{ fontSize: 11, wordBreak: 'break-all' }}>{origin}{b.interactivePath}</code>
+                                    </div>
+                                  )}
                                 </div>
                               )}
-                              <div style={{ color: '#6b7280', marginTop: 2 }}>
+                              <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
                                 {b.externalSenderPolicy === 'guardrail_p50'
                                   ? 'External senders allowed (Extra Review)'
                                   : 'Workspace members only'}
@@ -3234,20 +3749,35 @@ export function App() {
                                   : ''}
                               </div>
                               {b.lastError && (
-                                <div style={{ color: '#dc2626', marginTop: 2 }}>{b.lastError}</div>
+                                <div style={{ color: 'var(--accent-red)', marginTop: 2 }}>{b.lastError}</div>
                               )}
                             </td>
                             <td>
                               <span className={`pill ${b.enabled ? 'pill-green' : 'pill-slate'}`}>
                                 {b.enabled ? 'Active' : 'Paused'}
                               </span>
-                              <div style={{ fontSize: 11, color: '#6b7280', marginTop: 3 }}>
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
                                 {b.eventsProcessed} {b.eventsProcessed === 1 ? 'message' : 'messages'}
                               </div>
                             </td>
                             <td>
                               {canEditBridge ? (
-                                <div style={{ display: 'flex', gap: 6 }}>
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    disabled={busy}
+                                    onClick={() => void testBridgeConnection(b)}
+                                  >
+                                    Test
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => openEditBridgeModal(b)}
+                                  >
+                                    Edit
+                                  </button>
                                   <button
                                     type="button"
                                     className="btn btn-secondary btn-sm"
@@ -3264,7 +3794,7 @@ export function App() {
                                   </button>
                                 </div>
                               ) : (
-                                <span style={{ fontSize: 11.5, color: '#6b7280' }}>Managed by owner</span>
+                                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Managed by owner</span>
                               )}
                             </td>
                           </tr>
@@ -3310,7 +3840,7 @@ export function App() {
                         <tr key={c.id}>
                           <td>
                             <strong>{c.name}</strong>
-                            <div style={{ fontSize: 11.5, color: '#6b7280' }}>
+                            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                               {c.category === 'custom_mcp' || c.category === 'mcp_custom' ? 'Custom MCP Server' : c.category} · {c.tools.length}{' '}
                               {c.tools.length === 1 ? 'tool' : 'tools'}
                             </div>
@@ -3322,7 +3852,7 @@ export function App() {
                           </td>
                           <td>
                             {state.bots.length === 0 ? (
-                              <span style={{ fontSize: 12, color: '#9ca3af' }}>No coworkers yet</span>
+                              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>No coworkers yet</span>
                             ) : (
                               <div className="bot-grant-list">
                                 {state.bots.map((b) => {
@@ -3330,6 +3860,19 @@ export function App() {
                                   const granted = st === 'ready' || st === 'not_connected';
                                   const editable = canManageBot(b);
                                   if (!editable) {
+                                    if (!granted && canWriteWorkspace) {
+                                      return (
+                                        <button
+                                          key={b.id}
+                                          type="button"
+                                          className="bot-grant-chip"
+                                          onClick={() => void requestConnectorAccess(b.id, c.id, c.name)}
+                                          title={`Request admin approval for ${b.name} to use ${c.name}`}
+                                        >
+                                          Request: {b.name}
+                                        </button>
+                                      );
+                                    }
                                     return (
                                       <span
                                         key={b.id}
@@ -3359,14 +3902,18 @@ export function App() {
                             )}
                           </td>
                           <td>
-                            <button
-                              type="button"
-                              className={`btn btn-sm ${connected ? 'btn-secondary' : 'btn-primary'}`}
-                              disabled={busy}
-                              onClick={() => void toggleConnectorConnection(c)}
-                            >
-                              {connected ? 'Disconnect' : 'Connect'}
-                            </button>
+                            {canWriteWorkspace ? (
+                              <button
+                                type="button"
+                                className={`btn btn-sm ${connected ? 'btn-secondary' : 'btn-primary'}`}
+                                disabled={busy}
+                                onClick={() => void toggleConnectorConnection(c)}
+                              >
+                                {connected ? 'Disconnect' : 'Connect'}
+                              </button>
+                            ) : (
+                              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Read-only</span>
+                            )}
                           </td>
                         </tr>
                       );
@@ -3376,37 +3923,41 @@ export function App() {
               </div>
 
               {state.accessRequests.length > 0 && (
-                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
-                  <strong style={{ fontSize: 12.5 }}>Pending App Access Requests</strong>
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
+                  <strong style={{ fontSize: 12.5 }}>App Access Requests</strong>
                   {state.accessRequests.map((req) => (
                     <div
                       key={req.id}
+                      className="perm-box"
                       style={{
-                        display: 'flex',
+                        flexDirection: 'row',
                         justifyContent: 'space-between',
                         alignItems: 'center',
-                        gap: 10,
                         marginTop: 8,
                         padding: '8px 10px',
-                        background: '#f8fafc',
-                        borderRadius: 8,
-                        border: '1px solid #e2e8f0',
                         fontSize: 12,
                       }}
                     >
                       <div>
-                        <strong>{req.connectorId}</strong> — {req.reason}
+                        <strong>{req.connectorId}</strong> ({botById.get(req.botId)?.name ?? req.botId}) — {req.reason}
                       </div>
                       {req.status === 'pending' ? (
                         isAdmin ? (
-                          <button className="btn btn-primary btn-sm" onClick={() => void approveAccessReq(req.id)}>
-                            Approve
-                          </button>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button className="btn btn-primary btn-sm" onClick={() => void approveAccessReq(req.id)}>
+                              Approve
+                            </button>
+                            <button className="btn btn-danger-outline btn-sm" onClick={() => void denyAccessReq(req.id)}>
+                              Deny
+                            </button>
+                          </div>
                         ) : (
                           <span className="pill pill-amber">Waiting for Admin</span>
                         )
                       ) : (
-                        <span className="pill pill-green">Approved</span>
+                        <span className={`pill ${req.status === 'denied' ? 'pill-red' : 'pill-green'}`}>
+                          {req.status === 'denied' ? 'Denied' : 'Approved'}
+                        </span>
                       )}
                     </div>
                   ))}
@@ -3456,7 +4007,7 @@ export function App() {
                               </span>
                             )}
                             {isAdmin && ep.hasApiKey && (
-                              <span style={{ fontSize: 11, color: '#6b7280', marginLeft: 8 }}>Key saved</span>
+                              <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 8 }}>Key saved</span>
                             )}
                           </td>
                           <td>
@@ -3498,34 +4049,36 @@ export function App() {
               <div>
                 <h1>Automations</h1>
                 <div className="pane-subtitle">
-                  Schedule recurring tasks for your coworkers and review facts they want to remember.
+                  Schedule recurring interval/cron jobs or signed webhooks for your coworkers, and review facts they want to remember.
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={state.bots.length === 0 || state.channels.length === 0}
-                onClick={() => setAddRoutineOpen(true)}
-              >
-                + New Automation
-              </button>
+              {canWriteWorkspace && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={state.bots.length === 0 || state.channels.length === 0}
+                  onClick={() => openNewRoutineModal()}
+                >
+                  + New Automation
+                </button>
+              )}
             </div>
 
             <section className="panel">
               <div className="panel-head">
-                <h2 className="panel-title">Scheduled Tasks</h2>
+                <h2 className="panel-title">Scheduled Tasks &amp; Webhooks</h2>
                 <span className="pill pill-slate">{state.routines.length} configured</span>
               </div>
               {state.routines.length === 0 ? (
-                <div style={{ padding: '18px 4px', fontSize: 13, color: '#6b7280' }}>
-                  No scheduled tasks yet. Click <strong>+ New Automation</strong> to have a coworker run a recurring task automatically.
+                <div style={{ padding: '18px 4px', fontSize: 13, color: 'var(--text-muted)' }}>
+                  No scheduled tasks yet.{canWriteWorkspace && <> Click <strong>+ New Automation</strong> to have a coworker run on a schedule, cron expression, or signed webhook.</>}
                 </div>
               ) : (
                 <div className="table-scroll">
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Name</th>
+                        <th>Name &amp; Schedule</th>
                         <th>Coworker</th>
                         <th>Task</th>
                         <th>Daily Limit</th>
@@ -3535,32 +4088,62 @@ export function App() {
                     </thead>
                     <tbody>
                       {state.routines.map((r) => {
-                        const canControlRoutine = isAdmin || r.ownerUserId === userId;
+                        const canControlRoutine = canWriteWorkspace && (isAdmin || r.ownerUserId === userId);
+                        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+                        const schedLabel =
+                          r.triggerKind === 'cron'
+                            ? `Cron: ${r.cronExpression ?? '* * * * *'}${r.timezone ? ` (${r.timezone})` : ''}`
+                            : r.triggerKind === 'webhook'
+                              ? `Webhook: POST ${origin}/api/v1/orgs/${state.orgId}/webhooks/routines/${r.id}`
+                              : `Every ${Math.max(1, Math.round((r.intervalMs ?? 3_600_000) / 60_000))} min`;
                         return (
                           <tr key={r.id}>
                             <td>
                               <strong>{r.name}</strong>
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{schedLabel}</div>
+                              {r.nextRunAt && r.enabled && r.triggerKind !== 'webhook' && (
+                                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                  Next: {new Date(r.nextRunAt).toLocaleString()}
+                                </div>
+                              )}
                             </td>
                             <td>{botById.get(r.botId)?.name ?? r.botId}</td>
-                            <td style={{ maxWidth: 280 }}>{r.prompt}</td>
+                            <td style={{ maxWidth: 260 }}>
+                              <div>{r.prompt}</div>
+                              {r.lastError && (
+                                <div style={{ fontSize: 11, color: 'var(--accent-red)', marginTop: 2 }}>{r.lastError}</div>
+                              )}
+                            </td>
                             <td>${r.maxDailyUsd.toFixed(2)}/day</td>
                             <td>
                               <span className={`pill ${r.enabled ? 'pill-green' : 'pill-slate'}`}>
                                 {r.enabled ? 'Active' : 'Paused'}
                               </span>
+                              {(r.runCount ?? 0) > 0 && (
+                                <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                                  {r.runCount} run{r.runCount === 1 ? '' : 's'}
+                                  {r.lastStatus ? ` · ${r.lastStatus}` : ''}
+                                </div>
+                              )}
                             </td>
                             <td>
                               {canControlRoutine ? (
-                                <div style={{ display: 'flex', gap: 6 }}>
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                                   <button className="btn btn-primary btn-sm" onClick={() => void runRoutineNow(r.id)}>
                                     Run Now
+                                  </button>
+                                  <button className="btn btn-secondary btn-sm" onClick={() => openEditRoutineModal(r)}>
+                                    Edit
                                   </button>
                                   <button className="btn btn-secondary btn-sm" onClick={() => void toggleRoutine(r)}>
                                     {r.enabled ? 'Pause' : 'Resume'}
                                   </button>
+                                  <button className="btn btn-danger-outline btn-sm" onClick={() => void handleDeleteRoutine(r)}>
+                                    Delete
+                                  </button>
                                 </div>
                               ) : (
-                                <span style={{ fontSize: 11.5, color: '#6b7280' }}>Shared schedule</span>
+                                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Shared schedule</span>
                               )}
                             </td>
                           </tr>
@@ -3585,7 +4168,7 @@ export function App() {
                 </span>
               </div>
               {state.memories.length === 0 ? (
-                <div style={{ padding: '18px 4px', fontSize: 13, color: '#6b7280' }}>
+                <div style={{ padding: '18px 4px', fontSize: 13, color: 'var(--text-muted)' }}>
                   No saved knowledge entries yet.
                 </div>
               ) : (
@@ -3609,7 +4192,7 @@ export function App() {
                           <td>
                             <div>{m.content}</div>
                             {m.provenanceSource && (
-                              <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                                 Source: {m.provenanceSource}
                               </div>
                             )}
@@ -3634,7 +4217,7 @@ export function App() {
                           </td>
                           <td>
                             {m.status === 'pending_review' ? (
-                              isSecurityAdmin || (m.scope === 'personal' && m.ownerUserId === userId) ? (
+                              isSecurityAdmin || (canWriteWorkspace && m.scope === 'personal' && m.ownerUserId === userId) ? (
                                 <div style={{ display: 'flex', gap: 6 }}>
                                   <button className="btn btn-primary btn-sm" onClick={() => void reviewMemory(m.id, 'approved')}>
                                     Approve
@@ -3644,10 +4227,10 @@ export function App() {
                                   </button>
                                 </div>
                               ) : (
-                                <span style={{ fontSize: 11.5, color: '#64748b' }}>Awaiting admin/owner review</span>
+                                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Awaiting admin/owner review</span>
                               )
                             ) : (
-                              <span style={{ fontSize: 11.5, color: '#64748b' }}>Reviewed</span>
+                              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Reviewed</span>
                             )}
                           </td>
                         </tr>
@@ -3674,7 +4257,11 @@ export function App() {
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                 {canReadOrgAudit ? (
-                  <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">
+                  <a
+                    className="btn btn-secondary btn-sm"
+                    href="/api/v1/orgs/default/audit/export.csv"
+                    download="grantbound-audit.csv"
+                  >
                     Export Activity CSV
                   </a>
                 ) : (
@@ -3693,10 +4280,25 @@ export function App() {
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">Safety Mode</div>
-                <div className="kpi-value" style={{ color: '#059669' }}>
-                  Protected
+                <div
+                  className="kpi-value"
+                  style={{
+                    color: state.orgFrozen || !state.auditChain.valid ? 'var(--accent-red)' : 'var(--accent-emerald)',
+                  }}
+                >
+                  {state.orgFrozen
+                    ? 'Emergency Pause'
+                    : !state.auditChain.valid
+                      ? 'Integrity Warning'
+                      : 'Protected'}
                 </div>
-                <div className="kpi-sub">Sensitive actions require approval</div>
+                <div className="kpi-sub">
+                  {state.orgFrozen
+                    ? 'Org-wide Kill Switch is active'
+                    : !state.auditChain.valid
+                      ? 'Audit hash chain mismatch detected'
+                      : 'Sensitive actions require approval'}
+                </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">Active AI Model</div>
@@ -3704,12 +4306,12 @@ export function App() {
                   {activeModel?.model ?? 'None configured'}
                 </div>
                 <div className="kpi-sub">
-                  Privacy filter: {state.dlpStats.rulesCount} rules active
+                  Privacy filter: {state.dlpStats.rulesCount} rules active ({state.dlpStats.totalRedactions} redacted)
                 </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">{isAdmin ? 'Blocked Automatic Actions' : 'Your Blocked Runs'}</div>
-                <div className="kpi-value" style={{ color: '#b45309' }}>
+                <div className="kpi-label">{canReadOrgAudit ? 'Blocked Automatic Actions' : 'Your Blocked Runs'}</div>
+                <div className="kpi-value" style={{ color: 'var(--accent-amber)' }}>
                   {unattendedBlocked}
                 </div>
                 <div className="kpi-sub">Stopped while running unattended</div>
@@ -3727,7 +4329,7 @@ export function App() {
                 </div>
               </div>
               {state.bots.length === 0 ? (
-                <div style={{ fontSize: 13, color: '#6b7280' }}>Create a coworker first to test safety rules.</div>
+                <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Create a coworker first to test safety rules.</div>
               ) : (
                 <>
                   <div className="sim-grid">
@@ -3744,7 +4346,7 @@ export function App() {
                     <label className="field-label">
                       Action
                       <select className="field-select" value={simCapability} onChange={(e) => setSimCapability(e.target.value)}>
-                        {['workspace_read', 'workspace_write', 'workspace_delete', 'mail_send', 'computer_navigate', 'computer_shell', 'connector_invoke'].map(
+                        {['workspace_read', 'workspace_write', 'workspace_delete', 'mail_send', 'computer_navigate', 'computer_shell', 'connector_invoke', 'bot_handoff'].map(
                           (c) => (
                             <option key={c} value={c}>
                               {getCapabilityMeta(c).shortLabel}
@@ -3788,11 +4390,11 @@ export function App() {
                         borderRadius: 8,
                         background:
                           simResult.effect === 'deny'
-                            ? '#fef2f2'
+                            ? 'var(--accent-red-bg)'
                             : simResult.requiresHumanApproval
-                              ? '#fffbeb'
-                              : '#ecfdf5',
-                        border: '1px solid #cbd5e1',
+                              ? 'var(--accent-amber-bg)'
+                              : 'var(--accent-emerald-bg)',
+                        border: '1px solid var(--border-strong)',
                       }}
                     >
                       <strong>
@@ -3819,6 +4421,7 @@ export function App() {
                   <input
                     className="field-input"
                     style={{ width: 170 }}
+                    aria-label="Filter coworker or action"
                     placeholder="Filter coworker or action…"
                     value={policySearch}
                     onChange={(e) => setPolicySearch(e.target.value)}
@@ -3834,7 +4437,7 @@ export function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredMatrix.slice(0, 16).map((r) => {
+                      {(showAllMatrix ? filteredMatrix : filteredMatrix.slice(0, 16)).map((r) => {
                         const meta = getCapabilityMeta(r.capability);
                         const badge = formatPolicyMode(r.mode);
                         return (
@@ -3844,7 +4447,7 @@ export function App() {
                             </td>
                             <td>
                               <div>{meta.shortLabel}</div>
-                              <div style={{ fontSize: 11, color: '#6b7280' }}>{meta.category}</div>
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{meta.category}</div>
                             </td>
                             <td>
                               <span className={`pill ${badge.pillClass}`}>{badge.label}</span>
@@ -3855,12 +4458,23 @@ export function App() {
                     </tbody>
                   </table>
                 </div>
+                {filteredMatrix.length > 16 && (
+                  <div style={{ marginTop: 10, textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setShowAllMatrix((v) => !v)}
+                    >
+                      {showAllMatrix ? 'Show fewer' : `Show all ${filteredMatrix.length} rules`}
+                    </button>
+                  </div>
+                )}
               </section>
 
               {/* Recent Activity & Undo */}
               <section className="panel">
                 <div className="panel-head">
-                  <h2 className="panel-title">{isAdmin ? 'Recent Activity & Undo' : 'My Recent Activity & Undo'}</h2>
+                  <h2 className="panel-title">{canReadOrgAudit ? 'Recent Activity & Undo' : 'My Recent Activity & Undo'}</h2>
                   <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
@@ -3881,7 +4495,7 @@ export function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredAudit.slice(0, 16).map((e) => {
+                      {(showAllRecentAudit ? filteredAudit : filteredAudit.slice(0, 16)).map((e) => {
                         const cp = e.checkpointId ? checkpointById.get(e.checkpointId) : undefined;
                         return (
                           <tr key={e.seq}>
@@ -3892,7 +4506,7 @@ export function App() {
                               <div>
                                 <strong>{getCapabilityMeta(e.capability).shortLabel}</strong>
                               </div>
-                              <div style={{ fontSize: 11, color: '#64748b' }}>{e.summary}</div>
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{e.summary}</div>
                             </td>
                             <td>
                               <span
@@ -3910,14 +4524,14 @@ export function App() {
                               </span>
                             </td>
                             <td>
-                              {cp && !cp.revertedAt ? (
+                              {canWriteWorkspace && cp && !cp.revertedAt ? (
                                 <button className="btn btn-secondary btn-sm" onClick={() => void revertCheckpoint(cp.id)}>
                                   Undo
                                 </button>
                               ) : cp?.revertedAt ? (
-                                <span style={{ fontSize: 11, color: '#059669', fontWeight: 600 }}>Undone</span>
+                                <span style={{ fontSize: 11, color: 'var(--accent-emerald)', fontWeight: 600 }}>Undone</span>
                               ) : (
-                                <span style={{ fontSize: 11, color: '#94a3b8' }}>—</span>
+                                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>—</span>
                               )}
                             </td>
                           </tr>
@@ -3926,11 +4540,22 @@ export function App() {
                     </tbody>
                   </table>
                 </div>
+                {filteredAudit.length > 16 && (
+                  <div style={{ marginTop: 10, textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setShowAllRecentAudit((v) => !v)}
+                    >
+                      {showAllRecentAudit ? 'Show fewer' : `Show all ${filteredAudit.length} recent events`}
+                    </button>
+                  </div>
+                )}
               </section>
             </div>
 
             <div style={{ marginTop: 18 }}>
-              <Suspense fallback={<div style={{ padding: 16, fontSize: 13, color: '#64748b' }}>Loading compliance &amp; spend explorer…</div>}>
+              <Suspense fallback={<div style={{ padding: 16, fontSize: 13, color: 'var(--text-muted)' }}>Loading compliance &amp; spend explorer…</div>}>
                 <AuditAndSpendView
                   orgId={state.orgId}
                   users={state.users}
@@ -3940,6 +4565,7 @@ export function App() {
                   usage={state.usage}
                   checkpoints={state.checkpoints}
                   canReadOrgAudit={canReadOrgAudit}
+                  canWriteWorkspace={canWriteWorkspace}
                   auditChainSummary={state.auditChain}
                   onRevertCheckpoint={revertCheckpoint}
                   onNotify={notify}
@@ -3956,7 +4582,7 @@ export function App() {
               <div>
                 <h1>Settings</h1>
                 <div className="pane-subtitle">
-                  {isAdmin
+                  {isSecurityAdmin
                     ? 'Manage your preferences, team members and roles, and workspace security controls.'
                     : 'Manage your profile, password, display preferences, and view your team directory.'}
                 </div>
@@ -3966,7 +4592,7 @@ export function App() {
             <div className="subtab-bar">
               <button
                 type="button"
-                className={`subtab-btn ${settingsTab === 'preferences' || (!isAdmin && settingsTab === 'workspace') ? 'active' : ''}`}
+                className={`subtab-btn ${settingsTab === 'preferences' || (!isSecurityAdmin && settingsTab === 'workspace') ? 'active' : ''}`}
                 onClick={() => setSettingsTab('preferences')}
               >
                 My Preferences
@@ -3978,7 +4604,7 @@ export function App() {
               >
                 {isAdmin ? `Team & Access (${state.users.length})` : `Team Directory (${state.users.length})`}
               </button>
-              {isAdmin && (
+              {isSecurityAdmin && (
                 <button
                   type="button"
                   className={`subtab-btn ${settingsTab === 'workspace' ? 'active' : ''}`}
@@ -3990,14 +4616,12 @@ export function App() {
             </div>
 
             {/* SUB-TAB 1: MY PREFERENCES */}
-            {(settingsTab === 'preferences' || (!isAdmin && settingsTab === 'workspace')) && (
+            {(settingsTab === 'preferences' || (!isSecurityAdmin && settingsTab === 'workspace')) && (
               <div className="settings-stack">
                 <section className="panel">
                   <div className="panel-head">
                     <h2 className="panel-title">Your Profile</h2>
-                    <span className="pill pill-blue">
-                      {(activeUser.roles.find((r) => ['owner', 'admin', 'security_admin', 'auditor', 'team_admin', 'viewer'].includes(r)) ?? 'member').replace(/_/g, ' ')}
-                    </span>
+                    <span className="pill pill-blue">{formatRoleLabel(activeUser.roles)}</span>
                   </div>
                   <form className="modal-form" style={{ marginTop: 0 }} onSubmit={(e) => void handleSavePreferences(e)}>
                     <label className="field-label">
@@ -4006,18 +4630,24 @@ export function App() {
                         className="field-input"
                         required
                         value={prefName}
-                        onChange={(e) => setPrefName(e.target.value)}
+                        onChange={(e) => {
+                          prefDirtyRef.current = true;
+                          setPrefName(e.target.value);
+                        }}
                       />
                     </label>
                     <label className="field-label">
-                      Email Address {!isAdmin && <span style={{ fontWeight: 400, color: '#6b7280' }}>(managed by workspace admin)</span>}
+                      Email Address {!isAdmin && <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>(managed by workspace admin)</span>}
                       <input
                         className="field-input"
                         type="email"
                         required
                         disabled={!isAdmin}
                         value={prefEmail}
-                        onChange={(e) => setPrefEmail(e.target.value)}
+                        onChange={(e) => {
+                          prefDirtyRef.current = true;
+                          setPrefEmail(e.target.value);
+                        }}
                       />
                     </label>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -4036,7 +4666,7 @@ export function App() {
                     <h2 className="panel-title">Change Password</h2>
                   </div>
                   <form className="modal-form" style={{ marginTop: 0 }} onSubmit={(e) => void handleChangePassword(e)}>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                    <div className="form-grid-2">
                       <label className="field-label">
                         Current Password
                         <input
@@ -4074,13 +4704,33 @@ export function App() {
                   </div>
                   <div className="toggle-row">
                     <div>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>Appearance Theme</div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        Switch between Light, Dark, or match your system preference.
+                      </div>
+                    </div>
+                    <select
+                      className="field-select"
+                      aria-label="Appearance Theme"
+                      style={{ width: 'auto' }}
+                      value={themeMode}
+                      onChange={(e) => updateThemeMode(e.target.value as ThemeMode)}
+                    >
+                      <option value="system">System</option>
+                      <option value="light">Light</option>
+                      <option value="dark">Dark</option>
+                    </select>
+                  </div>
+                  <div className="toggle-row">
+                    <div>
                       <div style={{ fontWeight: 600, fontSize: 13 }}>Show Coworker Computer panel by default</div>
-                      <div style={{ fontSize: 12, color: '#6b7280' }}>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                         Keep the right-hand Screen, Terminal, and Network Activity panel open automatically when chatting.
                       </div>
                     </div>
                     <input
                       type="checkbox"
+                      aria-label="Show Coworker Computer panel by default"
                       checked={showComputerDefault}
                       onChange={(e) => updateComputerDefaultPref(e.target.checked)}
                       style={{ width: 18, height: 18, cursor: 'pointer' }}
@@ -4089,19 +4739,19 @@ export function App() {
                   <div className="toggle-row">
                     <div>
                       <div style={{ fontWeight: 600, fontSize: 13 }}>Browser approval alerts</div>
-                      <div style={{ fontSize: 12, color: '#6b7280' }}>
-                        Receive a notification when a coworker is waiting for your approval.
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        Receive a desktop notification when a coworker is waiting for your approval.
                       </div>
                     </div>
                     <button type="button" className="btn btn-secondary btn-sm" onClick={() => void registerPush()}>
-                      {state.pushSubscribersCount > 0 ? 'Enabled' : 'Enable Alerts'}
+                      {state.userPushSubscribed ? 'Enabled' : 'Enable Alerts'}
                     </button>
                   </div>
                   {!pwa.isInstalled && (
                     <div className="toggle-row">
                       <div>
                         <div style={{ fontWeight: 600, fontSize: 13 }}>Install as Desktop or Mobile App</div>
-                        <div style={{ fontSize: 12, color: '#6b7280' }}>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                           Add Grantbound Workforce to your Dock or Home Screen for quick access.
                         </div>
                       </div>
@@ -4149,8 +4799,7 @@ export function App() {
                       </thead>
                       <tbody>
                         {state.users.map((u) => {
-                          const roleOrder = ['owner', 'admin', 'security_admin', 'auditor', 'team_admin', 'viewer', 'member'];
-                          const primaryRole = roleOrder.find((r) => u.roles.includes(r)) ?? 'member';
+                          const primaryRole = getPrimaryRole(u.roles);
                           const isElevated = ['owner', 'admin', 'security_admin'].includes(primaryRole);
                           const isSelf = u.id === userId;
                           return (
@@ -4163,11 +4812,12 @@ export function App() {
                                   </span>
                                 )}
                               </td>
-                              <td>{u.email || <span style={{ color: '#9ca3af' }}>Hidden</span>}</td>
+                              <td>{u.email || <span style={{ color: 'var(--text-muted)' }}>Hidden</span>}</td>
                               <td>
                                 {isAdmin ? (
                                   <select
                                     className="field-select"
+                                    aria-label={`Role for ${u.displayName}`}
                                     style={{ padding: '4px 8px', fontSize: 12 }}
                                     value={primaryRole}
                                     disabled={busy || isSelf}
@@ -4191,14 +4841,14 @@ export function App() {
                                   </select>
                                 ) : (
                                   <span className={`pill ${isElevated ? 'pill-blue' : 'pill-slate'}`}>
-                                    {primaryRole.replace(/_/g, ' ')}
+                                    {formatRoleLabel(u.roles)}
                                   </span>
                                 )}
                               </td>
                               <td>
                                 <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                                   {(u.groups ?? []).length === 0 ? (
-                                    <span style={{ fontSize: 11.5, color: '#9ca3af' }}>—</span>
+                                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>—</span>
                                   ) : (
                                     u.groups.map((g) => (
                                       <span key={g} className="pill pill-slate" style={{ fontSize: 11 }}>
@@ -4231,7 +4881,7 @@ export function App() {
                                       {u.active ? 'Deactivate' : 'Reactivate'}
                                     </button>
                                   ) : (
-                                    <span style={{ fontSize: 11.5, color: '#9ca3af' }}>Current session</span>
+                                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Current session</span>
                                   )}
                                 </td>
                               )}
@@ -4243,8 +4893,9 @@ export function App() {
                   </div>
                 </section>
 
-                <Suspense fallback={<div className="panel" style={{ padding: 18, color: '#64748b' }}>Loading teams, role matrix, and effective permission inspector…</div>}>
+                <Suspense fallback={<div className="panel" style={{ padding: 18, color: 'var(--text-muted)' }}>Loading teams, role matrix, and effective permission inspector…</div>}>
                   <TeamsAndAccessView
+                    orgId={state.orgId}
                     activeUser={activeUser}
                     users={state.users}
                     groups={state.groups ?? []}
@@ -4268,8 +4919,8 @@ export function App() {
               </div>
             )}
 
-            {/* SUB-TAB 3: WORKSPACE & SECURITY (Admin-only) */}
-            {isAdmin && settingsTab === 'workspace' && (
+            {/* SUB-TAB 3: WORKSPACE & SECURITY (Admin + Security Admin) */}
+            {isSecurityAdmin && settingsTab === 'workspace' && (
               <div className="settings-stack">
                 <section className="panel">
                   <div className="panel-head">
@@ -4283,33 +4934,43 @@ export function App() {
                   <div className="toggle-row">
                     <div>
                       <div style={{ fontWeight: 600, fontSize: 13 }}>Export Activity Logs</div>
-                      <div style={{ fontSize: 12, color: '#6b7280' }}>
-                        Download a complete tamper-evident record of coworker actions for compliance or auditing.
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        Stream a complete tamper-evident record of all coworker actions with SHA-256 hash chain for compliance or SIEM ingestion.
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv">
+                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv" download="grantbound-audit.csv">
                         CSV
                       </a>
-                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.ocsf">
+                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.ocsf" download="grantbound-audit.ocsf.ndjson">
                         OCSF
                       </a>
-                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.cef">
+                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.cef" download="grantbound-audit.cef.log">
                         CEF
+                      </a>
+                      <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.json" download="grantbound-audit.json">
+                        JSON
                       </a>
                     </div>
                   </div>
-                  <div className="toggle-row" style={{ marginTop: 10 }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>Encrypted Workspace Backup</div>
-                      <div style={{ fontSize: 12, color: '#6b7280' }}>
-                        Download an encrypted backup of your coworkers, channels, knowledge, and audit history.
+                  {isAdmin && (
+                    <div className="toggle-row" style={{ marginTop: 10 }}>
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>Encrypted Workspace Backup &amp; Restore</div>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                          Download or restore a full AES-256-GCM encrypted backup of users, coworkers, channels, routines, models, bridges, and audit history.
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setBackupOpen(true)}>
+                          Download Encrypted Backup
+                        </button>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRestoreOpen(true)}>
+                          Restore Backup
+                        </button>
                       </div>
                     </div>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setBackupOpen(true)}>
-                      Download Encrypted Backup
-                    </button>
-                  </div>
+                  )}
                 </section>
 
                 <section className="panel">
@@ -4322,7 +4983,7 @@ export function App() {
                     </div>
                   </div>
                   {state.secrets.length === 0 ? (
-                    <div style={{ fontSize: 13, color: '#6b7280' }}>No API keys stored yet.</div>
+                    <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>No API keys stored yet.</div>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                       {state.secrets.map((s) => {
@@ -4330,22 +4991,20 @@ export function App() {
                         return (
                           <div
                             key={s.name}
+                            className="perm-box"
                             style={{
-                              display: 'flex',
+                              flexDirection: 'row',
                               justifyContent: 'space-between',
                               alignItems: 'center',
                               flexWrap: 'wrap',
                               gap: 8,
                               padding: '8px 12px',
-                              background: '#f8fafc',
-                              borderRadius: 8,
-                              border: '1px solid #e2e8f0',
                               fontSize: 12.5,
                             }}
                           >
                             <div>
                               <strong>{info.title}</strong>
-                              <div style={{ fontSize: 11.5, color: '#6b7280' }}>{info.scope}</div>
+                              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{info.scope}</div>
                             </div>
                             <span className="pill pill-green">Encrypted locally</span>
                           </div>
@@ -4354,15 +5013,17 @@ export function App() {
                     </div>
                   )}
 
-                  <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
+                  <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                       <div style={{ fontWeight: 600, fontSize: 12.5 }}>Single Sign-On (SSO)</div>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAddIdpOpen(true)}>
-                        + Configure SSO
-                      </button>
+                      {isAdmin && (
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAddIdpOpen(true)}>
+                          + Configure SSO
+                        </button>
+                      )}
                     </div>
                     {state.idpProviders.length === 0 ? (
-                      <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
                         No enterprise SSO provider configured yet (Okta, Microsoft Entra ID, Google Workspace, OIDC, or SAML).
                       </div>
                     ) : (
@@ -4374,9 +5035,9 @@ export function App() {
                               display: 'flex',
                               justifyContent: 'space-between',
                               padding: '8px 12px',
-                              background: '#eff6ff',
+                              background: 'var(--bg-elevated)',
                               borderRadius: 8,
-                              border: '1px solid #bfdbfe',
+                              border: '1px solid var(--border-strong)',
                               fontSize: 12.5,
                             }}
                           >
@@ -4394,10 +5055,10 @@ export function App() {
                   </div>
                 </section>
 
-                {/* Danger Zone (moved out of sidebar!) */}
+                {/* Danger Zone (available to Admins & Security Admins) */}
                 <section className="danger-panel">
                   <h2>Emergency Controls</h2>
-                  <p style={{ margin: '0 0 12px', fontSize: 12.5, color: '#7f1d1d' }}>
+                  <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--accent-red)' }}>
                     Pause every coworker immediately and stop all running coworker computers. You can resume them whenever you&apos;re ready.
                   </p>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -4438,6 +5099,14 @@ export function App() {
             <rect x="3" y="14" width="7" height="7" />
           </svg>
           <span>Apps</span>
+        </button>
+        <button className={`mobile-tab-btn ${tab === 'automations' ? 'active' : ''}`} onClick={() => selectTab('automations')}>
+          {pendingMemories.length > 0 && <span className="mobile-tab-badge">{pendingMemories.length}</span>}
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <polyline points="12 6 12 12 16 14" />
+          </svg>
+          <span>Jobs</span>
         </button>
         <button className={`mobile-tab-btn ${tab === 'activity' ? 'active' : ''}`} onClick={() => selectTab('activity')}>
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -4485,58 +5154,91 @@ export function App() {
       {/* New Coworker Modal */}
       {createBotOpen && (
         <div className="modal-backdrop" onClick={() => setCreateBotOpen(false)}>
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Coworker" onClick={(e) => e.stopPropagation()}>
-            <h2>New Coworker</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
-              Create an AI coworker with its own private chat and safety rules.
+          <div className="modal-sheet modal-sheet-lg" style={{ maxWidth: 580 }} role="dialog" aria-modal="true" aria-label="New Coworker" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-sticky">
+              <div>
+                <h2 style={{ margin: 0 }}>New Coworker</h2>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                  Create an AI coworker with its own private chat, instructions, and safety rules.
+                </div>
+              </div>
+              <button type="button" className="modal-close-btn" aria-label="Close" onClick={() => setCreateBotOpen(false)}>
+                ✕
+              </button>
             </div>
-            <form className="modal-form" onSubmit={(e) => void handleCreateBot(e)}>
-              <label className="field-label">
-                Coworker Name
-                <input
-                  className="field-input"
-                  required
-                  placeholder="e.g. Deal Desk Bot"
-                  value={newBotName}
-                  onChange={(e) => setNewBotName(e.target.value)}
-                />
-              </label>
-              <label className="field-label">
-                Instructions
-                <input className="field-input" value={newBotPrompt} onChange={(e) => setNewBotPrompt(e.target.value)} />
-              </label>
-              <label className="field-label">
-                Web Access
-                <select
-                  className="field-select"
-                  value={newBotEgress}
-                  onChange={(e) => setNewBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
-                >
-                  <option value="allowlist_only">Allowed websites only</option>
-                  <option value="internal_only">Internal network only</option>
-                  <option value="deny_all">No internet access</option>
-                </select>
-              </label>
-              {newBotEgress === 'allowlist_only' && (
+            <form id="create-coworker-form" className="modal-body-scroll" onSubmit={(e) => void handleCreateBot(e)}>
+              <div className={isAdmin ? 'form-grid-2' : undefined}>
                 <label className="field-label">
-                  Allowed Websites (comma-separated, optional)
+                  Coworker Name
                   <input
                     className="field-input"
-                    placeholder="salesforce.com, github.com"
-                    value={newBotAllowlist}
-                    onChange={(e) => setNewBotAllowlist(e.target.value)}
+                    required
+                    placeholder="e.g. Deal Desk Bot"
+                    value={newBotName}
+                    onChange={(e) => setNewBotName(e.target.value)}
                   />
                 </label>
-              )}
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setCreateBotOpen(false)}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={busy}>
-                  Create Coworker
-                </button>
+                {isAdmin && (
+                  <label className="field-label">
+                    Coworker Type
+                    <select
+                      className="field-select"
+                      value={newBotKind}
+                      onChange={(e) => setNewBotKind(e.target.value as 'personal' | 'specialist')}
+                    >
+                      <option value="specialist">Shared Specialist (multiplayer-ready)</option>
+                      <option value="personal">Personal Coworker</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+              <label className="field-label">
+                <span className="field-label-row">
+                  <span>Instructions</span>
+                  <span className="field-meta-hint">{newBotPrompt.length.toLocaleString()} chars</span>
+                </span>
+                <textarea
+                  className="field-textarea"
+                  rows={5}
+                  placeholder="Describe this coworker's role, tone, workflows, and boundaries..."
+                  value={newBotPrompt}
+                  onChange={(e) => setNewBotPrompt(e.target.value)}
+                />
+              </label>
+              <div className={newBotEgress === 'allowlist_only' ? 'form-grid-2' : undefined}>
+                <label className="field-label">
+                  Web Access
+                  <select
+                    className="field-select"
+                    value={newBotEgress}
+                    onChange={(e) => setNewBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
+                  >
+                    <option value="allowlist_only">Allowed websites only</option>
+                    <option value="internal_only">Internal network only</option>
+                    <option value="deny_all">No internet access</option>
+                  </select>
+                </label>
+                {newBotEgress === 'allowlist_only' && (
+                  <label className="field-label">
+                    Allowed Websites (comma-separated, optional)
+                    <input
+                      className="field-input"
+                      placeholder="salesforce.com, github.com"
+                      value={newBotAllowlist}
+                      onChange={(e) => setNewBotAllowlist(e.target.value)}
+                    />
+                  </label>
+                )}
               </div>
             </form>
+            <div className="modal-footer-sticky" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setCreateBotOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" form="create-coworker-form" className="btn btn-primary" disabled={busy}>
+                Create Coworker
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -4553,11 +5255,11 @@ export function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <h2>{channelModalMode === 'edit' ? 'Channel Settings' : 'New Team Channel'}</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
               Choose who participates in this channel, which coworkers can join, and what permissions apply inside the room.
             </div>
             <form className="modal-form" onSubmit={(e) => void handleSaveChannel(e)}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="form-grid-2">
                 <label className="field-label">
                   Channel Name
                   <input
@@ -4607,6 +5309,7 @@ export function App() {
                 <div className="check-picker-list">
                   {state.users.map((u) => {
                     const checked = chanMemberIds.includes(u.id);
+                    const primaryRole = getPrimaryRole(u.roles);
                     return (
                       <label key={u.id} className="check-picker-row">
                         <input
@@ -4615,10 +5318,10 @@ export function App() {
                           onChange={() => setChanMemberIds((prev) => toggleListItem(prev, u.id))}
                         />
                         <span style={{ fontWeight: 600 }}>{u.displayName}</span>
-                        <span style={{ fontSize: 11.5, color: '#6b7280' }}>{u.email}</span>
-                        {u.roles.includes('admin') && (
+                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{u.email}</span>
+                        {primaryRole !== 'member' && (
                           <span className="pill pill-blue" style={{ marginLeft: 'auto', fontSize: 10 }}>
-                            Admin
+                            {formatRoleLabel(u.roles)}
                           </span>
                         )}
                       </label>
@@ -4653,7 +5356,7 @@ export function App() {
                   </div>
                 </div>
                 {state.bots.length === 0 ? (
-                  <div style={{ fontSize: 12, color: '#6b7280' }}>No coworkers created yet — you can add coworkers later.</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>No coworkers created yet — you can add coworkers later.</div>
                 ) : (
                   <div className="check-picker-list">
                     {state.bots.map((b) => {
@@ -4667,7 +5370,7 @@ export function App() {
                           />
                           <BotAvatar slug={b.slug} name={b.name} size="sm" />
                           <span style={{ fontWeight: 600 }}>{b.name}</span>
-                          <span style={{ fontSize: 11, color: '#6b7280' }}>@{b.slug}</span>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>@{b.slug}</span>
                         </label>
                       );
                     })}
@@ -4678,7 +5381,7 @@ export function App() {
               {/* Channel Permissions */}
               <div className="perm-box">
                 <div style={{ fontWeight: 700, fontSize: 12.5 }}>Channel Permissions &amp; Safety</div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="form-grid-2">
                   <label className="field-label">
                     Who Can Approve Actions
                     <select
@@ -4753,7 +5456,7 @@ export function App() {
                   <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                     Restrict Coworker Actions in This Channel (optional)
                   </div>
-                  <div style={{ fontSize: 11.5, color: '#6b7280', marginBottom: 6 }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 6 }}>
                     {chanAllowedCaps.length === 0
                       ? 'Unchecked = coworkers keep their default permissions. Check specific actions to limit this channel to only those actions.'
                       : `Limited to ${chanAllowedCaps.length} selected action(s); all other actions will be blocked in this channel.`}
@@ -4812,255 +5515,371 @@ export function App() {
         return (
           <div className="modal-backdrop" onClick={() => setEditBotId(null)}>
             <div
-              className="modal-sheet"
-              style={{ maxWidth: 620 }}
+              className="modal-sheet modal-sheet-lg"
               role="dialog"
               aria-modal="true"
               aria-label="Coworker Settings"
               onClick={(e) => e.stopPropagation()}
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {/* Sticky Header */}
+              <div className="modal-header-sticky">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
                   <BotAvatar slug={editingBot.slug} name={editingBot.name} />
-                  <div>
-                    <h2 style={{ margin: 0 }}>Coworker Settings</h2>
-                    <div style={{ fontSize: 12, color: '#6b7280' }}>
-                      Configure permissions, web access, AI model, daily budget, and who can chat with {editingBot.name}.
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <h2 style={{ margin: 0 }}>Coworker Settings</h2>
+                      <span className="pill pill-slate" style={{ fontSize: 11 }}>
+                        @{editingBot.slug}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                      Configure instructions, AI model, daily budget, web access, permissions, and team sharing for {editingBot.name}.
                     </div>
                   </div>
                 </div>
-                <a
-                  className="btn btn-secondary btn-sm"
-                  href={`/api/v1/orgs/default/bots/${encodeURIComponent(editingBot.id)}/yaml`}
-                  download={`${editingBot.slug}.gb-bot.yaml`}
-                >
-                  Export YAML
-                </a>
-              </div>
-
-              <form className="modal-form" onSubmit={(e) => void handleSaveBot(e)}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <label className="field-label">
-                    Coworker Name
-                    <input
-                      className="field-input"
-                      required
-                      value={editBotName}
-                      onChange={(e) => setEditBotName(e.target.value)}
-                    />
-                  </label>
-                  <label className="field-label">
-                    Coworker Type
-                    <select
-                      className="field-select"
-                      value={editBotKind}
-                      onChange={(e) => setEditBotKind(e.target.value as 'personal' | 'specialist')}
-                    >
-                      <option value="specialist">Shared Specialist (multiplayer-ready)</option>
-                      <option value="personal">Personal Coworker</option>
-                    </select>
-                  </label>
-                </div>
-
-                <label className="field-label">
-                  Role &amp; Instructions
-                  <input
-                    className="field-input"
-                    value={editBotPrompt}
-                    onChange={(e) => setEditBotPrompt(e.target.value)}
-                  />
-                </label>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <label className="field-label">
-                    AI Model
-                    <select
-                      className="field-select"
-                      value={editBotModelId}
-                      onChange={(e) => setEditBotModelId(e.target.value)}
-                    >
-                      <option value="">Workspace Default</option>
-                      {state.modelEndpoints.map((ep) => (
-                        <option key={ep.id} value={ep.id}>
-                          {ep.label} ({ep.model})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field-label">
-                    Daily Spend Limit (USD)
-                    <input
-                      className="field-input"
-                      type="number"
-                      min="0.5"
-                      step="0.5"
-                      value={editBotBudget}
-                      onChange={(e) => setEditBotBudget(e.target.value)}
-                    />
-                  </label>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                  <label className="field-label">
-                    Web Access
-                    <select
-                      className="field-select"
-                      value={editBotEgress}
-                      onChange={(e) => setEditBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
-                    >
-                      <option value="allowlist_only">Allowed websites only</option>
-                      <option value="internal_only">Internal network only</option>
-                      <option value="deny_all">No internet access</option>
-                    </select>
-                  </label>
-                  {editBotEgress === 'allowlist_only' && (
-                    <label className="field-label">
-                      Allowed Websites (comma-separated)
-                      <input
-                        className="field-input"
-                        placeholder="salesforce.com, api.github.com"
-                        value={editBotAllowlist}
-                        onChange={(e) => setEditBotAllowlist(e.target.value)}
-                      />
-                    </label>
-                  )}
-                </div>
-
-                <div className="perm-box">
-                  <div style={{ fontWeight: 700, fontSize: 12.5 }}>Allowed Actions (Enforced by Grantbound)</div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {ALL_COWORKER_CAPABILITIES.map((cap) => {
-                      const active = editBotCaps.includes(cap);
-                      return (
-                        <button
-                          key={cap}
-                          type="button"
-                          className={`bot-grant-chip ${active ? 'granted' : ''}`}
-                          onClick={() => setEditBotCaps((prev) => toggleListItem(prev, cap))}
-                        >
-                          {active ? '✓ ' : '+ '}
-                          {getCapabilityMeta(cap).shortLabel}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                  <a
+                    className="btn btn-secondary btn-sm"
+                    href={`/api/v1/orgs/default/bots/${encodeURIComponent(editingBot.id)}/yaml`}
+                    download={`${editingBot.slug}.gb-bot.yaml`}
+                  >
+                    Export YAML
+                  </a>
                   <button
                     type="button"
-                    className="btn btn-danger-outline btn-sm"
-                    disabled={busy}
-                    onClick={() => void handleDeleteBot(editingBot)}
+                    className="modal-close-btn"
+                    aria-label="Close Coworker Settings"
+                    onClick={() => setEditBotId(null)}
                   >
-                    Delete Coworker
+                    ✕
                   </button>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button type="button" className="btn btn-secondary" onClick={() => setEditBotId(null)}>
-                      Cancel
-                    </button>
-                    <button type="submit" className="btn btn-primary" disabled={busy}>
-                      {busy ? 'Saving…' : 'Save Coworker'}
-                    </button>
-                  </div>
                 </div>
-              </form>
+              </div>
 
-              {/* Share Coworker (Multiplayer Per-User Isolated 1:1 Access) */}
-              <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid #e5e7eb' }}>
-                <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>Share With Team</div>
-                <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 10 }}>
-                  Teammates get their own isolated 1-on-1 chat and computer using their own connected apps — never yours.
-                </div>
-                <form
-                  onSubmit={(e) => void handleShareBot(e)}
-                  style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}
-                >
-                  <select
-                    className="field-select"
-                    style={{ width: 'auto' }}
-                    value={shareTargetType}
-                    onChange={(e) => {
-                      const next = e.target.value as 'org' | 'user' | 'group';
-                      setShareTargetType(next);
-                      if (next === 'org') setShareTargetId('default');
-                      else if (next === 'user') setShareTargetId(state.users.find((u) => u.id !== userId)?.id ?? userId);
-                      else setShareTargetId('all-employees');
-                    }}
-                  >
-                    <option value="org">Everyone in Workspace</option>
-                    <option value="user">Specific Teammate</option>
-                    <option value="group">Team Group</option>
-                  </select>
-                  {shareTargetType === 'user' && (
-                    <select
-                      className="field-select"
-                      style={{ flex: 1 }}
-                      value={shareTargetId}
-                      onChange={(e) => setShareTargetId(e.target.value)}
-                    >
-                      {state.users.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.displayName} ({u.email})
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  {shareTargetType === 'group' && (
-                    <input
-                      className="field-input"
-                      style={{ flex: 1 }}
-                      placeholder="e.g. revops, approvers"
-                      value={shareTargetId}
-                      onChange={(e) => setShareTargetId(e.target.value)}
-                    />
-                  )}
-                  <button type="submit" className="btn btn-secondary btn-sm" disabled={busy}>
-                    + Share
-                  </button>
+              {/* Scrollable Body */}
+              <div className="modal-body-scroll">
+                <form id="edit-coworker-form" style={{ display: 'flex', flexDirection: 'column', gap: 16 }} onSubmit={(e) => void handleSaveBot(e)}>
+                  {/* Section 1: Identity & Instructions */}
+                  <div className="modal-section">
+                    <div className="modal-section-header">
+                      <span className="modal-section-title">Identity &amp; Instructions</span>
+                    </div>
+                    <div className="form-grid-2">
+                      <label className="field-label">
+                        Coworker Name
+                        <input
+                          className="field-input"
+                          required
+                          value={editBotName}
+                          onChange={(e) => setEditBotName(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-label">
+                        Coworker Type
+                        <select
+                          className="field-select"
+                          value={editBotKind}
+                          disabled={!isAdmin}
+                          onChange={(e) => setEditBotKind(e.target.value as 'personal' | 'specialist')}
+                        >
+                          <option value="specialist">Shared Specialist (multiplayer-ready)</option>
+                          <option value="personal">Personal Coworker</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <label className="field-label">
+                      <span className="field-label-row">
+                        <span>Role &amp; Instructions</span>
+                        <span className="field-meta-hint">{editBotPrompt.length.toLocaleString()} chars · resizable</span>
+                      </span>
+                      <textarea
+                        className="field-textarea"
+                        rows={7}
+                        placeholder="Describe this coworker's responsibilities, tone, workflows, and escalation rules..."
+                        value={editBotPrompt}
+                        onChange={(e) => setEditBotPrompt(e.target.value)}
+                      />
+                    </label>
+                  </div>
+
+                  {/* Section 2: AI Model, Budget & Web Access */}
+                  <div className="modal-section">
+                    <div className="modal-section-header">
+                      <span className="modal-section-title">AI Model, Spend Limit &amp; Web Access</span>
+                    </div>
+                    <div className="form-grid-2">
+                      <label className="field-label">
+                        AI Model
+                        <select
+                          className="field-select"
+                          value={editBotModelId}
+                          onChange={(e) => setEditBotModelId(e.target.value)}
+                        >
+                          <option value="">Workspace Default</option>
+                          {state.modelEndpoints.map((ep) => (
+                            <option key={ep.id} value={ep.id}>
+                              {ep.label} ({ep.model})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field-label">
+                        Daily Spend Limit (USD)
+                        <input
+                          className="field-input"
+                          type="number"
+                          min="0.5"
+                          step="0.5"
+                          value={editBotBudget}
+                          onChange={(e) => setEditBotBudget(e.target.value)}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="form-grid-2">
+                      <label className="field-label">
+                        Web Access
+                        <select
+                          className="field-select"
+                          value={editBotEgress}
+                          onChange={(e) => setEditBotEgress(e.target.value as 'allowlist_only' | 'internal_only' | 'deny_all')}
+                        >
+                          <option value="allowlist_only">Allowed websites only</option>
+                          <option value="internal_only">Internal network only</option>
+                          <option value="deny_all">No internet access</option>
+                        </select>
+                      </label>
+                      {editBotEgress === 'allowlist_only' && (
+                        <label className="field-label">
+                          Allowed Websites (comma-separated)
+                          <input
+                            className="field-input"
+                            placeholder="salesforce.com, api.github.com"
+                            value={editBotAllowlist}
+                            onChange={(e) => setEditBotAllowlist(e.target.value)}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Section 3: Allowed Actions */}
+                  <div className="modal-section">
+                    <div className="modal-section-header">
+                      <span className="modal-section-title">Allowed Actions (Enforced by Grantbound)</span>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ padding: '2px 8px', fontSize: 11 }}
+                          onClick={() =>
+                            setEditBotCaps((prev) =>
+                              Array.from(
+                                new Set([
+                                  ...ALL_COWORKER_CAPABILITIES,
+                                  ...(prev.includes('workforce_manage') ? ['workforce_manage'] : []),
+                                ]),
+                              ),
+                            )
+                          }
+                        >
+                          All Standard
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ padding: '2px 8px', fontSize: 11 }}
+                          onClick={() => setEditBotCaps(['workspace_read', 'connector_search_tools', 'human_ask'])}
+                        >
+                          Read-Only
+                        </button>
+                      </div>
+                    </div>
+                    <div className="modal-section-hint">
+                      Toggle what this coworker is allowed to do. High-risk actions and untrusted external inputs still require 1-click human approval.
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
+                      {ALL_COWORKER_CAPABILITIES.map((cap) => {
+                        const active = editBotCaps.includes(cap);
+                        return (
+                          <button
+                            key={cap}
+                            type="button"
+                            className={`bot-grant-chip ${active ? 'granted' : ''}`}
+                            title={getCapabilityMeta(cap).description}
+                            onClick={() => setEditBotCaps((prev) => toggleListItem(prev, cap))}
+                          >
+                            {active ? '✓ ' : '+ '}
+                            {getCapabilityMeta(cap).shortLabel}
+                          </button>
+                        );
+                      })}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          className={`bot-grant-chip ${editBotCaps.includes('workforce_manage') ? 'granted' : ''}`}
+                          title={getCapabilityMeta('workforce_manage').description}
+                          onClick={() => setEditBotCaps((prev) => toggleListItem(prev, 'workforce_manage'))}
+                        >
+                          {editBotCaps.includes('workforce_manage') ? '✓ ' : '+ '}
+                          Manage Grantbound (Admin)
+                        </button>
+                      )}
+                    </div>
+                    {editBotCaps.includes('workforce_manage') && (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: 'var(--text-secondary)',
+                          background: 'var(--bg-surface)',
+                          border: '1px solid var(--border-subtle)',
+                          borderRadius: 8,
+                          padding: '8px 10px',
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        <strong>Grantbound Admin Mode enabled:</strong> This coworker can inspect and manage users, roles, teams, coworkers, channels, routines, apps, and bridges on behalf of the messaging user (strictly bounded by that user&apos;s role; high-risk role/security/deletion changes always require 1-click approval, and unattended routines/handoffs are hard-denied).
+                      </div>
+                    )}
+                  </div>
                 </form>
 
-                {botShares.length === 0 ? (
-                  <div style={{ fontSize: 12, color: '#6b7280' }}>Private to owner and workspace admins.</div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {botShares.map((sh) => {
-                      const targetLabel =
-                        sh.targetType === 'org'
-                          ? 'Everyone in Workspace'
-                          : sh.targetType === 'user'
-                            ? state.users.find((u) => u.id === sh.targetId)?.displayName ?? sh.targetId
-                            : `Group: ${sh.targetId}`;
-                      return (
-                        <div
-                          key={sh.id}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            padding: '6px 10px',
-                            background: '#f8fafc',
-                            border: '1px solid #e2e8f0',
-                            borderRadius: 8,
-                            fontSize: 12,
-                          }}
-                        >
-                          <span>
-                            <strong>{targetLabel}</strong>
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-danger-outline btn-sm"
-                            style={{ padding: '2px 8px', fontSize: 11 }}
-                            onClick={() => void handleRevokeBotShare(editingBot.id, sh.id)}
-                          >
-                            Revoke
-                          </button>
-                        </div>
-                      );
-                    })}
+                {/* Section 4: Share Coworker (Multiplayer Per-User Isolated 1:1 Access) */}
+                <div className="modal-section">
+                  <div className="modal-section-header">
+                    <span className="modal-section-title">Share With Team</span>
+                    <span className="pill pill-slate" style={{ fontSize: 11 }}>
+                      {botShares.length === 0 ? 'Private' : `${botShares.length} share${botShares.length === 1 ? '' : 's'}`}
+                    </span>
                   </div>
-                )}
+                  <div className="modal-section-hint">
+                    Teammates get their own isolated 1-on-1 chat and computer using their own connected apps — never yours.
+                  </div>
+                  <form
+                    onSubmit={(e) => void handleShareBot(e)}
+                    style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+                  >
+                    <select
+                      className="field-select"
+                      style={{ width: 'auto' }}
+                      value={shareTargetType}
+                      onChange={(e) => {
+                        const next = e.target.value as 'org' | 'user' | 'group';
+                        setShareTargetType(next);
+                        if (next === 'org') setShareTargetId('default');
+                        else if (next === 'user') setShareTargetId(state.users.find((u) => u.id !== userId)?.id ?? userId);
+                        else setShareTargetId(state.groups?.[0]?.slug ?? 'all-employees');
+                      }}
+                    >
+                      <option value="org">Everyone in Workspace</option>
+                      <option value="user">Specific Teammate</option>
+                      <option value="group">Team Group</option>
+                    </select>
+                    {shareTargetType === 'user' && (
+                      <select
+                        className="field-select"
+                        style={{ flex: 1 }}
+                        value={shareTargetId}
+                        onChange={(e) => setShareTargetId(e.target.value)}
+                      >
+                        {state.users.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.displayName} ({u.email})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {shareTargetType === 'group' &&
+                      ((state.groups ?? []).length > 0 ? (
+                        <select
+                          className="field-select"
+                          style={{ flex: 1 }}
+                          value={shareTargetId}
+                          onChange={(e) => setShareTargetId(e.target.value)}
+                        >
+                          {(state.groups ?? []).map((g) => (
+                            <option key={g.id} value={g.slug}>
+                              {g.name} (@{g.slug})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          className="field-input"
+                          style={{ flex: 1 }}
+                          placeholder="e.g. revops, approvers"
+                          value={shareTargetId}
+                          onChange={(e) => setShareTargetId(e.target.value)}
+                        />
+                      ))}
+                    <button type="submit" className="btn btn-secondary btn-sm" disabled={busy}>
+                      + Share
+                    </button>
+                  </form>
+
+                  {botShares.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Private to owner and workspace admins.</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {botShares.map((sh) => {
+                        const targetLabel =
+                          sh.targetType === 'org'
+                            ? 'Everyone in Workspace'
+                            : sh.targetType === 'user'
+                              ? state.users.find((u) => u.id === sh.targetId)?.displayName ?? sh.targetId
+                              : `Group: ${(state.groups ?? []).find((g) => g.slug === sh.targetId || g.id === sh.targetId)?.name ?? sh.targetId}`;
+                        return (
+                          <div
+                            key={sh.id}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              padding: '7px 11px',
+                              background: 'var(--bg-surface)',
+                              border: '1px solid var(--border-subtle)',
+                              borderRadius: 8,
+                              fontSize: 12.5,
+                            }}
+                          >
+                            <span>
+                              <strong>{targetLabel}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-danger-outline btn-sm"
+                              style={{ padding: '2px 8px', fontSize: 11 }}
+                              onClick={() => void handleRevokeBotShare(editingBot.id, sh.id)}
+                            >
+                              Revoke
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Sticky Footer */}
+              <div className="modal-footer-sticky">
+                <button
+                  type="button"
+                  className="btn btn-danger-outline btn-sm"
+                  disabled={busy}
+                  onClick={() => void handleDeleteBot(editingBot)}
+                >
+                  Delete Coworker
+                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn-secondary" onClick={() => setEditBotId(null)}>
+                    Cancel
+                  </button>
+                  <button type="submit" form="edit-coworker-form" className="btn btn-primary" disabled={busy}>
+                    {busy ? 'Saving…' : 'Save Coworker'}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -5072,11 +5891,11 @@ export function App() {
         <div className="modal-backdrop" onClick={() => setAddIdpOpen(false)}>
           <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Configure Single Sign-On" onClick={(e) => e.stopPropagation()}>
             <h2>Configure Single Sign-On (SSO)</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
               Connect Okta, Microsoft Entra ID, Google Workspace, or any OIDC / SAML 2.0 identity provider.
             </div>
             <form className="modal-form" onSubmit={(e) => void handleAddIdp(e)}>
-              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 10 }}>
+              <div className="form-grid-2">
                 <label className="field-label">
                   Provider Name
                   <input
@@ -5149,7 +5968,7 @@ export function App() {
         <div className="modal-backdrop" onClick={() => setBackupOpen(false)}>
           <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Download Encrypted Backup" onClick={(e) => e.stopPropagation()}>
             <h2>Download Encrypted Backup</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
               Your workspace backup is encrypted with AES-256-GCM using your passphrase. Keep this passphrase safe — it is required to restore.
             </div>
             <form className="modal-form" onSubmit={(e) => void handleExportBackup(e)}>
@@ -5172,6 +5991,61 @@ export function App() {
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={busy || backupPassphrase.trim().length < 8}>
                   {busy ? 'Encrypting…' : 'Download Backup'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Restore Encrypted Backup Modal */}
+      {restoreOpen && (
+        <div className="modal-backdrop" onClick={() => setRestoreOpen(false)}>
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Restore Encrypted Backup" onClick={(e) => e.stopPropagation()}>
+            <h2>Restore Encrypted Backup</h2>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Select a <code>.enc.json</code> backup file and enter its passphrase to restore workspace users, coworkers, audit chain, models, routines, and bridges.
+            </div>
+            <form className="modal-form" onSubmit={(e) => void handleRestoreBackup(e)}>
+              <label className="field-label">
+                Encrypted Backup File (.enc.json)
+                <input
+                  className="field-input"
+                  type="file"
+                  accept=".json,.enc.json,application/json"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) {
+                      setRestorePayload('');
+                      return;
+                    }
+                    void file.text().then((text) => setRestorePayload(text));
+                  }}
+                />
+              </label>
+              <label className="field-label">
+                Backup Passphrase (minimum 8 characters)
+                <input
+                  className="field-input"
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="off"
+                  placeholder="Enter the passphrase used when exporting"
+                  value={restorePassphrase}
+                  onChange={(e) => setRestorePassphrase(e.target.value)}
+                />
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setRestoreOpen(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={busy || !restorePayload.trim() || restorePassphrase.trim().length < 8}
+                >
+                  {busy ? 'Restoring…' : 'Restore Backup'}
                 </button>
               </div>
             </form>
@@ -5332,15 +6206,21 @@ export function App() {
         </div>
       )}
 
-      {/* New Automation Modal */}
+      {/* Create / Edit Automation Modal */}
       {addRoutineOpen && (
         <div className="modal-backdrop" onClick={() => setAddRoutineOpen(false)}>
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="New Automation" onClick={(e) => e.stopPropagation()}>
-            <h2>New Automation</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
-              Schedule a coworker to run a task automatically on a timer.
+          <div
+            className="modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingRoutineId ? 'Edit Automation' : 'New Automation'}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2>{editingRoutineId ? 'Edit Automation' : 'New Automation'}</h2>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Schedule a coworker to run automatically on a timer, cron calendar schedule, or signed webhook trigger.
             </div>
-            <form className="modal-form" onSubmit={(e) => void handleCreateRoutine(e)}>
+            <form className="modal-form" onSubmit={(e) => void handleSaveRoutine(e)}>
               <label className="field-label">
                 Automation Name
                 <input
@@ -5351,46 +6231,54 @@ export function App() {
                   onChange={(e) => setRoutineName(e.target.value)}
                 />
               </label>
+              <div className="form-grid-2">
+                <label className="field-label">
+                  Coworker
+                  <select className="field-select" value={routineBotId} onChange={(e) => setRoutineBotId(e.target.value)}>
+                    {state.bots.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-label">
+                  Post Results In
+                  <select className="field-select" value={routineChannelId} onChange={(e) => setRoutineChannelId(e.target.value)}>
+                    {state.channels.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {cleanDirectChannelName(c.name)} {c.kind === 'group_multi_bot' ? '(Channel)' : '(Direct)'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
               <label className="field-label">
-                Coworker
-                <select className="field-select" value={routineBotId} onChange={(e) => setRoutineBotId(e.target.value)}>
-                  {state.bots.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field-label">
-                Post Results In
-                <select className="field-select" value={routineChannelId} onChange={(e) => setRoutineChannelId(e.target.value)}>
-                  {state.channels.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {cleanDirectChannelName(c.name)} {c.kind === 'group_multi_bot' ? '(Channel)' : '(Direct)'}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field-label">
-                Task Instructions
-                <input
-                  className="field-input"
+                <span className="field-label-row">
+                  <span>Task Instructions</span>
+                  <span className="field-meta-hint">{routinePrompt.length.toLocaleString()} chars</span>
+                </span>
+                <textarea
+                  className="field-textarea"
+                  rows={4}
                   required
                   placeholder="e.g. Summarize open deals and flag any blockers"
                   value={routinePrompt}
                   onChange={(e) => setRoutinePrompt(e.target.value)}
                 />
               </label>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="form-grid-2">
                 <label className="field-label">
-                  Run Every (minutes)
-                  <input
-                    className="field-input"
-                    type="number"
-                    min={1}
-                    value={routineIntervalMin}
-                    onChange={(e) => setRoutineIntervalMin(e.target.value)}
-                  />
+                  Schedule Type
+                  <select
+                    className="field-select"
+                    value={routineTriggerKind}
+                    onChange={(e) => setRoutineTriggerKind(e.target.value as 'interval' | 'cron' | 'webhook')}
+                  >
+                    <option value="interval">Repeating Interval (every N minutes)</option>
+                    <option value="cron">Cron Calendar Schedule (with timezone)</option>
+                    <option value="webhook">Signed Webhook Trigger (on demand)</option>
+                  </select>
                 </label>
                 <label className="field-label">
                   Daily Budget (USD)
@@ -5404,12 +6292,73 @@ export function App() {
                   />
                 </label>
               </div>
+              {routineTriggerKind === 'interval' && (
+                <label className="field-label">
+                  Run Every (minutes)
+                  <input
+                    className="field-input"
+                    type="number"
+                    min={1}
+                    value={routineIntervalMin}
+                    onChange={(e) => setRoutineIntervalMin(e.target.value)}
+                  />
+                </label>
+              )}
+              {routineTriggerKind === 'cron' && (
+                <>
+                  <div className="form-grid-2">
+                    <label className="field-label">
+                      Cron Expression (5-field)
+                      <input
+                        className="field-input"
+                        required
+                        placeholder="0 9 * * 1-5"
+                        value={routineCron}
+                        onChange={(e) => setRoutineCron(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-label">
+                      IANA Timezone
+                      <input
+                        className="field-input"
+                        required
+                        placeholder="America/New_York or UTC"
+                        value={routineTimezone}
+                        onChange={(e) => setRoutineTimezone(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {[
+                      { label: 'Weekdays 9am', expr: '0 9 * * 1-5' },
+                      { label: 'Daily 8am', expr: '0 8 * * *' },
+                      { label: 'Hourly', expr: '0 * * * *' },
+                      { label: 'Mondays 9am', expr: '0 9 * * 1' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.expr}
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ padding: '2px 8px', fontSize: 11 }}
+                        onClick={() => setRoutineCron(preset.expr)}
+                      >
+                        {preset.label} (<code>{preset.expr}</code>)
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+              {routineTriggerKind === 'webhook' && (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', background: 'var(--bg-subtle)', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px' }}>
+                  After saving, trigger this automation via <code>POST /api/v1/orgs/default/webhooks/routines/:id</code> with the signed HMAC header <code>x-grantbound-signature</code>. Untrusted webhook payloads automatically arm Priority-50 review guardrails.
+                </div>
+              )}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setAddRoutineOpen(false)}>
                   Cancel
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={busy}>
-                  Create Automation
+                  {busy ? 'Saving…' : editingRoutineId ? 'Save Automation' : 'Create Automation'}
                 </button>
               </div>
             </form>
@@ -5417,7 +6366,7 @@ export function App() {
         </div>
       )}
 
-      {/* Add Coworker to Slack or Microsoft Teams Modal */}
+      {/* Add / Edit Coworker in Slack or Microsoft Teams Modal */}
       {addBridgeOpen && (
         <div className="modal-backdrop" onClick={() => setAddBridgeOpen(false)}>
           <div
@@ -5425,17 +6374,18 @@ export function App() {
             style={{ maxWidth: 560 }}
             role="dialog"
             aria-modal="true"
-            aria-label="Add Coworker to Slack or Microsoft Teams"
+            aria-label={editingBridgeId ? 'Edit Messaging Connection' : 'Add Coworker to Slack or Microsoft Teams'}
             onClick={(e) => e.stopPropagation()}
           >
-            <h2>Add Coworker to Slack or Microsoft Teams</h2>
-            <div style={{ fontSize: 12.5, color: '#6b7280' }}>
+            <h2>{editingBridgeId ? 'Edit Messaging Connection' : 'Add Coworker to Slack or Microsoft Teams'}</h2>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
               Connect a coworker so team members can DM or @mention them directly in Slack or Microsoft Teams. All credentials are stored encrypted locally and never shared with sandboxes.
             </div>
 
-            <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+            <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap', alignItems: 'center' }}>
               <button
                 type="button"
+                disabled={Boolean(editingBridgeId)}
                 className={`btn btn-sm ${bridgeProvider === 'slack' ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => {
                   setBridgeProvider('slack');
@@ -5446,6 +6396,7 @@ export function App() {
               </button>
               <button
                 type="button"
+                disabled={Boolean(editingBridgeId)}
                 className={`btn btn-sm ${bridgeProvider === 'teams' ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => {
                   setBridgeProvider('teams');
@@ -5454,9 +6405,17 @@ export function App() {
               >
                 Microsoft Teams
               </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ marginLeft: 'auto' }}
+                onClick={() => void copyBridgeManifest(bridgeProvider, bridgeBotId || undefined)}
+              >
+                Copy {bridgeProvider === 'slack' ? 'Slack Manifest YAML' : 'Teams Manifest JSON'}
+              </button>
             </div>
 
-            <form className="modal-form" onSubmit={(e) => void handleCreateBridge(e)}>
+            <form className="modal-form" onSubmit={(e) => void handleSaveBridge(e)}>
               <label className="field-label">
                 Coworker
                 <select
@@ -5502,7 +6461,7 @@ export function App() {
                       className="field-input"
                       type="password"
                       autoComplete="off"
-                      placeholder="xoxb-..."
+                      placeholder={editingBridgeId ? 'Leave blank to keep existing token' : 'xoxb-...'}
                       value={bridgeBotToken}
                       onChange={(e) => setBridgeBotToken(e.target.value)}
                     />
@@ -5514,7 +6473,7 @@ export function App() {
                         className="field-input"
                         type="password"
                         autoComplete="off"
-                        placeholder="xapp-1-..."
+                        placeholder={editingBridgeId ? 'Leave blank to keep existing app token' : 'xapp-1-...'}
                         value={bridgeAppToken}
                         onChange={(e) => setBridgeAppToken(e.target.value)}
                       />
@@ -5526,7 +6485,7 @@ export function App() {
                         className="field-input"
                         type="password"
                         autoComplete="off"
-                        placeholder="Used to verify incoming Slack webhook requests"
+                        placeholder={editingBridgeId ? 'Leave blank to keep existing signing secret' : 'Used to verify incoming Slack webhook requests'}
                         value={bridgeSigningSecret}
                         onChange={(e) => setBridgeSigningSecret(e.target.value)}
                       />
@@ -5535,7 +6494,7 @@ export function App() {
                 </>
               ) : (
                 <>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div className="form-grid-2">
                     <label className="field-label">
                       Azure Bot App ID
                       <input
@@ -5561,7 +6520,7 @@ export function App() {
                       className="field-input"
                       type="password"
                       autoComplete="off"
-                      placeholder="Saved encrypted locally"
+                      placeholder={editingBridgeId ? 'Leave blank to keep existing client secret' : 'Saved encrypted locally'}
                       value={bridgeBotToken}
                       onChange={(e) => setBridgeBotToken(e.target.value)}
                     />
@@ -5572,7 +6531,7 @@ export function App() {
                       className="field-input"
                       type="password"
                       autoComplete="off"
-                      placeholder="Optional extra secret checked on incoming Teams webhooks"
+                      placeholder={editingBridgeId ? 'Leave blank to keep existing webhook secret' : 'Optional extra secret checked on incoming Teams webhooks'}
                       value={bridgeSigningSecret}
                       onChange={(e) => setBridgeSigningSecret(e.target.value)}
                     />
@@ -5607,7 +6566,15 @@ export function App() {
                   Cancel
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={busy || !bridgeBotId}>
-                  {busy ? 'Connecting…' : bridgeProvider === 'slack' ? 'Connect to Slack' : 'Connect to Teams'}
+                  {busy
+                    ? editingBridgeId
+                      ? 'Saving…'
+                      : 'Connecting…'
+                    : editingBridgeId
+                      ? 'Save Changes'
+                      : bridgeProvider === 'slack'
+                        ? 'Connect to Slack'
+                        : 'Connect to Teams'}
                 </button>
               </div>
             </form>

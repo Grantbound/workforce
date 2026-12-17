@@ -70,6 +70,7 @@ interface Props {
   usage: Record<string, UsageRec>;
   checkpoints: SimpleCheckpoint[];
   canReadOrgAudit: boolean;
+  canWriteWorkspace?: boolean;
   auditChainSummary: { valid: boolean; checked: number };
   onRevertCheckpoint: (checkpointId: string) => Promise<void>;
   onNotify: (msg: string) => void;
@@ -85,6 +86,7 @@ export function AuditAndSpendView(props: Props) {
     usage,
     checkpoints,
     canReadOrgAudit,
+    canWriteWorkspace = true,
     auditChainSummary,
     onRevertCheckpoint,
     onNotify,
@@ -101,6 +103,9 @@ export function AuditAndSpendView(props: Props) {
   const [filterBotId, setFilterBotId] = useState('');
   const [filterDecision, setFilterDecision] = useState('');
   const [filterInitiator, setFilterInitiator] = useState('');
+  const [filterCapability, setFilterCapability] = useState('');
+  const [filterFrom, setFilterFrom] = useState('');
+  const [filterTo, setFilterTo] = useState('');
   const [guardrailOnly, setGuardrailOnly] = useState(false);
 
   const [chainResult, setChainResult] = useState<{ valid: boolean; checked: number }>(auditChainSummary);
@@ -110,16 +115,29 @@ export function AuditAndSpendView(props: Props) {
     setChainResult(auditChainSummary);
   }, [auditChainSummary]);
 
+  function buildFilterParams(extra?: Record<string, string>): URLSearchParams {
+    const qs = new URLSearchParams(extra);
+    if (q.trim()) qs.set('q', q.trim());
+    if (filterActorId) qs.set('actorId', filterActorId);
+    if (filterBotId) qs.set('botId', filterBotId);
+    if (filterDecision) qs.set('decision', filterDecision);
+    if (filterInitiator) qs.set('initiatorKind', filterInitiator);
+    if (filterCapability.trim()) qs.set('capability', filterCapability.trim());
+    if (filterFrom) qs.set('from', `${filterFrom}T00:00:00.000Z`);
+    if (filterTo) qs.set('to', `${filterTo}T23:59:59.999Z`);
+    if (guardrailOnly) qs.set('guardrailOnly', '1');
+    return qs;
+  }
+
+  function exportHref(ext: 'csv' | 'ocsf' | 'cef' | 'json'): string {
+    const qs = buildFilterParams().toString();
+    return `/api/v1/orgs/${encodeURIComponent(orgId)}/audit/export.${ext}${qs ? `?${qs}` : ''}`;
+  }
+
   async function fetchAuditPage(append: boolean, beforeSeq?: number) {
     setLoading(true);
     try {
-      const qs = new URLSearchParams({ limit: '50' });
-      if (q.trim()) qs.set('q', q.trim());
-      if (filterActorId) qs.set('actorId', filterActorId);
-      if (filterBotId) qs.set('botId', filterBotId);
-      if (filterDecision) qs.set('decision', filterDecision);
-      if (filterInitiator) qs.set('initiatorKind', filterInitiator);
-      if (guardrailOnly) qs.set('guardrailOnly', '1');
+      const qs = buildFilterParams({ limit: '50' });
       if (beforeSeq) qs.set('beforeSeq', String(beforeSeq));
 
       const res = await fetch(`/api/v1/orgs/${encodeURIComponent(orgId)}/audit?${qs.toString()}`);
@@ -141,7 +159,7 @@ export function AuditAndSpendView(props: Props) {
   useEffect(() => {
     void fetchAuditPage(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterActorId, filterBotId, filterDecision, filterInitiator, guardrailOnly]);
+  }, [filterActorId, filterBotId, filterDecision, filterInitiator, filterCapability, filterFrom, filterTo, guardrailOnly]);
 
   async function handleVerifyChain() {
     setVerifying(true);
@@ -155,15 +173,25 @@ export function AuditAndSpendView(props: Props) {
             ? `Verified SHA-256 hash chain across ${data.auditChain.checked} audit events.`
             : 'WARNING: Audit hash chain integrity check failed!',
         );
+      } else {
+        onNotify('Could not verify audit hash chain.');
       }
     } finally {
       setVerifying(false);
     }
   }
 
+  async function handleUndo(checkpointId: string) {
+    await onRevertCheckpoint(checkpointId);
+    await fetchAuditPage(false);
+  }
+
   const userById = new Map(users.map((u) => [u.id, u]));
   const botById = new Map(bots.map((b) => [b.id, b]));
   const cpById = new Map(checkpoints.map((c) => [c.id, c]));
+  const hasActiveFilters = Boolean(
+    q.trim() || filterActorId || filterBotId || filterDecision || filterInitiator || filterCapability || filterFrom || filterTo || guardrailOnly,
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -179,7 +207,7 @@ export function AuditAndSpendView(props: Props) {
           <span className="pill">{bots.length} coworkers</span>
         </div>
 
-        <div style={{ overflowX: 'auto', marginTop: 10 }}>
+        <div className="table-scroll" style={{ marginTop: 10 }}>
           <table className="data-table" style={{ width: '100%', fontSize: 12 }}>
             <thead>
               <tr>
@@ -207,7 +235,7 @@ export function AuditAndSpendView(props: Props) {
                   <tr key={b.id}>
                     <td>
                       <strong>{b.name}</strong>
-                      <div style={{ fontSize: 11, color: '#64748b' }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         {b.kind === 'specialist' ? 'Org Specialist' : 'Personal'}
                         {b.frozen ? ' · FROZEN' : ''}
                       </div>
@@ -234,7 +262,7 @@ export function AuditAndSpendView(props: Props) {
                       <div>
                         <strong>${spentUsd.toFixed(4)}</strong> / ${b.dailyBudgetUsd.toFixed(2)}
                       </div>
-                      <div style={{ height: 6, background: '#e2e8f0', borderRadius: 999, marginTop: 4, overflow: 'hidden' }}>
+                      <div style={{ height: 6, background: 'var(--border-subtle)', borderRadius: 999, marginTop: 4, overflow: 'hidden' }}>
                         <div
                           style={{
                             height: '100%',
@@ -243,14 +271,14 @@ export function AuditAndSpendView(props: Props) {
                           }}
                         />
                       </div>
-                      <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                         {totalTokens.toLocaleString()} / {b.dailyBudgetTokens.toLocaleString()} tokens
                       </div>
                     </td>
                     <td>
                       <div>{formatWebAccess(b.egressPolicy)}</div>
                       {b.egressAllowlist && b.egressAllowlist.length > 0 && (
-                        <div style={{ fontSize: 11, color: '#64748b' }}>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                           {b.egressAllowlist.slice(0, 3).join(', ')}
                           {b.egressAllowlist.length > 3 ? ` +${b.egressAllowlist.length - 3}` : ''}
                         </div>
@@ -259,7 +287,7 @@ export function AuditAndSpendView(props: Props) {
                     <td>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                         {grantedConns.length === 0 ? (
-                          <span style={{ color: '#94a3b8' }}>No apps</span>
+                          <span style={{ color: 'var(--text-muted)' }}>No apps</span>
                         ) : (
                           grantedConns.map((c) => (
                             <span key={c.id} className="pill" style={{ fontSize: 10 }}>
@@ -283,17 +311,12 @@ export function AuditAndSpendView(props: Props) {
           <div>
             <h3>Compliance &amp; Audit Explorer</h3>
             <p className="panel-desc">
-              Search and filter every tamper-evident Grantbound decision across users, coworkers, routines, and handoffs.
+              Search, filter, and stream full tamper-evident Grantbound audit logs (zero truncation, with SHA-256 hash chain).
+              {hasActiveFilters ? ' Export buttons below include your active filters.' : ''}
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <span
-              className="pill"
-              style={{
-                background: chainResult.valid ? '#dcfce7' : '#fee2e2',
-                color: chainResult.valid ? '#166534' : '#991b1b',
-              }}
-            >
+            <span className={`pill ${chainResult.valid ? 'pill-green' : 'pill-red'}`}>
               {chainResult.valid ? `SHA-256 Chain Valid (${chainResult.checked})` : 'Chain Mismatch!'}
             </span>
             {canReadOrgAudit && (
@@ -306,14 +329,17 @@ export function AuditAndSpendView(props: Props) {
                 >
                   {verifying ? 'Verifying…' : 'Verify Full Chain'}
                 </button>
-                <a className="btn-secondary btn-sm" href={`/api/v1/orgs/${encodeURIComponent(orgId)}/audit/export.csv`}>
+                <a className="btn-secondary btn-sm" href={exportHref('csv')} download={`grantbound-audit-${orgId}.csv`}>
                   CSV
                 </a>
-                <a className="btn-secondary btn-sm" href={`/api/v1/orgs/${encodeURIComponent(orgId)}/audit/export.ocsf`}>
+                <a className="btn-secondary btn-sm" href={exportHref('ocsf')} download={`grantbound-audit-${orgId}.ocsf.ndjson`}>
                   OCSF
                 </a>
-                <a className="btn-secondary btn-sm" href={`/api/v1/orgs/${encodeURIComponent(orgId)}/audit/export.cef`}>
+                <a className="btn-secondary btn-sm" href={exportHref('cef')} download={`grantbound-audit-${orgId}.cef.log`}>
                   CEF
+                </a>
+                <a className="btn-secondary btn-sm" href={exportHref('json')} download={`grantbound-audit-${orgId}.json`}>
+                  JSON
                 </a>
               </>
             )}
@@ -330,11 +356,12 @@ export function AuditAndSpendView(props: Props) {
         >
           <input
             type="search"
+            aria-label="Search audit events"
             placeholder="Search summary or action…"
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
-          <select value={filterActorId} onChange={(e) => setFilterActorId(e.target.value)}>
+          <select aria-label="Filter by user" value={filterActorId} onChange={(e) => setFilterActorId(e.target.value)}>
             <option value="">All Users</option>
             {users.map((u) => (
               <option key={u.id} value={u.id}>
@@ -342,7 +369,7 @@ export function AuditAndSpendView(props: Props) {
               </option>
             ))}
           </select>
-          <select value={filterBotId} onChange={(e) => setFilterBotId(e.target.value)}>
+          <select aria-label="Filter by coworker" value={filterBotId} onChange={(e) => setFilterBotId(e.target.value)}>
             <option value="">All Coworkers</option>
             {bots.map((b) => (
               <option key={b.id} value={b.id}>
@@ -350,7 +377,19 @@ export function AuditAndSpendView(props: Props) {
               </option>
             ))}
           </select>
-          <select value={filterDecision} onChange={(e) => setFilterDecision(e.target.value)}>
+          <select aria-label="Filter by action" value={filterCapability} onChange={(e) => setFilterCapability(e.target.value)}>
+            <option value="">All Actions</option>
+            <option value="workspace_read">Read Files</option>
+            <option value="workspace_write">Write Files</option>
+            <option value="workspace_delete">Delete Files</option>
+            <option value="mail_send">Send Email</option>
+            <option value="computer_navigate">Browse Web</option>
+            <option value="computer_shell">Run Commands</option>
+            <option value="connector_invoke">Connected App</option>
+            <option value="bot_handoff">Coworker Handoff</option>
+            <option value="audit.export">Audit Exports</option>
+          </select>
+          <select aria-label="Filter by outcome" value={filterDecision} onChange={(e) => setFilterDecision(e.target.value)}>
             <option value="">All Outcomes</option>
             <option value="allowed">Allowed</option>
             <option value="approved">Approved</option>
@@ -359,7 +398,7 @@ export function AuditAndSpendView(props: Props) {
             <option value="killed">Stopped / Killed</option>
             <option value="reversed">Undone / Reversed</option>
           </select>
-          <select value={filterInitiator} onChange={(e) => setFilterInitiator(e.target.value)}>
+          <select aria-label="Filter by trigger" value={filterInitiator} onChange={(e) => setFilterInitiator(e.target.value)}>
             <option value="">All Triggers</option>
             <option value="person">Person</option>
             <option value="routine">Scheduled Routine</option>
@@ -367,6 +406,20 @@ export function AuditAndSpendView(props: Props) {
             <option value="handoff">Coworker Handoff</option>
             <option value="directory_scim">SCIM Directory</option>
           </select>
+          <input
+            type="date"
+            aria-label="From date"
+            title="Start date (UTC)"
+            value={filterFrom}
+            onChange={(e) => setFilterFrom(e.target.value)}
+          />
+          <input
+            type="date"
+            aria-label="To date"
+            title="End date (UTC)"
+            value={filterTo}
+            onChange={(e) => setFilterTo(e.target.value)}
+          />
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
             <input
               type="checkbox"
@@ -375,12 +428,33 @@ export function AuditAndSpendView(props: Props) {
             />
             Guardrail only
           </label>
-          <button type="submit" className="btn-primary btn-sm" disabled={loading}>
-            {loading ? 'Searching…' : 'Apply Filters'}
-          </button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button type="submit" className="btn-primary btn-sm" disabled={loading}>
+              {loading ? 'Searching…' : 'Apply Filters'}
+            </button>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => {
+                  setQ('');
+                  setFilterActorId('');
+                  setFilterBotId('');
+                  setFilterDecision('');
+                  setFilterInitiator('');
+                  setFilterCapability('');
+                  setFilterFrom('');
+                  setFilterTo('');
+                  setGuardrailOnly(false);
+                }}
+              >
+                Reset
+              </button>
+            )}
+          </div>
         </form>
 
-        <div style={{ overflowX: 'auto', marginTop: 12 }}>
+        <div className="table-scroll" style={{ marginTop: 12 }}>
           <table className="data-table" style={{ width: '100%', fontSize: 12 }}>
             <thead>
               <tr>
@@ -396,7 +470,7 @@ export function AuditAndSpendView(props: Props) {
             <tbody>
               {events.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', color: '#64748b', padding: 18 }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}>
                     {loading ? 'Loading audit trail…' : 'No matching audit events.'}
                   </td>
                 </tr>
@@ -416,41 +490,41 @@ export function AuditAndSpendView(props: Props) {
                   const cp = ev.checkpointId ? cpById.get(ev.checkpointId) : undefined;
                   return (
                     <tr key={ev.id}>
-                      <td style={{ color: '#64748b' }}>#{ev.seq}</td>
-                      <td style={{ whiteSpace: 'nowrap', color: '#64748b' }}>
+                      <td style={{ color: 'var(--text-muted)' }}>#{ev.seq}</td>
+                      <td style={{ whiteSpace: 'nowrap', color: 'var(--text-muted)' }}>
                         {new Date(ev.createdAt).toLocaleString()}
                       </td>
                       <td>
                         <div>{actor?.displayName ?? ev.actorId}</div>
-                        <div style={{ fontSize: 11, color: '#64748b' }}>{formatInitiator(ev.initiatorKind)}</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{formatInitiator(ev.initiatorKind)}</div>
                       </td>
                       <td>
                         <div>{bot?.name ?? 'System'}</div>
-                        <div style={{ fontSize: 11, color: '#64748b' }}>{getCapabilityMeta(ev.capability).shortLabel}</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{getCapabilityMeta(ev.capability).shortLabel}</div>
                       </td>
                       <td>
                         <span className={`pill pill-${decTone}`} style={{ fontSize: 11 }}>
                           {decLabel}
                         </span>
                         {ev.guardrailTriggered && (
-                          <div style={{ fontSize: 10, color: '#b45309', marginTop: 2 }}>Guardrail active</div>
+                          <div style={{ fontSize: 10, color: 'var(--accent-amber)', marginTop: 2 }}>Guardrail active</div>
                         )}
                       </td>
                       <td style={{ maxWidth: 320 }}>
                         <div>{ev.summary}</div>
-                        <code style={{ fontSize: 10, color: '#94a3b8' }}>{ev.eventHash.slice(0, 14)}…</code>
+                        <code style={{ fontSize: 10, color: 'var(--text-muted)' }}>{ev.eventHash.slice(0, 14)}…</code>
                       </td>
                       <td>
-                        {ev.checkpointId && cp && !cp.revertedAt ? (
+                        {canWriteWorkspace && ev.checkpointId && cp && !cp.revertedAt ? (
                           <button
                             type="button"
                             className="btn-secondary btn-sm"
-                            onClick={() => void onRevertCheckpoint(ev.checkpointId!)}
+                            onClick={() => void handleUndo(ev.checkpointId!)}
                           >
                             Undo
                           </button>
                         ) : ev.checkpointId && cp?.revertedAt ? (
-                          <span style={{ fontSize: 11, color: '#64748b' }}>Reverted</span>
+                          <span style={{ fontSize: 11, color: 'var(--accent-emerald)', fontWeight: 600 }}>Reverted</span>
                         ) : (
                           '—'
                         )}

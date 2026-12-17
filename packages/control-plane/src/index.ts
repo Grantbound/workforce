@@ -15,3 +15,4 @@ export * from './agui.js';
 export * from './mcp.js';
 export * from './bridges.js';
 export * from './auth.js';
+export * from './bot-admin.js';

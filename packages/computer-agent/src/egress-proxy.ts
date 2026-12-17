@@ -163,3 +163,27 @@ export function evaluateEgressUrl(rawUrl: string, policy: EgressPolicyConfig): E
   return { allowed: true, reason: 'INTERNAL_ALLOWLIST_MATCH', host };
 }
 
+export async function evaluateEgressUrlWithDns(rawUrl: string, policy: EgressPolicyConfig): Promise<EgressDecision> {
+  const syncDecision = evaluateEgressUrl(rawUrl, policy);
+  if (!syncDecision.allowed) return syncDecision;
+  const host = syncDecision.host;
+  if (isIP(host) === 0 && policy.mode === 'allowlist_only') {
+    const { lookup } = await import('node:dns/promises');
+    let records: Array<{ address: string }>;
+    try {
+      records = await lookup(host, { all: true });
+    } catch {
+      return { allowed: false, reason: 'DNS_RESOLUTION_FAILED', host };
+    }
+    for (const rec of records) {
+      if (isCloudImdsHost(rec.address)) {
+        return { allowed: false, reason: 'CLOUD_IMDS_DNS_BLOCKED', host };
+      }
+      if (isPrivateOrLoopbackIp(rec.address)) {
+        return { allowed: false, reason: 'PRIVATE_RFC1918_DNS_SSRF_BLOCKED', host };
+      }
+    }
+  }
+  return syncDecision;
+}
+

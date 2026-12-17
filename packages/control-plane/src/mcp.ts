@@ -1,8 +1,9 @@
 import { createInterface } from 'node:readline';
 import { detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
-import { exportAuditCsv } from './siem.js';
+import { executeTypedBotHandoff } from './handoff.js';
+import { exportAuditCef, exportAuditCsv, exportAuditOcsfNdjson } from './siem.js';
 import type { WorkforceEngine } from './runtime.js';
-import type { InitiatorKind, WorkforceUser } from './types.js';
+import type { AuditEvent, InitiatorKind, WorkforceUser } from './types.js';
 
 export interface McpExecutionContext {
   actorUser?: WorkforceUser;
@@ -29,6 +30,8 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+const ALL_ROLES_ENUM = ['owner', 'admin', 'security_admin', 'team_admin', 'member', 'auditor', 'viewer'];
+
 export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'workforce_status',
@@ -42,20 +45,20 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'workforce_add_user',
-    description: 'Add a new user (Admin or Member) to the workspace.',
+    description: 'Add a new user with any supported Workforce role to the workspace.',
     inputSchema: {
       type: 'object',
       required: ['displayName', 'email'],
       properties: {
         displayName: { type: 'string' },
         email: { type: 'string' },
-        role: { type: 'string', enum: ['admin', 'member'] },
+        role: { type: 'string', enum: ALL_ROLES_ENUM },
       },
     },
   },
   {
     name: 'workforce_update_user',
-    description: 'Update a user profile, role (admin/member), or active status.',
+    description: 'Update a user profile, role, or active status.',
     inputSchema: {
       type: 'object',
       required: ['userId'],
@@ -63,7 +66,7 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
         userId: { type: 'string' },
         displayName: { type: 'string' },
         email: { type: 'string' },
-        role: { type: 'string', enum: ['admin', 'member'] },
+        role: { type: 'string', enum: ALL_ROLES_ENUM },
         active: { type: 'boolean' },
       },
     },
@@ -378,7 +381,7 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'workforce_create_routine',
-    description: 'Create a scheduled recurring automation for a coworker.',
+    description: 'Create a scheduled recurring (interval or cron + timezone) or webhook automation for a coworker.',
     inputSchema: {
       type: 'object',
       required: ['name', 'botId', 'channelId', 'prompt'],
@@ -387,10 +390,42 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
         botId: { type: 'string' },
         channelId: { type: 'string' },
         ownerUserId: { type: 'string' },
+        triggerKind: { type: 'string', enum: ['interval', 'cron', 'webhook'] },
         intervalMinutes: { type: 'number' },
+        cronExpression: { type: 'string', description: '5-field cron expression, e.g. "0 9 * * 1-5"' },
+        timezone: { type: 'string', description: 'IANA timezone, e.g. "America/New_York" or "UTC"' },
+        webhookSecret: { type: 'string' },
         prompt: { type: 'string' },
         maxDailyUsd: { type: 'number' },
       },
+    },
+  },
+  {
+    name: 'workforce_update_routine',
+    description: 'Update an existing scheduled automation (name, schedule, prompt, budget, or enabled state).',
+    inputSchema: {
+      type: 'object',
+      required: ['routineId'],
+      properties: {
+        routineId: { type: 'string' },
+        name: { type: 'string' },
+        prompt: { type: 'string' },
+        triggerKind: { type: 'string', enum: ['interval', 'cron', 'webhook'] },
+        intervalMinutes: { type: 'number' },
+        cronExpression: { type: 'string' },
+        timezone: { type: 'string' },
+        maxDailyUsd: { type: 'number' },
+        enabled: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'workforce_delete_routine',
+    description: 'Delete a scheduled automation permanently.',
+    inputSchema: {
+      type: 'object',
+      required: ['routineId'],
+      properties: { routineId: { type: 'string' } },
     },
   },
   {
@@ -409,6 +444,23 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
       type: 'object',
       required: ['routineId', 'enabled'],
       properties: { routineId: { type: 'string' }, enabled: { type: 'boolean' } },
+    },
+  },
+  {
+    name: 'workforce_handoff',
+    description: 'Delegate a typed sub-task from one coworker to another in a shared channel with attenuated Grantbound permissions and transitive Priority-50 guardrails.',
+    inputSchema: {
+      type: 'object',
+      required: ['channelId', 'fromBotId', 'targetBotId', 'objective'],
+      properties: {
+        channelId: { type: 'string' },
+        fromBotId: { type: 'string' },
+        targetBotId: { type: 'string' },
+        objective: { type: 'string' },
+        constraints: { type: 'array', items: { type: 'string' } },
+        expectedOutput: { type: 'string' },
+        actorUserId: { type: 'string' },
+      },
     },
   },
   {
@@ -460,8 +512,34 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'workforce_export_audit_csv',
-    description: 'Export the activity log as formula-safe CSV.',
-    inputSchema: { type: 'object', properties: { limit: { type: 'number' } } },
+    description: 'Export the activity log as formula-safe CSV (with optional filters and full hash-chain columns).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number' },
+        from: { type: 'string' },
+        to: { type: 'string' },
+        decision: { type: 'string' },
+        capability: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'workforce_export_audit',
+    description: 'Export the complete filtered audit trail as CSV, OCSF 1.3 NDJSON, CEF, or JSON with hash-chain integrity metadata.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        format: { type: 'string', enum: ['csv', 'ocsf', 'cef', 'json'] },
+        from: { type: 'string' },
+        to: { type: 'string' },
+        decision: { type: 'string' },
+        capability: { type: 'string' },
+        actorId: { type: 'string' },
+        botId: { type: 'string' },
+        limit: { type: 'number' },
+      },
+    },
   },
   {
     name: 'workforce_revert_checkpoint',
@@ -619,10 +697,15 @@ export async function executeWorkforceMcpTool(
     case 'workforce_add_user': {
       await assertAdminMcp(engine, context, 'cp.admin.users');
       const role = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : 'member';
+      const roles =
+        role === 'owner' ? ['owner', 'admin', 'member'] : role === 'admin' ? ['admin', 'member'] : [role];
+      if (sessionUser) {
+        engine.validateUserMutation({ actor: sessionUser, nextRoles: roles });
+      }
       const user = engine.createUser({
         displayName: String(args.displayName),
         email: String(args.email),
-        roles: role === 'admin' ? ['admin', 'member'] : [role],
+        roles,
         groups: role === 'admin' || role === 'owner' ? ['all-employees', 'approvers'] : ['all-employees'],
       });
       return { user };
@@ -633,18 +716,29 @@ export async function executeWorkforceMcpTool(
       const uid = String(args.userId);
       const existing = engine.store.getUser(uid, engine.orgId);
       if (!existing) throw new Error(`USER_NOT_FOUND: ${uid}`);
-      const roles =
-        typeof args.role === 'string' && args.role.trim()
-          ? args.role.trim() === 'admin'
+      const roleStr = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : undefined;
+      const roles = roleStr
+        ? roleStr === 'owner'
+          ? ['owner', 'admin', 'member']
+          : roleStr === 'admin'
             ? ['admin', 'member']
-            : [args.role.trim()]
-          : existing.roles;
+            : [roleStr]
+        : existing.roles;
+      const nextActive = args.active !== undefined ? Boolean(args.active) : existing.active;
+      if (sessionUser) {
+        engine.validateUserMutation({
+          actor: sessionUser,
+          target: existing,
+          nextRoles: roleStr ? roles : undefined,
+          nextActive: args.active !== undefined ? nextActive : undefined,
+        });
+      }
       const updated = {
         ...existing,
         displayName: args.displayName !== undefined ? String(args.displayName) : existing.displayName,
         email: args.email !== undefined ? String(args.email) : existing.email,
         roles,
-        active: args.active !== undefined ? Boolean(args.active) : existing.active,
+        active: nextActive,
       };
       engine.store.upsertUser(updated);
       if (!updated.active) {
@@ -700,19 +794,16 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_pause_all_bots': {
-      await assertAdminMcp(engine, context, 'cp.admin.kill_org');
+      await assertAdminMcp(engine, context, 'cp.security.kill_org');
       const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       return engine.killOrg(actorUserId);
     }
 
     case 'workforce_resume_all_bots': {
-      await assertAdminMcp(engine, context, 'cp.admin.resume_all');
+      await assertAdminMcp(engine, context, 'cp.security.resume_all');
       const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
-      const bots = engine.store.listBots(engine.orgId);
-      for (const b of bots) {
-        if (b.frozen) engine.unfreezeBot(b.id, actorUserId);
-      }
-      return { resumedCount: bots.length };
+      const res = engine.resumeOrg(actorUserId);
+      return { resumedCount: res.resumedBots, resumedBots: res.resumedBots };
     }
 
     case 'workforce_update_bot': {
@@ -920,22 +1011,34 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_connect_app': {
+      if (sessionUser && !engine.kernel.canWriteWorkspace(sessionUser)) {
+        throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot connect apps.');
+      }
       const uid = resolveActorUserId(engine, context, args.userId);
       const cid = String(args.connectorId);
       engine.connectors.connectUserOAuth(uid, cid);
       if (args.grantAllBots !== false) {
         for (const b of engine.store.listBots(engine.orgId)) {
           if (isAdmin || b.ownerUserId === uid) {
-            engine.connectors.grantConnectorToBot(b.id, cid);
+            try {
+              engine.connectors.grantConnectorToBot(b.id, cid, { enableIfDisabled: isAdmin });
+            } catch {
+              // skip disabled org connectors for non-admins
+            }
           }
         }
       }
+      engine.persistConnectorsState();
       return { connected: true, userId: uid, connectorId: cid };
     }
 
     case 'workforce_disconnect_app': {
+      if (sessionUser && !engine.kernel.canWriteWorkspace(sessionUser)) {
+        throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot disconnect apps.');
+      }
       const uid = resolveActorUserId(engine, context, args.userId);
       engine.connectors.disconnectUserOAuth(uid, String(args.connectorId));
+      engine.persistConnectorsState();
       return { disconnected: true, userId: uid, connectorId: String(args.connectorId) };
     }
 
@@ -952,8 +1055,9 @@ export async function executeWorkforceMcpTool(
         if (!authz.allowed) throw new Error('CONNECTOR_GRANT_DENIED: Only the bot owner or an admin may change grants.');
       }
       const granted = Boolean(args.granted);
-      if (granted) engine.connectors.grantConnectorToBot(botId, connectorId);
+      if (granted) engine.connectors.grantConnectorToBot(botId, connectorId, { enableIfDisabled: isAdmin });
       else engine.connectors.revokeConnectorFromBot(botId, connectorId);
+      engine.persistConnectorsState();
       return { botId, connectorId, granted };
     }
 
@@ -972,9 +1076,10 @@ export async function executeWorkforceMcpTool(
       }
       if (args.grantAllBots !== false) {
         for (const b of engine.store.listBots(engine.orgId)) {
-          engine.connectors.grantConnectorToBot(b.id, connector.id);
+          engine.connectors.grantConnectorToBot(b.id, connector.id, { enableIfDisabled: true });
         }
       }
+      engine.persistConnectorsState();
       return { connector };
     }
 
@@ -986,6 +1091,9 @@ export async function executeWorkforceMcpTool(
     }
 
     case 'workforce_create_routine': {
+      if (sessionUser && !engine.kernel.canWriteWorkspace(sessionUser)) {
+        throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot create scheduled automations.');
+      }
       const ownerUserId = resolveActorUserId(engine, context, args.ownerUserId);
       const botId = String(args.botId);
       const channelId = String(args.channelId);
@@ -999,18 +1107,71 @@ export async function executeWorkforceMcpTool(
           throw new Error('CHANNEL_ACCESS_DENIED: Cannot create routine in inaccessible channel.');
         }
       }
+      const triggerKind =
+        args.triggerKind === 'cron' || args.triggerKind === 'webhook'
+          ? args.triggerKind
+          : typeof args.cronExpression === 'string' && args.cronExpression.trim()
+            ? 'cron'
+            : 'interval';
       const intervalMs = Math.max(60_000, Math.round((Number(args.intervalMinutes) || 60) * 60_000));
       const routine = engine.routines.registerRoutine({
         name: String(args.name),
         botId,
         channelId,
         ownerUserId,
-        triggerKind: 'interval',
+        triggerKind,
         intervalMs,
+        cronExpression: typeof args.cronExpression === 'string' ? args.cronExpression.trim() : undefined,
+        timezone: typeof args.timezone === 'string' ? args.timezone.trim() : undefined,
+        webhookSecret: typeof args.webhookSecret === 'string' ? args.webhookSecret.trim() : undefined,
         prompt: String(args.prompt),
         maxDailyUsd: Number(args.maxDailyUsd) || 2.0,
       });
       return { routine };
+    }
+
+    case 'workforce_update_routine': {
+      const rid = String(args.routineId);
+      const r = engine.routines.getRoutine(rid);
+      if (!r) throw new Error(`ROUTINE_NOT_FOUND: ${rid}`);
+      if (sessionUser) {
+        const authz = await engine.kernel.authorizeControlPlaneAction({
+          actor: sessionUser,
+          resourceId: 'cp.owner.routine_manage',
+          isResourceOwner: r.ownerUserId === sessionUser.id,
+        });
+        if (!authz.allowed) throw new Error('ROUTINE_UPDATE_DENIED: Only the routine owner or an admin may update this routine.');
+      }
+      const routine = engine.routines.updateRoutine(rid, {
+        name: typeof args.name === 'string' ? args.name : undefined,
+        prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
+        triggerKind:
+          args.triggerKind === 'interval' || args.triggerKind === 'cron' || args.triggerKind === 'webhook'
+            ? args.triggerKind
+            : undefined,
+        intervalMs:
+          typeof args.intervalMinutes === 'number' ? Math.max(60_000, Math.round(args.intervalMinutes * 60_000)) : undefined,
+        cronExpression: typeof args.cronExpression === 'string' ? args.cronExpression.trim() : undefined,
+        timezone: typeof args.timezone === 'string' ? args.timezone.trim() : undefined,
+        maxDailyUsd: typeof args.maxDailyUsd === 'number' ? args.maxDailyUsd : undefined,
+        enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+      });
+      return { routine };
+    }
+
+    case 'workforce_delete_routine': {
+      const rid = String(args.routineId);
+      const r = engine.routines.getRoutine(rid);
+      if (!r) throw new Error(`ROUTINE_NOT_FOUND: ${rid}`);
+      if (sessionUser) {
+        const authz = await engine.kernel.authorizeControlPlaneAction({
+          actor: sessionUser,
+          resourceId: 'cp.owner.routine_manage',
+          isResourceOwner: r.ownerUserId === sessionUser.id,
+        });
+        if (!authz.allowed) throw new Error('ROUTINE_DELETE_DENIED: Only the routine owner or an admin may delete this routine.');
+      }
+      return { removed: engine.routines.deleteRoutine(rid), routineId: rid };
     }
 
     case 'workforce_run_routine': {
@@ -1040,6 +1201,22 @@ export async function executeWorkforceMcpTool(
       }
       engine.routines.setEnabled(rid, Boolean(args.enabled));
       return { routineId: rid, enabled: Boolean(args.enabled) };
+    }
+
+    case 'workforce_handoff': {
+      const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
+      const channelId = String(args.channelId);
+      const liveGuardrail = Boolean(engine.store.getChannelGuardrail(channelId, engine.orgId)?.armed);
+      return executeTypedBotHandoff(engine, {
+        channelId,
+        fromBotId: String(args.fromBotId),
+        targetBotId: String(args.targetBotId),
+        actorUserId,
+        objective: String(args.objective),
+        constraints: Array.isArray(args.constraints) ? args.constraints.map(String) : [],
+        expectedOutput: typeof args.expectedOutput === 'string' ? args.expectedOutput : 'Summary',
+        externalInputGuardrail: liveGuardrail,
+      });
     }
 
     case 'workforce_list_memories': {
@@ -1108,8 +1285,59 @@ export async function executeWorkforceMcpTool(
 
     case 'workforce_export_audit_csv': {
       await assertAdminMcp(engine, context, 'cp.audit.export');
-      const limit = typeof args.limit === 'number' ? args.limit : 500;
-      return { csv: exportAuditCsv(engine.store.listAuditEvents(engine.orgId, limit)) };
+      const events: AuditEvent[] = [];
+      engine.store.streamAuditEvents(
+        engine.orgId,
+        {
+          from: typeof args.from === 'string' ? args.from : undefined,
+          to: typeof args.to === 'string' ? args.to : undefined,
+          decision: typeof args.decision === 'string' ? args.decision : undefined,
+          capability: typeof args.capability === 'string' ? args.capability : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+          order: 'asc',
+        },
+        (batch) => events.push(...batch),
+      );
+      return { csv: exportAuditCsv(events), count: events.length };
+    }
+
+    case 'workforce_export_audit': {
+      await assertAdminMcp(engine, context, 'cp.audit.export');
+      const format =
+        args.format === 'ocsf' || args.format === 'cef' || args.format === 'json' ? args.format : 'csv';
+      const events: AuditEvent[] = [];
+      engine.store.streamAuditEvents(
+        engine.orgId,
+        {
+          from: typeof args.from === 'string' ? args.from : undefined,
+          to: typeof args.to === 'string' ? args.to : undefined,
+          decision: typeof args.decision === 'string' ? args.decision : undefined,
+          capability: typeof args.capability === 'string' ? args.capability : undefined,
+          actorId: typeof args.actorId === 'string' ? args.actorId : undefined,
+          botId: typeof args.botId === 'string' ? args.botId : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+          order: 'asc',
+        },
+        (batch) => events.push(...batch),
+      );
+      const data =
+        format === 'csv'
+          ? exportAuditCsv(events)
+          : format === 'ocsf'
+            ? exportAuditOcsfNdjson(events)
+            : format === 'cef'
+              ? exportAuditCef(events)
+              : JSON.stringify(
+                  {
+                    orgId: engine.orgId,
+                    exportedAt: new Date().toISOString(),
+                    auditChain: engine.store.getAuditChainSummary(engine.orgId),
+                    events,
+                  },
+                  null,
+                  2,
+                );
+      return { format, count: events.length, data };
     }
 
     case 'workforce_revert_checkpoint': {
@@ -1202,21 +1430,26 @@ const ADMIN_ONLY_MCP_TOOLS = new Set([
   'workforce_add_user',
   'workforce_update_user',
   'workforce_provision_setup_architect',
-  'workforce_pause_all_bots',
-  'workforce_resume_all_bots',
   'workforce_register_mcp_server',
-  'workforce_approve_access_request',
-  'workforce_set_vault_secret',
-  'workforce_list_vault_secrets',
-  'workforce_configure_model',
+  'workforce_add_model',
   'workforce_set_default_model',
   'workforce_remove_model',
-  'workforce_configure_idp',
-  'workforce_export_encrypted_backup',
+  'workforce_detect_local_models',
   'workforce_list_bridges',
   'workforce_configure_bridge',
   'workforce_update_bridge',
   'workforce_remove_bridge',
+]);
+
+const SECURITY_ADMIN_MCP_TOOLS = new Set([
+  'workforce_pause_all_bots',
+  'workforce_resume_all_bots',
+]);
+
+const AUDIT_MCP_TOOLS = new Set([
+  'workforce_verify_audit_chain',
+  'workforce_export_audit_csv',
+  'workforce_export_audit',
 ]);
 
 export async function handleMcpJsonRpc(
@@ -1244,9 +1477,14 @@ export async function handleMcpJsonRpc(
       case 'tools/list': {
         const caller = context?.actorUser;
         const callerIsAdmin = !caller || engine.kernel.isOrgAdmin(caller);
-        const tools = callerIsAdmin
-          ? WORKFORCE_MCP_TOOLS
-          : WORKFORCE_MCP_TOOLS.filter((t) => !ADMIN_ONLY_MCP_TOOLS.has(t.name));
+        const callerIsSecAdmin = !caller || engine.kernel.isSecurityAdmin(caller);
+        const callerCanAudit = !caller || engine.kernel.canReadOrgAudit(caller);
+        const tools = WORKFORCE_MCP_TOOLS.filter((t) => {
+          if (ADMIN_ONLY_MCP_TOOLS.has(t.name) && !callerIsAdmin) return false;
+          if (SECURITY_ADMIN_MCP_TOOLS.has(t.name) && !callerIsSecAdmin) return false;
+          if (AUDIT_MCP_TOOLS.has(t.name) && !callerCanAudit) return false;
+          return true;
+        });
         return { jsonrpc: '2.0', id, result: { tools } };
       }
       case 'tools/call': {

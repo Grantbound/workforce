@@ -30,12 +30,27 @@ export interface CircuitBreakerCheck {
   code?: 'BUDGET_USD_EXCEEDED' | 'BUDGET_TOKENS_EXCEEDED' | 'TOOL_CALL_LIMIT_EXCEEDED' | 'GROUP_LOOP_DETECTED';
 }
 
+const MAX_TRACKED_SCOPES = 5_000;
+const MAX_TRACKED_CHANNELS = 5_000;
+
 export class BudgetCircuitBreaker {
   private readonly dailyUsage = new Map<string, UsageRecord>();
   private readonly groupBotStreak = new Map<string, number>();
 
   private todayKey(now = new Date()): string {
     return now.toISOString().slice(0, 10);
+  }
+
+  private pruneStaleUsage(dateKey: string): void {
+    if (this.dailyUsage.size <= MAX_TRACKED_SCOPES) return;
+    for (const [k, rec] of this.dailyUsage.entries()) {
+      if (rec.dateKey !== dateKey) this.dailyUsage.delete(k);
+    }
+    while (this.dailyUsage.size > MAX_TRACKED_SCOPES) {
+      const oldest = this.dailyUsage.keys().next().value;
+      if (oldest === undefined) break;
+      this.dailyUsage.delete(oldest);
+    }
   }
 
   getUsage(scopeKey: string, now = new Date()): UsageRecord {
@@ -46,6 +61,7 @@ export class BudgetCircuitBreaker {
     }
     const fresh: UsageRecord = { dateKey, inputTokens: 0, outputTokens: 0, estimatedUsd: 0 };
     this.dailyUsage.set(scopeKey, fresh);
+    this.pruneStaleUsage(dateKey);
     return fresh;
   }
 
@@ -108,6 +124,11 @@ export class BudgetCircuitBreaker {
     }
     const next = (this.groupBotStreak.get(channelId) ?? 0) + 1;
     this.groupBotStreak.set(channelId, next);
+    while (this.groupBotStreak.size > MAX_TRACKED_CHANNELS) {
+      const oldest = this.groupBotStreak.keys().next().value;
+      if (oldest === undefined) break;
+      this.groupBotStreak.delete(oldest);
+    }
     if (next > merged.maxConsecutiveBotTurnsInGroup) {
       return {
         allowed: false,
@@ -120,5 +141,19 @@ export class BudgetCircuitBreaker {
 
   snapshot(): Record<string, UsageRecord> {
     return Object.fromEntries(this.dailyUsage.entries());
+  }
+
+  importSnapshot(records: Record<string, UsageRecord>, now = new Date()): void {
+    const today = this.todayKey(now);
+    for (const [k, rec] of Object.entries(records)) {
+      if (rec && rec.dateKey === today) {
+        this.dailyUsage.set(k, {
+          dateKey: rec.dateKey,
+          inputTokens: Math.max(0, Number(rec.inputTokens) || 0),
+          outputTokens: Math.max(0, Number(rec.outputTokens) || 0),
+          estimatedUsd: Math.max(0, Number(rec.estimatedUsd) || 0),
+        });
+      }
+    }
   }
 }

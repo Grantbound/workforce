@@ -32,19 +32,21 @@ export interface CheckpointPersistenceHook {
 }
 
 const MAX_SANDBOX_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
-const MAX_CACHED_CHECKPOINTS = 2000;
+const MAX_CACHED_CHECKPOINTS = 500;
+const MAX_CHECKPOINT_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB RAM cap
 
 /**
  * Per-(Bot, PrincipalScope) isolated workspace filesystem jail.
  * - Prevents path traversal and symlink escapes (realpath + segment lstat).
  * - Blocks direct access to `.grantbound-trash/`.
- * - Caps file sizes and in-memory checkpoint cache.
+ * - Caps file sizes and in-memory checkpoint cache by entry count AND total RAM bytes.
  * - Captures pre-write checkpoints for every mutation (persisted when hook is provided).
  * - Routes deletions into versioned `.grantbound-trash/` (never irreversible bulk rm).
  */
 export class BotWorkspaceSandbox {
   private readonly baseDir: string;
-  private readonly checkpoints = new Map<string, FileCheckpoint>();
+  private readonly checkpoints = new Map<string, { cp: FileCheckpoint; bytes: number }>();
+  private cachedCheckpointBytes = 0;
   private readonly hook?: CheckpointPersistenceHook;
 
   constructor(baseDir: string, hook?: CheckpointPersistenceHook) {
@@ -54,10 +56,22 @@ export class BotWorkspaceSandbox {
   }
 
   private cacheCheckpoint(cp: FileCheckpoint): void {
-    this.checkpoints.set(cp.id, cp);
-    while (this.checkpoints.size > MAX_CACHED_CHECKPOINTS) {
+    const bytes = cp.previousContent ? Buffer.byteLength(cp.previousContent, 'utf8') : 256;
+    const prev = this.checkpoints.get(cp.id);
+    if (prev) {
+      this.cachedCheckpointBytes -= prev.bytes;
+      this.checkpoints.delete(cp.id);
+    }
+    this.checkpoints.set(cp.id, { cp, bytes });
+    this.cachedCheckpointBytes += bytes;
+    while (
+      this.checkpoints.size > MAX_CACHED_CHECKPOINTS ||
+      (this.cachedCheckpointBytes > MAX_CHECKPOINT_CACHE_BYTES && this.checkpoints.size > 1)
+    ) {
       const oldestKey = this.checkpoints.keys().next().value;
       if (oldestKey === undefined) break;
+      const entry = this.checkpoints.get(oldestKey);
+      if (entry) this.cachedCheckpointBytes -= entry.bytes;
       this.checkpoints.delete(oldestKey);
     }
   }
@@ -139,7 +153,13 @@ export class BotWorkspaceSandbox {
     const root = this.sandboxRoot(botId, scopeKey);
     const target = this.resolveSafePath(root, relPath);
     const existedBefore = existsSync(target);
-    const previousContent = existedBefore ? readFileSync(target, 'utf8') : undefined;
+    let previousContent: string | undefined;
+    if (existedBefore) {
+      const st = statSync(target);
+      if (st.isFile() && st.size <= MAX_SANDBOX_FILE_BYTES) {
+        previousContent = readFileSync(target, 'utf8');
+      }
+    }
 
     const checkpoint: FileCheckpoint = {
       id: `chk_${randomUUID()}`,
@@ -175,6 +195,13 @@ export class BotWorkspaceSandbox {
       throw new Error(`FILE_NOT_FOUND: ${relPath}`);
     }
 
+    const st = statSync(target);
+    if (!st.isFile()) {
+      throw new Error(`SANDBOX_NOT_A_FILE: ${relPath}`);
+    }
+    if (st.size > MAX_SANDBOX_FILE_BYTES) {
+      throw new Error(`SANDBOX_FILE_TOO_LARGE: File exceeds ${MAX_SANDBOX_FILE_BYTES} bytes limit.`);
+    }
     const previousContent = readFileSync(target, 'utf8');
     const trashRel = `.grantbound-trash/${Date.now()}_${randomUUID()}_${relPath.replace(/\//g, '__')}`;
     const trashAbs = resolve(root, trashRel);
@@ -218,7 +245,7 @@ export class BotWorkspaceSandbox {
 
   getCheckpoint(checkpointId: string): FileCheckpoint | undefined {
     const mem = this.checkpoints.get(checkpointId);
-    if (mem) return mem;
+    if (mem) return mem.cp;
     const loaded = this.hook?.onLoad(checkpointId);
     if (loaded) this.cacheCheckpoint(loaded);
     return loaded;

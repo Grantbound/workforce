@@ -44,6 +44,15 @@ export class KillSwitchController {
     return this.frozenOrgs.has(orgId) || this.frozenBots.has(botId);
   }
 
+  isOrgFrozen(orgId: string): boolean {
+    return this.frozenOrgs.has(orgId);
+  }
+
+  hydrateOrgFrozen(orgId: string, frozen: boolean): void {
+    if (frozen) this.frozenOrgs.add(orgId);
+    else this.frozenOrgs.delete(orgId);
+  }
+
   unfreezeBot(botId: string): void {
     this.frozenBots.delete(botId);
   }

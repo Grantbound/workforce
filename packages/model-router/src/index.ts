@@ -22,7 +22,7 @@ import {
 } from './ssrf.js';
 
 export { BudgetCircuitBreaker, DEFAULT_BUDGET_POLICY, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
-export { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent } from './cloud-providers.js';
+export { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent, signAwsSigV4Headers } from './cloud-providers.js';
 export { redactText, DEFAULT_DLP_RULES, type DlpRule, type RedactionResult } from './dlp.js';
 export {
   assertSafeOutboundUrl,
@@ -69,6 +69,7 @@ export interface RouterMessage {
   content: string;
   toolCallId?: string;
   toolName?: string;
+  toolCalls?: RouterToolCall[];
 }
 
 export interface RouterToolSpec {
@@ -94,6 +95,8 @@ export interface ModelTurnRequest {
   enableDlp?: boolean;
   extraSecrets?: readonly { name: string; value: string }[];
   signal?: AbortSignal;
+  timeoutMs?: number;
+  onTextDelta?: (delta: string) => void;
 }
 
 export interface ModelTurnResponse {
@@ -107,6 +110,7 @@ export interface ModelTurnResponse {
     estimatedUsd: number;
   };
   dlpRedactions: number;
+  streamed?: boolean;
 }
 
 export async function detectLocalProviders(): Promise<LocalProviderDetection> {
@@ -304,6 +308,44 @@ export class ModelRouter {
     }
   }
 
+  private listCandidateEndpoints(sensitivity: DataSensitivity = 'confidential', preferredEndpointId?: string): ModelEndpoint[] {
+    const primary = this.selectEndpoint(sensitivity, preferredEndpointId);
+    const requireSovereign = sensitivity === 'restricted';
+    const fallbacks = [...this.endpoints.values()].filter(
+      (e) => e.id !== primary.id && e.provider !== 'local-sim' && (!requireSovereign || e.sovereignVpcOnly),
+    );
+    return [primary, ...fallbacks];
+  }
+
+  private async invokeEndpointOnce(
+    endpoint: ModelEndpoint,
+    messages: RouterMessage[],
+    tools: RouterToolSpec[],
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    onTextDelta?: (delta: string) => void,
+  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
+    if (endpoint.provider === 'local-sim') {
+      return this.runLocalSim(messages, tools);
+    }
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+    if (endpoint.provider === 'anthropic') {
+      return this.callAnthropic(endpoint, messages, tools, combinedSignal, onTextDelta);
+    }
+    if (endpoint.provider === 'gemini') {
+      return callGeminiGenerateContent(endpoint, messages, tools, combinedSignal);
+    }
+    if (endpoint.provider === 'bedrock') {
+      return callBedrockConverse(endpoint, messages, tools, combinedSignal);
+    }
+    if (endpoint.provider === 'vertex') {
+      return callVertexGenerateContent(endpoint, messages, tools, combinedSignal);
+    }
+    return this.callOpenAiCompat(endpoint, messages, tools, combinedSignal, onTextDelta);
+  }
+
   async complete(req: ModelTurnRequest): Promise<ModelTurnResponse> {
     if (req.signal?.aborted) {
       throw new Error('RUN_ABORTED: Killed out-of-band before model call.');
@@ -314,7 +356,7 @@ export class ModelRouter {
       throw new Error(`${budgetCheck.code}: ${budgetCheck.reason}`);
     }
 
-    const endpoint = this.selectEndpoint(req.sensitivity ?? 'confidential', req.preferredEndpointId);
+    const candidates = this.listCandidateEndpoints(req.sensitivity ?? 'confidential', req.preferredEndpointId);
 
     let dlpRedactions = 0;
     const sanitizedMessages = req.messages.map((m) => {
@@ -325,31 +367,56 @@ export class ModelRouter {
     });
     this.dlpRedactionTotal += dlpRedactions;
 
-    let result: { text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number };
+    const timeoutMs = req.timeoutMs ?? 60_000;
+    let chosenEndpoint = candidates[0]!;
+    let result: { text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean } | undefined;
+    let lastError: unknown;
 
-    if (endpoint.provider === 'local-sim') {
-      result = this.runLocalSim(sanitizedMessages, req.tools ?? []);
-    } else if (endpoint.provider === 'anthropic') {
-      result = await this.callAnthropic(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
-    } else if (endpoint.provider === 'gemini') {
-      result = await callGeminiGenerateContent(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
-    } else if (endpoint.provider === 'bedrock') {
-      result = await callBedrockConverse(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
-    } else if (endpoint.provider === 'vertex') {
-      result = await callVertexGenerateContent(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
-    } else {
-      result = await this.callOpenAiCompat(endpoint, sanitizedMessages, req.tools ?? [], req.signal);
+    for (const endpoint of candidates) {
+      chosenEndpoint = endpoint;
+      const maxAttempts = endpoint.provider === 'local-sim' ? 1 : 3;
+      let endpointSucceeded = false;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (req.signal?.aborted) {
+          throw new Error('RUN_ABORTED: Killed out-of-band during model call.');
+        }
+        try {
+          result = await this.invokeEndpointOnce(
+            endpoint,
+            sanitizedMessages,
+            req.tools ?? [],
+            req.signal,
+            timeoutMs,
+            req.onTextDelta,
+          );
+          endpointSucceeded = true;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (req.signal?.aborted || !isRetryableModelError(err) || attempt === maxAttempts) {
+            break;
+          }
+          const backoffMs = Math.min(2000, 250 * 2 ** (attempt - 1));
+          await sleepWithAbort(backoffMs, req.signal);
+        }
+      }
+      if (endpointSucceeded) break;
+    }
+
+    if (!result) {
+      throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'MODEL_CALL_FAILED'));
     }
 
     const estimatedUsd =
-      (result.inputTokens / 1000) * (endpoint.costPer1kInputUsd ?? 0) +
-      (result.outputTokens / 1000) * (endpoint.costPer1kOutputUsd ?? 0);
+      (result.inputTokens / 1000) * (chosenEndpoint.costPer1kInputUsd ?? 0) +
+      (result.outputTokens / 1000) * (chosenEndpoint.costPer1kOutputUsd ?? 0);
 
     this.circuitBreaker.recordUsage(req.scopeKey, result.inputTokens, result.outputTokens, estimatedUsd);
 
     return {
-      endpointId: endpoint.id,
-      model: endpoint.model,
+      endpointId: chosenEndpoint.id,
+      model: chosenEndpoint.model,
       text: result.text,
       toolCalls: result.toolCalls,
       usage: {
@@ -358,6 +425,7 @@ export class ModelRouter {
         estimatedUsd: Number(estimatedUsd.toFixed(6)),
       },
       dlpRedactions,
+      streamed: result.streamed,
     };
   }
 
@@ -366,25 +434,61 @@ export class ModelRouter {
     messages: RouterMessage[],
     tools: RouterToolSpec[],
     signal?: AbortSignal,
-  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number }> {
+    onTextDelta?: (delta: string) => void,
+  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
     let base = (endpoint.baseUrl ?? (endpoint.provider === 'ollama' ? 'http://127.0.0.1:11434/v1' : 'https://api.openai.com/v1')).replace(/\/$/, '');
+    const isAzureFoundry = base.includes('.openai.azure.com') || base.includes('.services.ai.azure.com');
     if (endpoint.provider === 'ollama' && !base.endsWith('/v1')) {
       base = `${base}/v1`;
     }
-    const targetUrl = `${base}/chat/completions`;
+    const targetUrl = base.includes('/chat/completions')
+      ? base
+      : isAzureFoundry && base.includes('/openai/deployments/')
+        ? `${base}/chat/completions${base.includes('api-version=') ? '' : '?api-version=2024-10-21'}`
+        : `${base}/chat/completions`;
     const allowHttpLoopback = endpoint.provider === 'ollama' || endpoint.provider === 'mlx' || endpoint.provider === 'vllm';
-    await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback, allowPrivateVpc: false });
+    await assertSafeOutboundUrl(targetUrl, {
+      allowHttpLoopback,
+      allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+    });
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (endpoint.apiKey) headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
+    if (endpoint.apiKey) {
+      if (isAzureFoundry) {
+        headers['api-key'] = endpoint.apiKey;
+      } else {
+        headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
+      }
+    }
 
+    const serializedMessages = messages.map((m) => {
+      if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+        return {
+          role: 'assistant',
+          content: m.content || null,
+          tool_calls: m.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: { name: tc.name, arguments: JSON.stringify(tc.arguments ?? {}) },
+          })),
+        };
+      }
+      if (m.role === 'tool') {
+        return {
+          role: 'tool',
+          tool_call_id: m.toolCallId ?? `tc_${Date.now()}`,
+          ...(m.toolName ? { name: m.toolName } : {}),
+          content: m.content,
+        };
+      }
+      return { role: m.role, content: m.content };
+    });
+
+    const wantStream = Boolean(onTextDelta) && tools.length === 0;
     const body: Record<string, unknown> = {
       model: endpoint.model,
-      messages: messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-        ...(m.toolCallId ? { tool_call_id: m.toolCallId } : {}),
-      })),
+      messages: serializedMessages,
+      ...(wantStream ? { stream: true } : {}),
     };
     if (tools.length > 0) {
       body['tools'] = tools.map((t) => ({
@@ -403,6 +507,52 @@ export class ModelRouter {
     if (!res.ok) {
       throw new Error(`MODEL_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
     }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    if (wantStream && contentType.includes('text/event-stream') && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let fullText = '';
+      let promptTokens = 0;
+      let completionTokens = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const chunk = JSON.parse(payload) as {
+              choices?: Array<{ delta?: { content?: string } }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            };
+            const delta = chunk.choices?.[0]?.delta?.content;
+            if (delta) {
+              fullText += delta;
+              onTextDelta?.(delta);
+            }
+            if (chunk.usage?.prompt_tokens) promptTokens = chunk.usage.prompt_tokens;
+            if (chunk.usage?.completion_tokens) completionTokens = chunk.usage.completion_tokens;
+          } catch {
+            // ignore partial SSE comments
+          }
+        }
+      }
+      return {
+        text: fullText,
+        toolCalls: [],
+        inputTokens: promptTokens || estimateTokens(messages),
+        outputTokens: completionTokens || Math.ceil(fullText.length / 4),
+        streamed: true,
+      };
+    }
+
     const json = (await res.json()) as {
       choices?: Array<{
         message?: {
@@ -423,6 +573,7 @@ export class ModelRouter {
       toolCalls,
       inputTokens: json.usage?.prompt_tokens ?? estimateTokens(messages),
       outputTokens: json.usage?.completion_tokens ?? Math.ceil((msg?.content?.length ?? 0) / 4),
+      streamed: false,
     };
   }
 
@@ -431,25 +582,58 @@ export class ModelRouter {
     messages: RouterMessage[],
     tools: RouterToolSpec[],
     signal?: AbortSignal,
-  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number }> {
+    onTextDelta?: (delta: string) => void,
+  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
     const base = (endpoint.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
     const targetUrl = `${base}/v1/messages`;
-    await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback: false, allowPrivateVpc: false });
+    await assertSafeOutboundUrl(targetUrl, {
+      allowHttpLoopback: false,
+      allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+    });
 
     const systemPrompt = messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
       .join('\n\n');
-    const nonSystem = messages.filter((m) => m.role !== 'system');
 
+    const anthropicMessages: Array<Record<string, unknown>> = [];
+    for (const m of messages) {
+      if (m.role === 'system') continue;
+      if (m.role === 'assistant') {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (m.content) blocks.push({ type: 'text', text: m.content });
+        for (const tc of m.toolCalls ?? []) {
+          blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments ?? {} });
+        }
+        if (blocks.length > 0) {
+          anthropicMessages.push({ role: 'assistant', content: blocks });
+        }
+        continue;
+      }
+      if (m.role === 'tool') {
+        const resultBlock = {
+          type: 'tool_result',
+          tool_use_id: m.toolCallId ?? `tc_${Date.now()}`,
+          content: m.content,
+        };
+        const prev = anthropicMessages[anthropicMessages.length - 1];
+        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+          (prev.content as Array<Record<string, unknown>>).push(resultBlock);
+        } else {
+          anthropicMessages.push({ role: 'user', content: [resultBlock] });
+        }
+        continue;
+      }
+      anthropicMessages.push({ role: 'user', content: m.content });
+    }
+
+    const wantStream = Boolean(onTextDelta) && tools.length === 0;
     const body: Record<string, unknown> = {
       model: endpoint.model,
       max_tokens: 2048,
       ...(systemPrompt ? { system: systemPrompt } : {}),
-      messages: nonSystem.map((m) => ({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: m.content,
-      })),
+      messages: anthropicMessages,
+      ...(wantStream ? { stream: true } : {}),
     };
     if (tools.length > 0) {
       body['tools'] = tools.map((t) => ({
@@ -473,6 +657,53 @@ export class ModelRouter {
     if (!res.ok) {
       throw new Error(`ANTHROPIC_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
     }
+
+    const contentType = res.headers.get('content-type') ?? '';
+    if (wantStream && contentType.includes('text/event-stream') && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let fullText = '';
+      let inputTokens = 0;
+      let outputTokens = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          try {
+            const ev = JSON.parse(payload) as {
+              type?: string;
+              delta?: { type?: string; text?: string };
+              message?: { usage?: { input_tokens?: number } };
+              usage?: { output_tokens?: number };
+            };
+            if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) {
+              fullText += ev.delta.text;
+              onTextDelta?.(ev.delta.text);
+            }
+            if (ev.message?.usage?.input_tokens) inputTokens = ev.message.usage.input_tokens;
+            if (ev.usage?.output_tokens) outputTokens = ev.usage.output_tokens;
+          } catch {
+            // ignore non-JSON lines
+          }
+        }
+      }
+      return {
+        text: fullText,
+        toolCalls: [],
+        inputTokens: inputTokens || estimateTokens(messages),
+        outputTokens: outputTokens || Math.ceil(fullText.length / 4),
+        streamed: true,
+      };
+    }
+
     const json = (await res.json()) as {
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
       usage?: { input_tokens?: number; output_tokens?: number };
@@ -490,6 +721,7 @@ export class ModelRouter {
       toolCalls,
       inputTokens: json.usage?.input_tokens ?? estimateTokens(messages),
       outputTokens: json.usage?.output_tokens ?? Math.ceil(textParts.join('').length / 4),
+      streamed: false,
     };
   }
 
@@ -596,6 +828,42 @@ export class ModelRouter {
         outputTokens: 24,
       };
     }
+    if (lower.includes('handoff to ') && hasTool('bot_handoff')) {
+      const m = lastUser.match(/handoff to\s+@?([a-zA-Z0-9_-]+)/i);
+      const targetBot = m?.[1] ?? 'secops';
+      return {
+        text: `Delegating task to @${targetBot} via Grantbound typed handoff...`,
+        toolCalls: [
+          {
+            id: `tc_${Date.now()}`,
+            name: 'bot_handoff',
+            arguments: {
+              targetBot,
+              objective: lastUser,
+              constraints: ['Obey channel permissions and Priority-50 guardrails'],
+              expectedOutput: 'Concise findings summary',
+            },
+          },
+        ],
+        inputTokens,
+        outputTokens: 28,
+      };
+    }
+    if (lower.includes('ask human:') && hasTool('human_ask')) {
+      const question = lastUser.split(/ask human:/i)[1]?.trim() || 'Please clarify how you would like to proceed.';
+      return {
+        text: 'Escalating question to human reviewer...',
+        toolCalls: [
+          {
+            id: `tc_${Date.now()}`,
+            name: 'human_ask',
+            arguments: { question, reason: 'Clarification required before taking action' },
+          },
+        ],
+        inputTokens,
+        outputTokens: 22,
+      };
+    }
 
     // Setup Architect deterministic intents (useful when offline / testing before adding live API keys)
     if ((lower.includes('create coworker') || lower.includes('create bot') || lower.includes('set up a bot')) && hasTool('workforce_create_bot')) {
@@ -658,6 +926,32 @@ export class ModelRouter {
     const text = `Acknowledged inside Grantbound Workforce (sovereign offline router). Authorized tools available: ${tools.map((t) => t.name).join(', ') || 'none'}.`;
     return { text, toolCalls: [], inputTokens, outputTokens: Math.ceil(text.length / 4) };
   }
+}
+
+function isRetryableModelError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/SSRF_|DATA_CLASSIFICATION_BLOCKED|BUDGET_|RUN_ABORTED/.test(msg)) return false;
+  if (/HTTP_(429|500|502|503|504)\b/.test(msg)) return true;
+  if (/fetch failed|ECONNRESET|ETIMEDOUT|TimeoutError|AbortError/i.test(msg)) return true;
+  return false;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('RUN_ABORTED: Killed out-of-band during retry backoff.'));
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(new Error('RUN_ABORTED: Killed out-of-band during retry backoff.'));
+      },
+      { once: true },
+    );
+  });
 }
 
 function estimateTokens(messages: RouterMessage[]): number {

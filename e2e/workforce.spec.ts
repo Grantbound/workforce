@@ -82,7 +82,12 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     let restarting = false;
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
-        if (restarting && msg.text().includes('ERR_INCOMPLETE_CHUNKED_ENCODING')) return;
+        if (
+          restarting &&
+          (msg.text().includes('ERR_INCOMPLETE_CHUNKED_ENCODING') || msg.text().includes('ERR_CONNECTION_REFUSED'))
+        ) {
+          return;
+        }
         consoleErrors.push(msg.text());
       }
     });
@@ -337,7 +342,7 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await page.getByRole('button', { name: '+ Add Team Member' }).click();
     await page.getByPlaceholder('e.g. Jordan Lee').fill('Jordan Lee');
     await page.getByPlaceholder('jordan@company.com').fill('jordan@acme.test');
-    await page.getByPlaceholder('Leave blank to let them set it on first sign-in').fill('jordan-pass-123');
+    await page.getByPlaceholder('Minimum 8 characters').fill('jordan-pass-123');
     await page.locator('.modal-sheet').getByRole('button', { name: 'Add Team Member' }).click();
     const jordanRow = page.locator('tr', { hasText: 'Jordan Lee' });
     await expect(jordanRow).toBeVisible();
@@ -348,7 +353,7 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await page.getByRole('button', { name: '+ Add Team Member' }).click();
     await page.getByPlaceholder('e.g. Jordan Lee').fill('Sam Taylor');
     await page.getByPlaceholder('jordan@company.com').fill('sam@acme.test');
-    await page.getByPlaceholder('Leave blank to let them set it on first sign-in').fill('sam-pass-123');
+    await page.getByPlaceholder('Minimum 8 characters').fill('sam-pass-123');
     await page.locator('.modal-sheet').getByRole('button', { name: 'Add Team Member' }).click();
     await expect(page.locator('tr', { hasText: 'Sam Taylor' })).toBeVisible();
 
@@ -427,7 +432,7 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await page.locator('.nav-item', { hasText: 'Settings' }).click();
     await expect(page.getByRole('button', { name: 'Workspace & Security' })).toHaveCount(0);
     await page.getByRole('button', { name: /Team Directory/i }).click();
-    await expect(page.getByText('Read-Only')).toBeVisible();
+    await expect(page.getByText('Read-Only', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '+ Add Team Member' })).toHaveCount(0);
 
     // Log out and sign back in as Alex Rivera (Admin) and verify Admin controls are restored

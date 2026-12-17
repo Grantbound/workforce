@@ -5,11 +5,24 @@ function isSafeHref(href: string): boolean {
   return trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('mailto:');
 }
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function isHorizontalRule(line: string): boolean {
+  return /^(\*\s*){3,}$|^(-\s*){3,}$|^(_\s*){3,}$/.test(line.trim());
+}
+
+function isTableStart(lines: string[], i: number): boolean {
+  return (
+    i + 1 < lines.length &&
+    lines[i]!.includes('|') &&
+    /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]!)
+  );
+}
+
+function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
+  if (depth > 4) return [text];
   const nodes: ReactNode[] = [];
-  // Matches: `code`, **bold**, __bold__, ~~strike~~, *italic*, _italic_, [label](url)
+  // Matches: `code`, **bold**, __bold__, ~~strike~~, *italic*, _italic_ (non-word bounded), [label](url with optional 1-level balanced parens)
   const tokenRe =
-    /(`[^`]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]]+\]\(([^)\s]+)\))/g;
+    /(`[^`]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?<![a-zA-Z0-9_])_[^_\n]+_(?![a-zA-Z0-9_])|\[[^\]]+\]\((?:[^()\s]+|\([^()\s]*\))+\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -27,11 +40,11 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
         </code>,
       );
     } else if ((tok.startsWith('**') && tok.endsWith('**')) || (tok.startsWith('__') && tok.endsWith('__'))) {
-      nodes.push(<strong key={key}>{renderInline(tok.slice(2, -2), key)}</strong>);
+      nodes.push(<strong key={key}>{renderInline(tok.slice(2, -2), key, depth + 1)}</strong>);
     } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
-      nodes.push(<del key={key}>{renderInline(tok.slice(2, -2), key)}</del>);
-    } else if (tok.startsWith('*') && tok.endsWith('*')) {
-      nodes.push(<em key={key}>{renderInline(tok.slice(1, -1), key)}</em>);
+      nodes.push(<del key={key}>{renderInline(tok.slice(2, -2), key, depth + 1)}</del>);
+    } else if ((tok.startsWith('*') && tok.endsWith('*')) || (tok.startsWith('_') && tok.endsWith('_'))) {
+      nodes.push(<em key={key}>{renderInline(tok.slice(1, -1), key, depth + 1)}</em>);
     } else if (tok.startsWith('[')) {
       const closeBracket = tok.indexOf('](');
       const label = tok.slice(1, closeBracket);
@@ -39,11 +52,11 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       if (isSafeHref(href)) {
         nodes.push(
           <a key={key} href={href} target="_blank" rel="noopener noreferrer" className="md-link">
-            {label}
+            {renderInline(label, key, depth + 1)}
           </a>,
         );
       } else {
-        nodes.push(label);
+        nodes.push(renderInline(label, key, depth + 1));
       }
     } else {
       nodes.push(tok);
@@ -66,8 +79,8 @@ function MarkdownTextInner(props: { content: string }) {
   while (i < lines.length) {
     const line = lines[i]!;
 
-    // Fenced code block
-    const fenceMatch = line.match(/^```([a-zA-Z0-9_-]*)\s*$/);
+    // Fenced code block (supports languages like c++, c#, objective-c, ts+jsx, etc.)
+    const fenceMatch = line.match(/^```([^\s`]*)\s*$/);
     if (fenceMatch) {
       const lang = fenceMatch[1] || '';
       const codeLines: string[] = [];
@@ -94,8 +107,8 @@ function MarkdownTextInner(props: { content: string }) {
       continue;
     }
 
-    // Headings (# / ## / ###)
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    // Headings (# through ######)
+    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1]!.length;
       const text = headingMatch[2]!;
@@ -108,7 +121,7 @@ function MarkdownTextInner(props: { content: string }) {
     }
 
     // Horizontal rule
-    if (/^(\*\s*){3,}$|^(-\s*){3,}$|^(_\s*){3,}$/.test(line.trim())) {
+    if (isHorizontalRule(line)) {
       blocks.push(<hr key={`b-${blockKey++}`} className="md-hr" />);
       i++;
       continue;
@@ -131,11 +144,7 @@ function MarkdownTextInner(props: { content: string }) {
     }
 
     // Markdown table
-    if (
-      line.includes('|') &&
-      i + 1 < lines.length &&
-      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]!)
-    ) {
+    if (isTableStart(lines, i)) {
       const parseRow = (row: string) =>
         row
           .trim()
@@ -212,13 +221,15 @@ function MarkdownTextInner(props: { content: string }) {
       continue;
     }
 
-    // Paragraph (group consecutive non-special lines)
+    // Paragraph (group consecutive non-special lines; stop cleanly before tables, HRs, headings, lists, fences, quotes)
     const paraLines: string[] = [];
     while (
       i < lines.length &&
       lines[i]!.trim() !== '' &&
       !lines[i]!.startsWith('```') &&
-      !/^#{1,4}\s+/.test(lines[i]!) &&
+      !/^#{1,6}\s+/.test(lines[i]!) &&
+      !isHorizontalRule(lines[i]!) &&
+      !isTableStart(lines, i) &&
       !/^\s*[-*•]\s+/.test(lines[i]!) &&
       !/^\s*\d+\.\s+/.test(lines[i]!) &&
       !lines[i]!.trimStart().startsWith('> ')
