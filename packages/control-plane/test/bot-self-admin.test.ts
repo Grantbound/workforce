@@ -430,3 +430,81 @@ test('team_admin can manage only their own team via bot self-admin tools and is 
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('runtime permissions prompt and effective turn tools reflect exact bot grants, channel ceiling, and user role', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'gb-bot-perms-prompt-'));
+  const engine = new WorkforceEngine({ dataDir });
+  try {
+    const owner = engine.createUser({
+      email: 'owner@acme.test',
+      displayName: 'Alex Owner',
+      roles: ['owner', 'admin', 'member'],
+    });
+    const bot = engine.createBot({
+      ownerUserId: owner.id,
+      name: 'Ops Admin Bot',
+      rolePrompt: 'You help manage workspace operations.',
+      egressPolicy: 'allowlist_only',
+      egressAllowlist: ['api.github.com', 'salesforce.com'],
+      dailyBudgetUsd: 12.5,
+      allowedCapabilities: ['workspace_read', 'workforce_manage'],
+    });
+    const directChannel = engine.createChannel({
+      kind: 'direct',
+      createdByUserId: owner.id,
+      name: 'Ops Admin Bot (Direct)',
+      memberUserIds: [owner.id],
+      botIds: [bot.id],
+    });
+
+    // 1. Direct interactive turn: expands workforce_manage into all 3 admin tools
+    const interactive = engine.resolveEffectiveTurnTools(bot, directChannel, 'person');
+    assert.ok(interactive.effectiveCapIds.includes('workspace_read'));
+    assert.ok(interactive.effectiveCapIds.includes('workforce_admin_read'));
+    assert.ok(interactive.effectiveCapIds.includes('workforce_admin_routine'));
+    assert.ok(interactive.effectiveCapIds.includes('workforce_admin_high_risk'));
+
+    const prompt = engine.buildRuntimePermissionsContext({
+      bot,
+      actor: owner,
+      channel: directChannel,
+      initiatorKind: 'person',
+      guardrailArmed: false,
+      effectiveCapIds: interactive.effectiveCapIds,
+      tools: interactive.tools,
+    });
+    assert.ok(prompt.includes('Grantbound Admin Mode (`workforce_manage`): ENABLED'));
+    assert.ok(prompt.includes('`workforce_admin_read`'));
+    assert.ok(prompt.includes('`workforce_admin_high_risk`'));
+    assert.ok(prompt.includes('api.github.com, salesforce.com'));
+    assert.ok(prompt.includes('$12.50/day'));
+    assert.ok(prompt.includes('Alex Owner'));
+    assert.ok(prompt.includes('owner, admin, member'));
+    assert.ok(prompt.includes('Standard Capabilities NOT Granted:'));
+    assert.ok(prompt.includes('computer_shell'));
+
+    // 2. Unattended routine turn: hides admin mutation tools
+    const unattended = engine.resolveEffectiveTurnTools(bot, directChannel, 'routine');
+    assert.ok(unattended.effectiveCapIds.includes('workforce_admin_read'));
+    assert.ok(!unattended.effectiveCapIds.includes('workforce_admin_routine'));
+    assert.ok(!unattended.effectiveCapIds.includes('workforce_admin_high_risk'));
+
+    // 3. Channel capability ceiling restricts effective turn tools
+    const restrictedChannel = engine.createChannel({
+      kind: 'group_multi_bot',
+      createdByUserId: owner.id,
+      name: '#read-only-room',
+      memberUserIds: [owner.id],
+      botIds: [bot.id],
+      permissions: {
+        allowedCapabilities: ['workspace_read'],
+      },
+    });
+    const ceilingResult = engine.resolveEffectiveTurnTools(bot, restrictedChannel, 'person');
+    assert.deepEqual(ceilingResult.effectiveCapIds, ['workspace_read']);
+  } finally {
+    engine.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+

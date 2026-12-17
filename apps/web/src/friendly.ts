@@ -54,6 +54,12 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     category: 'Files',
     description: 'Remove a file from the coworker workspace.',
   },
+  external_inbox_read: {
+    title: 'Read external emails or messages',
+    shortLabel: 'Read External Inbox',
+    category: 'Email',
+    description: 'Read incoming external emails or messages (automatically arms the external-input safety guardrail).',
+  },
   mail_send: {
     title: 'Send an email',
     shortLabel: 'Send Email',
@@ -71,6 +77,12 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     shortLabel: 'Run Commands',
     category: 'Terminal',
     description: 'Execute a command inside the coworker computer.',
+  },
+  connector_search_tools: {
+    title: 'Search connected app tools',
+    shortLabel: 'Search App Tools',
+    category: 'Apps & Integrations',
+    description: 'Discover available tools across connected company apps and MCP servers.',
   },
   connector_invoke: {
     title: 'Use a connected app',

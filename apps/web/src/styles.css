@@ -1491,6 +1491,37 @@ code, pre {
   margin-top: -6px;
 }
 
+.admin-cap-card {
+  margin-top: 4px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin-cap-card.enabled {
+  border-color: rgba(79, 70, 229, 0.45);
+  background: rgba(79, 70, 229, 0.06);
+}
+
+.admin-cap-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.admin-cap-card-note {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .modal-close-btn {
   width: 30px;
   height: 30px;

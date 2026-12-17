@@ -28,6 +28,7 @@ import { createWorkforceAdminHandlers } from './bot-admin.js';
 import { MessagingBridgeManager } from './bridges.js';
 import { executeTypedBotHandoff } from './handoff.js';
 import {
+  CORE_CAPABILITY_IDS,
   GrantboundKernel,
   SETUP_CAPABILITY_IDS,
   WORKFORCE_ADMIN_CAPABILITY_IDS,
@@ -1631,6 +1632,127 @@ export class WorkforceEngine {
     return /\.(?:read|search|list|query|fetch|get)\b/i.test(toolName);
   }
 
+  /**
+   * Computes the exact tool set and capability IDs available to a coworker for a given turn,
+   * intersecting bot capabilities with any channel capability ceiling and interactive-only rules.
+   */
+  resolveEffectiveTurnTools(
+    bot: BotProfile,
+    channel: Channel,
+    initiatorKind: InitiatorKind,
+  ): { effectiveCapIds: string[]; tools: RouterToolSpec[] } {
+    const rawCeiling = channel.permissions?.allowedCapabilities;
+    let ceilingSet: Set<string> | null = null;
+    if (Array.isArray(rawCeiling) && rawCeiling.length > 0) {
+      ceilingSet = new Set<string>();
+      for (const capId of rawCeiling) {
+        if (capId === WORKFORCE_MANAGE_BUNDLE_ID) {
+          for (const adminCap of WORKFORCE_ADMIN_CAPABILITY_IDS) ceilingSet.add(adminCap);
+        } else {
+          ceilingSet.add(capId);
+        }
+      }
+    }
+
+    const effectiveCapIds: string[] = [];
+    const tools: RouterToolSpec[] = [];
+    for (const capId of this.kernel.expandBotCapabilityIds(bot)) {
+      // Hide Grantbound admin mutation tools outside interactive human turns (also hard-denied at Priority 49)
+      if (
+        initiatorKind !== 'person' &&
+        (capId === 'workforce_admin_routine' || capId === 'workforce_admin_high_risk')
+      ) {
+        continue;
+      }
+      const res = this.kernel.gb.getResource(capId);
+      if (res && res.type === 'capability' && 'inputSchema' in res) {
+        if (!ceilingSet || ceilingSet.has(capId)) {
+          effectiveCapIds.push(capId);
+        }
+        tools.push({
+          name: res.id,
+          description: res.description ?? res.id,
+          inputSchema: res.inputSchema as Record<string, unknown>,
+        });
+      }
+    }
+    return { effectiveCapIds, tools };
+  }
+
+  /**
+   * Builds an authoritative, live Grantbound permissions & runtime context block injected into
+   * the coworker's system prompt on every turn so the bot always knows what it can and cannot do.
+   */
+  buildRuntimePermissionsContext(params: {
+    bot: BotProfile;
+    actor: WorkforceUser;
+    channel: Channel;
+    initiatorKind: InitiatorKind;
+    guardrailArmed: boolean;
+    guardrailTriggerUri?: string;
+    effectiveCapIds: string[];
+    tools: RouterToolSpec[];
+  }): string {
+    const { bot, actor, channel, initiatorKind, guardrailArmed, guardrailTriggerUri, effectiveCapIds, tools } = params;
+    const effectiveSet = new Set(effectiveCapIds);
+    const effectiveTools = tools.filter((t) => effectiveSet.has(t.name));
+    const hasWorkforceManage = bot.allowedCapabilities.includes(WORKFORCE_MANAGE_BUNDLE_ID);
+    const notGrantedCore = CORE_CAPABILITY_IDS.filter((capId) => !effectiveSet.has(capId));
+
+    const egressSummary =
+      bot.egressPolicy === 'deny_all'
+        ? 'No internet access (deny_all)'
+        : bot.egressPolicy === 'internal_only'
+          ? 'Internal network only (internal_only)'
+          : `Allowed websites only (${(bot.egressAllowlist ?? []).length > 0 ? (bot.egressAllowlist ?? []).join(', ') : 'none configured'})`;
+
+    const toolLines =
+      effectiveTools.length > 0
+        ? effectiveTools.map((t) => `- \`${t.name}\`: ${t.description}`).join('\n')
+        : '- (None — text-only conversation in this turn)';
+
+    const adminModeLine = hasWorkforceManage
+      ? initiatorKind === 'person'
+        ? 'Grantbound Admin Mode (`workforce_manage`): ENABLED. You may inspect and manage Grantbound Workforce (users, roles, teams, coworkers, channels, routines, apps, and bridges) using `workforce_admin_read`, `workforce_admin_routine`, and `workforce_admin_high_risk`, strictly bounded by the messaging user\'s workspace role. High-risk changes (role edits, user deactivation, session revocation, security policy edits, or deletions) automatically pause for 1-click human approval.'
+        : 'Grantbound Admin Mode (`workforce_manage`): READ-ONLY in this unattended turn (routine/handoff). Admin write/delete actions are blocked outside direct human chat.'
+      : 'Grantbound Admin Mode (`workforce_manage`): NOT ENABLED. You cannot modify Grantbound users, roles, teams, coworkers, channels, routines, apps, or bridges unless a workspace admin enables "Manage Grantbound (Admin)" in Coworker Settings.';
+
+    const channelRules: string[] = [];
+    if (channel.permissions?.requireApprovalForAllWrites) {
+      channelRules.push('All write actions in this channel require human approval.');
+    }
+    if (channel.permissions?.allowBotHandoffs === false) {
+      channelRules.push('Bot-to-bot handoffs are disabled in this channel.');
+    }
+    if (channel.permissions?.allowedCapabilities && channel.permissions.allowedCapabilities.length > 0) {
+      channelRules.push(`Channel capability ceiling active: ${channel.permissions.allowedCapabilities.join(', ')}.`);
+    }
+    if (guardrailArmed) {
+      channelRules.push(
+        `External-input guardrail is ARMED${guardrailTriggerUri ? ` (triggered by ${guardrailTriggerUri})` : ''}: high-risk writes and handoffs require explicit human approval.`,
+      );
+    }
+
+    const lines = [
+      '=== Grantbound Runtime Permissions & Context (Authoritative) ===',
+      `Coworker: ${bot.name} (@${bot.slug}, ${bot.kind === 'specialist' ? 'Shared Specialist' : 'Personal Coworker'})`,
+      `Messaging User: ${actor.displayName} (${actor.email}) | Workspace Roles: ${actor.roles.join(', ') || 'member'}`,
+      `Channel: ${channel.name} (${channel.kind}) | Turn Initiator: ${initiatorKind}`,
+      `Web Access: ${egressSummary} | Daily Spend Limit: $${bot.dailyBudgetUsd.toFixed(2)}/day`,
+      adminModeLine,
+      '',
+      `Granted Tools Available This Turn (${effectiveTools.length}):`,
+      toolLines,
+      '',
+      `Standard Capabilities NOT Granted: ${notGrantedCore.length > 0 ? notGrantedCore.join(', ') : 'None (all standard capabilities granted)'}`,
+      ...(channelRules.length > 0 ? ['', `Active Channel & Safety Rules:\n${channelRules.map((r) => `- ${r}`).join('\n')}`] : []),
+      '',
+      'Rules: Always obey Grantbound. When asked about your permissions, capabilities, web access, or limits, report the exact values above rather than guessing. Never claim you lack a tool listed under "Granted Tools Available This Turn", and never claim you can perform an action listed under "Not Granted".',
+    ];
+
+    return lines.join('\n');
+  }
+
   private async executeBotTurn(params: {
     channel: Channel;
     bot: BotProfile;
@@ -1733,8 +1855,26 @@ export class WorkforceEngine {
       const memories = this.store.recallMemoriesForChannel(channel, actor.id, bot.id);
       const history = this.store.listMessages(channel.id, 30);
 
+      // Discover authorized capabilities via @grantbound/core (expanding `workforce_manage` bundle
+      // and applying channel capability ceiling + interactive-only admin mutation rule)
+      const botSub = this.kernel.botSubject(bot, actor);
+      const effectiveTools = this.resolveEffectiveTurnTools(bot, channel, initiatorKind);
+      const tools: RouterToolSpec[] = effectiveTools.tools;
+
+      const permissionsContext = this.buildRuntimePermissionsContext({
+        bot,
+        actor,
+        channel,
+        initiatorKind,
+        guardrailArmed: assertion.externalInputGuardrail,
+        guardrailTriggerUri: assertion.guardrailTriggerUri,
+        effectiveCapIds: effectiveTools.effectiveCapIds,
+        tools,
+      });
+
       const systemParts = [
         `You are ${bot.name}. ${bot.rolePrompt}`,
+        permissionsContext,
         memories.length > 0 ? `Approved memories:\n${memories.map((m) => `- [${m.scope}] ${m.content}`).join('\n')}` : '',
       ].filter(Boolean);
 
@@ -1745,27 +1885,6 @@ export class WorkforceEngine {
           content: `[${m.authorName}]: ${m.content}`,
         })),
       ];
-
-      // Discover authorized capabilities via @grantbound/core (expanding `workforce_manage` bundle)
-      const botSub = this.kernel.botSubject(bot, actor);
-      const tools: RouterToolSpec[] = [];
-      for (const capId of this.kernel.expandBotCapabilityIds(bot)) {
-        // Hide Grantbound admin mutation tools outside interactive human turns (also hard-denied at Priority 49)
-        if (
-          initiatorKind !== 'person' &&
-          (capId === 'workforce_admin_routine' || capId === 'workforce_admin_high_risk')
-        ) {
-          continue;
-        }
-        const res = this.kernel.gb.getResource(capId);
-        if (res && res.type === 'capability' && 'inputSchema' in res) {
-          tools.push({
-            name: res.id,
-            description: res.description ?? res.id,
-            inputSchema: res.inputSchema as Record<string, unknown>,
-          });
-        }
-      }
 
       // Per-(User, Bot) sandbox scope prevents shared personal browser/file leakage across users
       const sandboxScope = channel.kind === 'direct' ? `user_${actor.id}` : `channel_${channel.id}`;

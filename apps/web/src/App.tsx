@@ -367,6 +367,14 @@ const ALL_COWORKER_CAPABILITIES = [
   'human_ask',
 ];
 
+const SETUP_COWORKER_CAPABILITIES = [
+  'workforce_create_bot',
+  'workforce_create_channel',
+  'workforce_create_routine',
+  'workforce_register_mcp',
+  'workforce_add_user',
+];
+
 const BOT_ACCENTS = ['#4f46e5', '#059669', '#0284c7', '#7c3aed', '#d97706', '#e11d48', '#0d9488'];
 
 function getBotAccent(slug: string): string {
@@ -5637,7 +5645,7 @@ export function App() {
                       </label>
                     </div>
 
-                    <div className="form-grid-2">
+                    <div className={editBotEgress === 'allowlist_only' ? 'form-grid-2' : undefined}>
                       <label className="field-label">
                         Web Access
                         <select
@@ -5665,84 +5673,151 @@ export function App() {
                   </div>
 
                   {/* Section 3: Allowed Actions */}
-                  <div className="modal-section">
-                    <div className="modal-section-header">
-                      <span className="modal-section-title">Allowed Actions (Enforced by Grantbound)</span>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          style={{ padding: '2px 8px', fontSize: 11 }}
-                          onClick={() =>
-                            setEditBotCaps((prev) =>
-                              Array.from(
-                                new Set([
-                                  ...ALL_COWORKER_CAPABILITIES,
-                                  ...(prev.includes('workforce_manage') ? ['workforce_manage'] : []),
-                                ]),
-                              ),
-                            )
-                          }
-                        >
-                          All Standard
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          style={{ padding: '2px 8px', fontSize: 11 }}
-                          onClick={() => setEditBotCaps(['workspace_read', 'connector_search_tools', 'human_ask'])}
-                        >
-                          Read-Only
-                        </button>
+                  {(() => {
+                    const extraCaps = editBotCaps.filter(
+                      (cap) => !ALL_COWORKER_CAPABILITIES.includes(cap) && cap !== 'workforce_manage',
+                    );
+                    const setupCapsToShow = Array.from(
+                      new Set([
+                        ...extraCaps,
+                        ...(editingBot.slug === 'setup-architect' || extraCaps.some((c) => SETUP_COWORKER_CAPABILITIES.includes(c))
+                          ? SETUP_COWORKER_CAPABILITIES
+                          : []),
+                      ]),
+                    );
+                    const hasWorkforceManage = editBotCaps.includes('workforce_manage');
+                    return (
+                      <div className="modal-section">
+                        <div className="modal-section-header">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span className="modal-section-title">Allowed Actions (Enforced by Grantbound)</span>
+                            <span className="pill pill-slate" style={{ fontSize: 11 }}>
+                              {editBotCaps.length} granted
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              style={{ padding: '2px 8px', fontSize: 11 }}
+                              onClick={() =>
+                                setEditBotCaps((prev) =>
+                                  Array.from(
+                                    new Set([
+                                      ...ALL_COWORKER_CAPABILITIES,
+                                      ...prev.filter((c) => !ALL_COWORKER_CAPABILITIES.includes(c)),
+                                    ]),
+                                  ),
+                                )
+                              }
+                            >
+                              All Standard
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              style={{ padding: '2px 8px', fontSize: 11 }}
+                              onClick={() =>
+                                setEditBotCaps((prev) =>
+                                  Array.from(
+                                    new Set([
+                                      'workspace_read',
+                                      'connector_search_tools',
+                                      'human_ask',
+                                      ...prev.filter((c) => !ALL_COWORKER_CAPABILITIES.includes(c)),
+                                    ]),
+                                  ),
+                                )
+                              }
+                            >
+                              Read-Only
+                            </button>
+                          </div>
+                        </div>
+                        <div className="modal-section-hint">
+                          Toggle what this coworker is allowed to do. Every turn receives these exact Grantbound rules; high-risk actions and untrusted external inputs still require 1-click human approval.
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
+                          {ALL_COWORKER_CAPABILITIES.map((cap) => {
+                            const active = editBotCaps.includes(cap);
+                            return (
+                              <button
+                                key={cap}
+                                type="button"
+                                className={`bot-grant-chip ${active ? 'granted' : ''}`}
+                                title={getCapabilityMeta(cap).description}
+                                onClick={() => setEditBotCaps((prev) => toggleListItem(prev, cap))}
+                              >
+                                {active ? '✓ ' : '+ '}
+                                {getCapabilityMeta(cap).shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {setupCapsToShow.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                            <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                              Workspace Setup &amp; Special Actions
+                            </div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
+                              {setupCapsToShow.map((cap) => {
+                                const active = editBotCaps.includes(cap);
+                                const locked = !isAdmin && !editingBot.allowedCapabilities.includes(cap);
+                                return (
+                                  <button
+                                    key={cap}
+                                    type="button"
+                                    disabled={locked}
+                                    className={`bot-grant-chip ${active ? 'granted' : ''}`}
+                                    title={getCapabilityMeta(cap).description}
+                                    onClick={() => setEditBotCaps((prev) => toggleListItem(prev, cap))}
+                                  >
+                                    {active ? '✓ ' : '+ '}
+                                    {getCapabilityMeta(cap).shortLabel}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className={`admin-cap-card ${hasWorkforceManage ? 'enabled' : ''}`}>
+                          <div className="admin-cap-card-head">
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text-primary)' }}>
+                                Manage Grantbound (Admin)
+                              </div>
+                              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2, lineHeight: 1.45 }}>
+                                Allows this coworker to inspect and manage users, roles, teams, coworkers, channels, routines, apps, and bridges strictly within the messaging user&apos;s workspace role.
+                              </div>
+                            </div>
+                            {isAdmin ? (
+                              <button
+                                type="button"
+                                className={`bot-grant-chip ${hasWorkforceManage ? 'granted' : ''}`}
+                                style={{ flexShrink: 0 }}
+                                title={getCapabilityMeta('workforce_manage').description}
+                                onClick={() => setEditBotCaps((prev) => toggleListItem(prev, 'workforce_manage'))}
+                              >
+                                {hasWorkforceManage ? '✓ Enabled' : '+ Opt In'}
+                              </button>
+                            ) : (
+                              <span
+                                className={`pill ${hasWorkforceManage ? 'pill-blue' : 'pill-slate'}`}
+                                style={{ fontSize: 11, flexShrink: 0 }}
+                              >
+                                {hasWorkforceManage ? 'Enabled (Admin)' : 'Owner / Admin only'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="admin-cap-card-note">
+                            High-risk role, security, and deletion changes always pause for 1-click human approval and are automatically blocked during unattended routines or bot-to-bot handoffs.
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                    <div className="modal-section-hint">
-                      Toggle what this coworker is allowed to do. High-risk actions and untrusted external inputs still require 1-click human approval.
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
-                      {ALL_COWORKER_CAPABILITIES.map((cap) => {
-                        const active = editBotCaps.includes(cap);
-                        return (
-                          <button
-                            key={cap}
-                            type="button"
-                            className={`bot-grant-chip ${active ? 'granted' : ''}`}
-                            title={getCapabilityMeta(cap).description}
-                            onClick={() => setEditBotCaps((prev) => toggleListItem(prev, cap))}
-                          >
-                            {active ? '✓ ' : '+ '}
-                            {getCapabilityMeta(cap).shortLabel}
-                          </button>
-                        );
-                      })}
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          className={`bot-grant-chip ${editBotCaps.includes('workforce_manage') ? 'granted' : ''}`}
-                          title={getCapabilityMeta('workforce_manage').description}
-                          onClick={() => setEditBotCaps((prev) => toggleListItem(prev, 'workforce_manage'))}
-                        >
-                          {editBotCaps.includes('workforce_manage') ? '✓ ' : '+ '}
-                          Manage Grantbound (Admin)
-                        </button>
-                      )}
-                    </div>
-                    {editBotCaps.includes('workforce_manage') && (
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          color: 'var(--text-secondary)',
-                          background: 'var(--bg-surface)',
-                          border: '1px solid var(--border-subtle)',
-                          borderRadius: 8,
-                          padding: '8px 10px',
-                          lineHeight: 1.45,
-                        }}
-                      >
-                        <strong>Grantbound Admin Mode enabled:</strong> This coworker can inspect and manage users, roles, teams, coworkers, channels, routines, apps, and bridges on behalf of the messaging user (strictly bounded by that user&apos;s role; high-risk role/security/deletion changes always require 1-click approval, and unattended routines/handoffs are hard-denied).
-                      </div>
-                    )}
-                  </div>
+                    );
+                  })()}
                 </form>
 
                 {/* Section 4: Share Coworker (Multiplayer Per-User Isolated 1:1 Access) */}
