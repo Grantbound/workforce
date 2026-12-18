@@ -22,7 +22,21 @@ import {
 } from './ssrf.js';
 
 export { BudgetCircuitBreaker, DEFAULT_BUDGET_POLICY, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
-export { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent, signAwsSigV4Headers } from './cloud-providers.js';
+export {
+  callBedrockConverse,
+  callGeminiGenerateContent,
+  callVertexGenerateContent,
+  clearCloudAuthCaches,
+  createServiceAccountJwtAssertion,
+  resolveAwsCredentials,
+  resolveGcpAccessToken,
+  signAwsSigV4Headers,
+  type AwsCredentialResolutionHooks,
+  type AwsCredentials,
+  type CloudTurnResult,
+  type GcpAccessTokenResult,
+  type GcpAuthResolutionHooks,
+} from './cloud-providers.js';
 export { redactText, DEFAULT_DLP_RULES, type DlpRule, type RedactionResult } from './dlp.js';
 export {
   assertSafeOutboundUrl,
@@ -37,6 +51,7 @@ export {
 
 export type ModelProviderKind = 'ollama' | 'mlx' | 'vllm' | 'openai-compat' | 'anthropic' | 'gemini' | 'bedrock' | 'vertex' | 'local-sim';
 export type DataSensitivity = 'public' | 'personal' | 'confidential' | 'restricted';
+export type ModelTier = 'fast' | 'balanced' | 'reasoning';
 
 export interface ModelEndpoint {
   id: string;
@@ -47,6 +62,10 @@ export interface ModelEndpoint {
   apiKey?: string;
   /** True for local Mac mini M4 (Ollama/MLX) or VPC-private endpoints (Bedrock/Vertex/vLLM). */
   sovereignVpcOnly: boolean;
+  /** True when the provider guarantees zero data retention (no prompt logging/training). */
+  zeroDataRetention?: boolean;
+  /** Capability/latency tier for automatic model tiering. */
+  tier?: ModelTier;
   costPer1kInputUsd?: number;
   costPer1kOutputUsd?: number;
 }
@@ -90,6 +109,10 @@ export interface ModelTurnRequest {
   tools?: RouterToolSpec[];
   sensitivity?: DataSensitivity;
   preferredEndpointId?: string;
+  /** Require endpoints with zeroDataRetention: true (or sovereignVpcOnly: true); fails closed with ZDR_POLICY_BLOCKED. */
+  requireZdr?: boolean;
+  /** Preferred model capability/latency tier ('fast' | 'balanced' | 'reasoning'). */
+  preferredTier?: ModelTier;
   toolCallsInRun?: number;
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
@@ -227,34 +250,67 @@ export class ModelRouter {
     }));
   }
 
-  selectEndpoint(sensitivity: DataSensitivity = 'confidential', preferredEndpointId?: string): ModelEndpoint {
+  selectEndpoint(
+    sensitivity: DataSensitivity = 'confidential',
+    preferredEndpointId?: string,
+    options: { requireZdr?: boolean; preferredTier?: ModelTier } = {},
+  ): ModelEndpoint {
     const requireSovereign = sensitivity === 'restricted';
+    const requireZdr = Boolean(options.requireZdr);
+    const isSovereignOk = (e: ModelEndpoint) => !requireSovereign || Boolean(e.sovereignVpcOnly);
+    const isZdrOk = (e: ModelEndpoint) => !requireZdr || Boolean(e.zeroDataRetention || e.sovereignVpcOnly);
 
     if (preferredEndpointId) {
       const preferred = this.endpoints.get(preferredEndpointId);
-      if (preferred && (!requireSovereign || preferred.sovereignVpcOnly)) {
+      if (preferred) {
+        if (!isSovereignOk(preferred)) {
+          throw new Error(
+            `DATA_CLASSIFICATION_BLOCKED: Endpoint "${preferred.id}" is not sovereign/VPC-only and cannot process "restricted" data.`,
+          );
+        }
+        if (!isZdrOk(preferred)) {
+          throw new Error(
+            `ZDR_POLICY_BLOCKED: Endpoint "${preferred.id}" does not guarantee zero data retention (zeroDataRetention or sovereignVpcOnly required).`,
+          );
+        }
         return preferred;
       }
-      if (preferred && requireSovereign && !preferred.sovereignVpcOnly) {
-        throw new Error(
-          `DATA_CLASSIFICATION_BLOCKED: Endpoint "${preferred.id}" is not sovereign/VPC-only and cannot process "restricted" data.`,
-        );
+    }
+
+    const all = [...this.endpoints.values()];
+    const sovereignEligible = all.filter(isSovereignOk);
+    if (requireSovereign && sovereignEligible.length === 0) {
+      throw new Error(
+        'DATA_CLASSIFICATION_BLOCKED: No sovereign/VPC-only endpoint is available to process "restricted" data.',
+      );
+    }
+
+    const eligible = sovereignEligible.filter(isZdrOk);
+    if (requireZdr && eligible.length === 0) {
+      throw new Error(
+        'ZDR_POLICY_BLOCKED: No endpoint with zeroDataRetention or sovereignVpcOnly is available.',
+      );
+    }
+    if (eligible.length === 0) {
+      throw new Error(`NO_ELIGIBLE_MODEL_ENDPOINT: No endpoint available for sensitivity "${sensitivity}".`);
+    }
+
+    if (options.preferredTier) {
+      const tierMatches = eligible.filter((e) => e.tier === options.preferredTier);
+      if (tierMatches.length > 0) {
+        const defaultMatch = this.defaultEndpointId
+          ? tierMatches.find((e) => e.id === this.defaultEndpointId)
+          : undefined;
+        return defaultMatch ?? tierMatches[0]!;
       }
     }
 
     if (this.defaultEndpointId) {
-      const def = this.endpoints.get(this.defaultEndpointId);
-      if (def && (!requireSovereign || def.sovereignVpcOnly)) {
-        return def;
-      }
+      const def = eligible.find((e) => e.id === this.defaultEndpointId);
+      if (def) return def;
     }
 
-    const candidates = [...this.endpoints.values()].filter((e) => !requireSovereign || e.sovereignVpcOnly);
-    const chosen = candidates[0];
-    if (!chosen) {
-      throw new Error(`NO_ELIGIBLE_MODEL_ENDPOINT: No endpoint available for sensitivity "${sensitivity}".`);
-    }
-    return chosen;
+    return eligible[0]!;
   }
 
   async testEndpoint(endpoint: ModelEndpoint): Promise<EndpointTestResult> {
@@ -308,12 +364,28 @@ export class ModelRouter {
     }
   }
 
-  private listCandidateEndpoints(sensitivity: DataSensitivity = 'confidential', preferredEndpointId?: string): ModelEndpoint[] {
-    const primary = this.selectEndpoint(sensitivity, preferredEndpointId);
+  private listCandidateEndpoints(
+    sensitivity: DataSensitivity = 'confidential',
+    preferredEndpointId?: string,
+    options: { requireZdr?: boolean; preferredTier?: ModelTier } = {},
+  ): ModelEndpoint[] {
+    const primary = this.selectEndpoint(sensitivity, preferredEndpointId, options);
     const requireSovereign = sensitivity === 'restricted';
+    const requireZdr = Boolean(options.requireZdr);
     const fallbacks = [...this.endpoints.values()].filter(
-      (e) => e.id !== primary.id && e.provider !== 'local-sim' && (!requireSovereign || e.sovereignVpcOnly),
+      (e) =>
+        e.id !== primary.id &&
+        e.provider !== 'local-sim' &&
+        (!requireSovereign || e.sovereignVpcOnly) &&
+        (!requireZdr || Boolean(e.zeroDataRetention || e.sovereignVpcOnly)),
     );
+    if (options.preferredTier) {
+      fallbacks.sort((a, b) => {
+        const aMatch = a.tier === options.preferredTier ? 0 : 1;
+        const bMatch = b.tier === options.preferredTier ? 0 : 1;
+        return aMatch - bMatch;
+      });
+    }
     return [primary, ...fallbacks];
   }
 
@@ -335,13 +407,13 @@ export class ModelRouter {
       return this.callAnthropic(endpoint, messages, tools, combinedSignal, onTextDelta);
     }
     if (endpoint.provider === 'gemini') {
-      return callGeminiGenerateContent(endpoint, messages, tools, combinedSignal);
+      return callGeminiGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta);
     }
     if (endpoint.provider === 'bedrock') {
       return callBedrockConverse(endpoint, messages, tools, combinedSignal);
     }
     if (endpoint.provider === 'vertex') {
-      return callVertexGenerateContent(endpoint, messages, tools, combinedSignal);
+      return callVertexGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta);
     }
     return this.callOpenAiCompat(endpoint, messages, tools, combinedSignal, onTextDelta);
   }
@@ -356,7 +428,10 @@ export class ModelRouter {
       throw new Error(`${budgetCheck.code}: ${budgetCheck.reason}`);
     }
 
-    const candidates = this.listCandidateEndpoints(req.sensitivity ?? 'confidential', req.preferredEndpointId);
+    const candidates = this.listCandidateEndpoints(req.sensitivity ?? 'confidential', req.preferredEndpointId, {
+      requireZdr: req.requireZdr,
+      preferredTier: req.preferredTier,
+    });
 
     let dlpRedactions = 0;
     const sanitizedMessages = req.messages.map((m) => {
@@ -446,7 +521,11 @@ export class ModelRouter {
       : isAzureFoundry && base.includes('/openai/deployments/')
         ? `${base}/chat/completions${base.includes('api-version=') ? '' : '?api-version=2024-10-21'}`
         : `${base}/chat/completions`;
-    const allowHttpLoopback = endpoint.provider === 'ollama' || endpoint.provider === 'mlx' || endpoint.provider === 'vllm';
+    const allowHttpLoopback =
+      endpoint.provider === 'ollama' ||
+      endpoint.provider === 'mlx' ||
+      endpoint.provider === 'vllm' ||
+      (endpoint.provider === 'openai-compat' && Boolean(endpoint.sovereignVpcOnly));
     await assertSafeOutboundUrl(targetUrl, {
       allowHttpLoopback,
       allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
@@ -484,7 +563,7 @@ export class ModelRouter {
       return { role: m.role, content: m.content };
     });
 
-    const wantStream = Boolean(onTextDelta) && tools.length === 0;
+    const wantStream = Boolean(onTextDelta);
     const body: Record<string, unknown> = {
       model: endpoint.model,
       messages: serializedMessages,
@@ -516,39 +595,74 @@ export class ModelRouter {
       let fullText = '';
       let promptTokens = 0;
       let completionTokens = 0;
+      const toolCallMap = new Map<number, { id: string; name: string; argumentsJson: string }>();
+
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') return;
+        try {
+          const chunk = JSON.parse(payload) as {
+            choices?: Array<{
+              delta?: {
+                content?: string | null;
+                tool_calls?: Array<{
+                  index?: number;
+                  id?: string;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+            }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number };
+          };
+          const deltaObj = chunk.choices?.[0]?.delta;
+          if (deltaObj?.content) {
+            fullText += deltaObj.content;
+            onTextDelta?.(deltaObj.content);
+          }
+          if (Array.isArray(deltaObj?.tool_calls)) {
+            for (const tcDelta of deltaObj.tool_calls) {
+              const idx = typeof tcDelta.index === 'number' ? tcDelta.index : toolCallMap.size;
+              const entry = toolCallMap.get(idx) ?? { id: '', name: '', argumentsJson: '' };
+              if (tcDelta.id) entry.id = entry.id || tcDelta.id;
+              if (tcDelta.function?.name) entry.name += tcDelta.function.name;
+              if (tcDelta.function?.arguments) entry.argumentsJson += tcDelta.function.arguments;
+              toolCallMap.set(idx, entry);
+            }
+          }
+          if (chunk.usage?.prompt_tokens) promptTokens = chunk.usage.prompt_tokens;
+          if (chunk.usage?.completion_tokens) completionTokens = chunk.usage.completion_tokens;
+        } catch {
+          // ignore partial SSE comments
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          try {
-            const chunk = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>;
-              usage?: { prompt_tokens?: number; completion_tokens?: number };
-            };
-            const delta = chunk.choices?.[0]?.delta?.content;
-            if (delta) {
-              fullText += delta;
-              onTextDelta?.(delta);
-            }
-            if (chunk.usage?.prompt_tokens) promptTokens = chunk.usage.prompt_tokens;
-            if (chunk.usage?.completion_tokens) completionTokens = chunk.usage.completion_tokens;
-          } catch {
-            // ignore partial SSE comments
-          }
-        }
+        for (const rawLine of lines) processLine(rawLine);
       }
+      if (buffer.trim()) processLine(buffer);
+
+      const toolCalls: RouterToolCall[] = [...toolCallMap.entries()]
+        .sort(([a], [b]) => a - b)
+        .filter(([, entry]) => Boolean(entry.name))
+        .map(([idx, entry]) => ({
+          id: entry.id || `tc_${Date.now()}_${idx}`,
+          name: entry.name,
+          arguments: safeJsonParse(entry.argumentsJson),
+        }));
+      const toolJsonChars = [...toolCallMap.values()].reduce((acc, e) => acc + e.name.length + e.argumentsJson.length, 0);
+
       return {
         text: fullText,
-        toolCalls: [],
+        toolCalls,
         inputTokens: promptTokens || estimateTokens(messages),
-        outputTokens: completionTokens || Math.ceil(fullText.length / 4),
+        outputTokens: completionTokens || Math.ceil((fullText.length + toolJsonChars) / 4),
         streamed: true,
       };
     }
@@ -627,7 +741,7 @@ export class ModelRouter {
       anthropicMessages.push({ role: 'user', content: m.content });
     }
 
-    const wantStream = Boolean(onTextDelta) && tools.length === 0;
+    const wantStream = Boolean(onTextDelta);
     const body: Record<string, unknown> = {
       model: endpoint.model,
       max_tokens: 2048,
@@ -666,40 +780,90 @@ export class ModelRouter {
       let fullText = '';
       let inputTokens = 0;
       let outputTokens = 0;
+      const toolBlocks = new Map<
+        number,
+        { id: string; name: string; partialJson: string; initialInput?: Record<string, unknown> }
+      >();
+
+      const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (!payload) return;
+        try {
+          const ev = JSON.parse(payload) as {
+            type?: string;
+            index?: number;
+            content_block?: {
+              type?: string;
+              id?: string;
+              name?: string;
+              text?: string;
+              input?: Record<string, unknown>;
+            };
+            delta?: { type?: string; text?: string; partial_json?: string };
+            message?: { usage?: { input_tokens?: number } };
+            usage?: { output_tokens?: number };
+          };
+          if (ev.type === 'content_block_start') {
+            if (ev.content_block?.type === 'tool_use' && ev.content_block.name) {
+              const idx = typeof ev.index === 'number' ? ev.index : toolBlocks.size;
+              toolBlocks.set(idx, {
+                id: ev.content_block.id || `toolu_${Date.now()}_${idx}`,
+                name: ev.content_block.name,
+                partialJson: '',
+                initialInput: ev.content_block.input,
+              });
+            } else if (ev.content_block?.type === 'text' && ev.content_block.text) {
+              fullText += ev.content_block.text;
+              onTextDelta?.(ev.content_block.text);
+            }
+          }
+          if (ev.type === 'content_block_delta') {
+            if (ev.delta?.type === 'text_delta' && ev.delta.text) {
+              fullText += ev.delta.text;
+              onTextDelta?.(ev.delta.text);
+            } else if (ev.delta?.type === 'input_json_delta' && typeof ev.delta.partial_json === 'string') {
+              const idx = typeof ev.index === 'number' ? ev.index : toolBlocks.size - 1;
+              const block = toolBlocks.get(idx);
+              if (block) {
+                block.partialJson += ev.delta.partial_json;
+              }
+            }
+          }
+          if (ev.message?.usage?.input_tokens) inputTokens = ev.message.usage.input_tokens;
+          if (ev.usage?.output_tokens) outputTokens = ev.usage.output_tokens;
+        } catch {
+          // ignore non-JSON lines
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload) continue;
-          try {
-            const ev = JSON.parse(payload) as {
-              type?: string;
-              delta?: { type?: string; text?: string };
-              message?: { usage?: { input_tokens?: number } };
-              usage?: { output_tokens?: number };
-            };
-            if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) {
-              fullText += ev.delta.text;
-              onTextDelta?.(ev.delta.text);
-            }
-            if (ev.message?.usage?.input_tokens) inputTokens = ev.message.usage.input_tokens;
-            if (ev.usage?.output_tokens) outputTokens = ev.usage.output_tokens;
-          } catch {
-            // ignore non-JSON lines
-          }
-        }
+        for (const rawLine of lines) processLine(rawLine);
       }
+      if (buffer.trim()) processLine(buffer);
+
+      const toolCalls: RouterToolCall[] = [...toolBlocks.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, block]) => ({
+          id: block.id,
+          name: block.name,
+          arguments: block.partialJson.trim()
+            ? safeJsonParse(block.partialJson)
+            : (block.initialInput ?? {}),
+        }));
+      const toolJsonChars = [...toolBlocks.values()].reduce((acc, b) => acc + b.name.length + b.partialJson.length, 0);
+
       return {
         text: fullText,
-        toolCalls: [],
+        toolCalls,
         inputTokens: inputTokens || estimateTokens(messages),
-        outputTokens: outputTokens || Math.ceil(fullText.length / 4),
+        outputTokens: outputTokens || Math.ceil((fullText.length + toolJsonChars) / 4),
         streamed: true,
       };
     }
@@ -930,7 +1094,7 @@ export class ModelRouter {
 
 function isRetryableModelError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  if (/SSRF_|DATA_CLASSIFICATION_BLOCKED|BUDGET_|RUN_ABORTED/.test(msg)) return false;
+  if (/SSRF_|DATA_CLASSIFICATION_BLOCKED|ZDR_POLICY_BLOCKED|BUDGET_|RUN_ABORTED/.test(msg)) return false;
   if (/HTTP_(429|500|502|503|504)\b/.test(msg)) return true;
   if (/fetch failed|ECONNRESET|ETIMEDOUT|TimeoutError|AbortError/i.test(msg)) return true;
   return false;

@@ -179,29 +179,67 @@ export function exportAuditCef(events: readonly AuditEvent[]): string {
   return events.map((e) => toCefLine(e)).join('\n') + '\n';
 }
 
+export interface SiemDlqStore {
+  enqueueSiemDlq(entry: {
+    id: string;
+    orgId: string;
+    payload: unknown;
+    attempts: number;
+    lastError?: string;
+    nextRetryAt: string;
+  }): void;
+  listSiemDlq(
+    orgId: string,
+    dueBeforeIso?: string,
+    limit?: number,
+  ): Array<{ id: string; orgId: string; payload: unknown; attempts: number; lastError?: string; nextRetryAt: string; createdAt: string }>;
+  deleteSiemDlq(orgId: string, id: string): void;
+}
+
 /**
- * Optional non-blocking batched SIEM Push Forwarder (Splunk HEC / Datadog / Generic OCSF Webhook).
+ * Non-blocking batched SIEM Push Forwarder (Splunk HEC / Datadog / Generic OCSF Webhook)
+ * with persistent Dead Letter Queue (DLQ) & exponential backoff retry.
  * Enabled via SIEM_PUSH_URL (+ optional SIEM_PUSH_TOKEN, SIEM_PUSH_FORMAT=ocsf|cef).
  */
 export class SiemPushForwarder {
   private readonly queue: AuditEvent[] = [];
   private timer?: ReturnType<typeof setTimeout>;
-  private flushing = false;
+  private inFlightFlush?: Promise<void>;
+  private deliveredCount = 0;
+  private failedCount = 0;
 
   constructor(
     private readonly config: {
       url: string;
+      orgId?: string;
       token?: string;
       format?: 'ocsf' | 'cef';
       batchSize?: number;
       flushDelayMs?: number;
+      maxRetries?: number;
+      dlqStore?: SiemDlqStore;
+      fetchImpl?: typeof fetch;
     },
   ) {}
+
+  getStats(): { queued: number; delivered: number; failed: number; dlqSize: number } {
+    const dlqSize =
+      this.config.dlqStore && this.config.orgId
+        ? this.config.dlqStore.listSiemDlq(this.config.orgId, undefined, 1000).length
+        : 0;
+    return {
+      queued: this.queue.length,
+      delivered: this.deliveredCount,
+      failed: this.failedCount,
+      dlqSize,
+    };
+  }
 
   enqueue(ev: AuditEvent): void {
     this.queue.push(ev);
     if (this.queue.length > 2000) {
-      this.queue.splice(0, this.queue.length - 2000);
+      const overflow = this.queue.splice(0, this.queue.length - 2000);
+      this.persistToDlq(overflow, 0, 'QUEUE_OVERFLOW');
     }
     if (this.queue.length >= (this.config.batchSize ?? 25)) {
       void this.flush();
@@ -214,34 +252,96 @@ export class SiemPushForwarder {
     }
   }
 
-  async flush(): Promise<void> {
-    if (this.flushing || this.queue.length === 0) return;
-    this.flushing = true;
-    const batch = this.queue.splice(0, this.config.batchSize ?? 50);
-    try {
-      await assertSafeOutboundUrl(this.config.url, { allowHttpLoopback: true, allowPrivateVpc: true });
-      const isCef = this.config.format === 'cef';
-      const body = isCef ? exportAuditCef(batch) : exportAuditOcsfNdjson(batch);
-      const headers: Record<string, string> = {
-        'Content-Type': isCef ? 'text/plain; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
-      };
-      if (this.config.token) {
-        headers['Authorization'] = this.config.token.startsWith('Splunk ')
-          ? this.config.token
-          : `Bearer ${this.config.token}`;
-      }
-      await fetch(this.config.url, {
-        method: 'POST',
-        headers,
-        body,
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000),
-      });
-    } catch {
-      // Non-blocking best-effort SIEM push; local hash-chained audit DB remains authoritative
-    } finally {
-      this.flushing = false;
+  private persistToDlq(batch: AuditEvent[], attempts: number, lastError: string, existingId?: string): void {
+    if (!this.config.dlqStore) return;
+    const orgId = this.config.orgId ?? batch[0]?.orgId ?? 'default';
+    const backoffMs = Math.min(60 * 60_000, 1000 * Math.pow(2, Math.min(attempts, 12)));
+    const nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+    this.config.dlqStore.enqueueSiemDlq({
+      id: existingId ?? `siem_dlq_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+      orgId,
+      payload: batch,
+      attempts,
+      lastError,
+      nextRetryAt,
+    });
+  }
+
+  private async postBatch(batch: AuditEvent[]): Promise<void> {
+    await assertSafeOutboundUrl(this.config.url, { allowHttpLoopback: true, allowPrivateVpc: true });
+    const isCef = this.config.format === 'cef';
+    const body = isCef ? exportAuditCef(batch) : exportAuditOcsfNdjson(batch);
+    const headers: Record<string, string> = {
+      'Content-Type': isCef ? 'text/plain; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
+    };
+    if (this.config.token) {
+      headers['Authorization'] = this.config.token.startsWith('Splunk ')
+        ? this.config.token
+        : `Bearer ${this.config.token}`;
     }
+    const fetcher = this.config.fetchImpl ?? fetch;
+    const res = await fetcher(this.config.url, {
+      method: 'POST',
+      headers,
+      body,
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      throw new Error(`SIEM_HTTP_${res.status}`);
+    }
+  }
+
+  async flush(): Promise<void> {
+    if (this.inFlightFlush) {
+      await this.inFlightFlush;
+      if (this.queue.length === 0) return;
+    }
+    if (this.queue.length === 0) return;
+    const batch = this.queue.splice(0, this.config.batchSize ?? 50);
+    const run = (async () => {
+      try {
+        await this.postBatch(batch);
+        this.deliveredCount += batch.length;
+      } catch (err) {
+        this.failedCount += batch.length;
+        this.persistToDlq(batch, 1, err instanceof Error ? err.message : String(err));
+      } finally {
+        this.inFlightFlush = undefined;
+      }
+    })();
+    this.inFlightFlush = run;
+    await run;
+  }
+
+  async replayDlq(now = new Date()): Promise<{ replayed: number; failed: number }> {
+    if (!this.config.dlqStore) return { replayed: 0, failed: 0 };
+    const orgId = this.config.orgId ?? 'default';
+    const due = this.config.dlqStore.listSiemDlq(orgId, now.toISOString(), 50);
+    let replayed = 0;
+    let failed = 0;
+    const maxRetries = this.config.maxRetries ?? 10;
+    for (const item of due) {
+      const batch = Array.isArray(item.payload) ? (item.payload as AuditEvent[]) : [];
+      if (batch.length === 0) {
+        this.config.dlqStore.deleteSiemDlq(orgId, item.id);
+        continue;
+      }
+      try {
+        await this.postBatch(batch);
+        this.config.dlqStore.deleteSiemDlq(orgId, item.id);
+        this.deliveredCount += batch.length;
+        replayed += batch.length;
+      } catch (err) {
+        failed += batch.length;
+        this.failedCount += batch.length;
+        const nextAttempts = item.attempts + 1;
+        if (nextAttempts <= maxRetries) {
+          this.persistToDlq(batch, nextAttempts, err instanceof Error ? err.message : String(err), item.id);
+        }
+      }
+    }
+    return { replayed, failed };
   }
 
   stop(): void {

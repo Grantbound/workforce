@@ -7,8 +7,113 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from 'node:crypto';
+import {
+  verifySaml2Response,
+  signSaml2Xml,
+  canonicalizeXmlElement,
+  type SamlVerifiedClaims,
+  type VerifySaml2Options,
+  type XmlElementNode,
+} from './saml.js';
+import {
+  SCIM_SCHEMA_ERROR,
+  SCIM_SCHEMA_GROUP,
+  SCIM_SCHEMA_LIST_RESPONSE,
+  SCIM_SCHEMA_PATCH_OP,
+  SCIM_SCHEMA_RESOURCE_TYPE,
+  SCIM_SCHEMA_SCHEMA,
+  SCIM_SCHEMA_SERVICE_PROVIDER_CONFIG,
+  SCIM_SCHEMA_USER,
+  applyScimGroupPatch,
+  applyScimUserPatch,
+  buildScimError,
+  buildScimGroupResource,
+  buildScimListResponse,
+  buildScimResourceTypes,
+  buildScimSchemas,
+  buildScimServiceProviderConfig,
+  buildScimUserResource,
+  filterScimResources,
+  parseScimGroupPayload,
+  parseScimPatchRequest,
+  parseScimUserPayload,
+  type ScimErrorResponse,
+  type ScimGroupMember,
+  type ScimGroupResource,
+  type ScimListResponse,
+  type ScimPatchOperation,
+  type ScimPatchRequest,
+  type ScimUserResource,
+} from './scim.js';
+import {
+  assertSafeOidcRedirectUrl,
+  assertSafeOidcUrl,
+  isBlockedIpAddress,
+  type DnsResolvedAddress,
+  type OidcSsrfOptions,
+  type SafeOidcUrlResult,
+} from './ssrf.js';
+
+export {
+  verifySaml2Response,
+  signSaml2Xml,
+  canonicalizeXmlElement,
+  type SamlVerifiedClaims,
+  type VerifySaml2Options,
+  type XmlElementNode,
+};
+export {
+  SCIM_SCHEMA_ERROR,
+  SCIM_SCHEMA_GROUP,
+  SCIM_SCHEMA_LIST_RESPONSE,
+  SCIM_SCHEMA_PATCH_OP,
+  SCIM_SCHEMA_RESOURCE_TYPE,
+  SCIM_SCHEMA_SCHEMA,
+  SCIM_SCHEMA_SERVICE_PROVIDER_CONFIG,
+  SCIM_SCHEMA_USER,
+  applyScimGroupPatch,
+  applyScimUserPatch,
+  buildScimError,
+  buildScimGroupResource,
+  buildScimListResponse,
+  buildScimResourceTypes,
+  buildScimSchemas,
+  buildScimServiceProviderConfig,
+  buildScimUserResource,
+  filterScimResources,
+  parseScimGroupPayload,
+  parseScimPatchRequest,
+  parseScimUserPayload,
+  type ScimErrorResponse,
+  type ScimGroupMember,
+  type ScimGroupResource,
+  type ScimListResponse,
+  type ScimPatchOperation,
+  type ScimPatchRequest,
+  type ScimUserResource,
+};
+export {
+  assertSafeOidcRedirectUrl,
+  assertSafeOidcUrl,
+  isBlockedIpAddress,
+  type DnsResolvedAddress,
+  type OidcSsrfOptions,
+  type SafeOidcUrlResult,
+};
 
 export type IdpProtocol = 'oidc' | 'saml2';
+
+export type IdentityAuthorizeDecision = boolean | { allowed: boolean; reason?: string };
+
+/**
+ * Policy authorization callback injected by the Control Plane (backed by `@grantbound/core`).
+ * Control Plane MUST supply this hook so Grantbound Core remains the sole authorization boundary
+ * for identity provider management (`identity.provider.register`, `identity.provider.update`, `identity.provider.delete`).
+ */
+export type IdentityAuthorizeHook = (
+  action: string,
+  context: Record<string, unknown>,
+) => IdentityAuthorizeDecision;
 
 export interface IdentityProviderRecord {
   id: string;
@@ -20,16 +125,14 @@ export interface IdentityProviderRecord {
   clientId?: string;
   /** AES-256-GCM encrypted client secret or SAML signing key (never plaintext). */
   encryptedSecret?: { iv: string; tag: string; ciphertext: string };
+  /** X.509 PEM certificate of the SAML 2.0 Identity Provider for XMLDSig verification. */
+  idpCertificatePem?: string;
+  /** Expected SAML AudienceRestriction URI (SP Entity ID). */
+  samlAudience?: string;
+  /** Expected SAML Assertion Consumer Service (ACS) Destination URL. */
+  samlAcsUrl?: string;
   createdAt: string;
-}
-
-export interface ScimUserResource {
-  id: string;
-  externalId?: string;
-  userName: string;
-  displayName: string;
-  active: boolean;
-  groups: string[];
+  updatedAt?: string;
 }
 
 export interface OffboardingHooks {
@@ -58,6 +161,35 @@ export interface OidcVerifiedClaims {
   email: string;
   name: string;
   groups?: string[];
+}
+
+export interface EnterpriseIdentityManagerOptions {
+  masterKey: string;
+  scimBearerToken?: string;
+  /**
+   * Authorization boundary callback (Control Plane MUST inject Grantbound Core policy evaluation here).
+   */
+  authorize?: IdentityAuthorizeHook;
+  /**
+   * When true, all provider mutations require an `authorize` hook and refuse legacy `actorIsAdmin`/`actorRoles` fallbacks.
+   */
+  strictAuthorize?: boolean;
+  /**
+   * Allow loopback URLs (127.0.0.0/8, ::1, localhost) for OIDC requests (local testing only; default false).
+   */
+  allowLoopbackForTest?: boolean;
+  /**
+   * Optional custom DNS resolver for OIDC SSRF verification (defaults to `node:dns/promises` `lookup`).
+   */
+  resolveDns?: (hostname: string) => Promise<DnsResolvedAddress[]>;
+}
+
+interface LegacyAuthCallOptions {
+  authorize?: IdentityAuthorizeHook;
+  /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook instead of ad-hoc role flags. */
+  actorIsAdmin?: boolean;
+  /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook instead of inline role checks. */
+  actorRoles?: readonly string[];
 }
 
 function base64UrlToBuffer(b64u: string): Buffer {
@@ -144,23 +276,91 @@ export function verifyJwtWithJwks(params: {
 }
 
 /**
- * Enterprise Identity, OIDC PKCE SSO & SCIM 2.0 Engine.
+ * Enterprise Identity, OIDC PKCE SSO, SAML 2.0 XMLDSig & SCIM 2.0 Engine.
  * - Domain-based OIDC / SAML 2.0 provider registry with encrypted IdP secrets.
- * - Full OIDC Authorization Code + PKCE (S256) handshake with JWKS signature verification.
- * - SCIM 2.0 provisioning, PATCH updates, & instant deprovisioning (persisted across restarts).
+ * - DNS-pinned SSRF protection on all outbound OIDC discovery, token, JWKS, and userinfo requests.
+ * - Grantbound Core `authorize` policy hook for all IdP CRUD mutations.
+ * - Full SAML 2.0 XMLDSig RSA-SHA256/384/512 verification with C14N and XSW defenses.
+ * - Full RFC 7643/7644 SCIM 2.0 Users & Groups provisioning, PATCH, and instant deprovisioning.
  * - Fail-closed startup guard: refuses unauthenticated single-user mode on public internet URLs.
  */
 export class EnterpriseIdentityManager {
   private readonly encryptionKey: Buffer;
   private readonly providers = new Map<string, IdentityProviderRecord>();
   private readonly scimUsers = new Map<string, ScimUserResource>();
+  private readonly scimGroups = new Map<string, ScimGroupResource>();
   private readonly deniedEmails = new Set<string>();
   private readonly scimBearerToken?: string;
+  private readonly authorize?: IdentityAuthorizeHook;
+  private readonly strictAuthorize: boolean;
+  private readonly allowLoopbackForTest: boolean;
+  private readonly resolveDns?: (hostname: string) => Promise<DnsResolvedAddress[]>;
   private readonly discoveryCache = new Map<string, { doc: OidcDiscoveryDocument; fetchedAt: number }>();
 
-  constructor(options: { masterKey: string; scimBearerToken?: string }) {
+  constructor(options: EnterpriseIdentityManagerOptions) {
     this.encryptionKey = createHash('sha256').update(options.masterKey).digest();
     this.scimBearerToken = options.scimBearerToken;
+    this.authorize = options.authorize;
+    this.strictAuthorize = Boolean(options.strictAuthorize);
+    this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
+    this.resolveDns = options.resolveDns;
+  }
+
+  private getSsrfOptions(override?: OidcSsrfOptions): OidcSsrfOptions {
+    return {
+      allowLoopbackForTest: override?.allowLoopbackForTest ?? this.allowLoopbackForTest,
+      resolveDns: override?.resolveDns ?? this.resolveDns,
+    };
+  }
+
+  /**
+   * Enforces policy authorization for IdP mutations.
+   * When an `authorize` hook is supplied (either at constructor or call site), it is the sole
+   * authorization boundary. Control Plane MUST inject a Grantbound Core policy hook.
+   */
+  private assertAuthorized(
+    action: string,
+    context: Record<string, unknown>,
+    callOpts?: LegacyAuthCallOptions,
+  ): void {
+    const hook = callOpts?.authorize ?? this.authorize;
+    if (hook) {
+      const decision = hook(action, context);
+      const allowed =
+        decision === true || (typeof decision === 'object' && decision !== null && decision.allowed === true);
+      if (!allowed) {
+        const reason =
+          typeof decision === 'object' && decision !== null && decision.reason
+            ? decision.reason
+            : 'Denied by Grantbound identity authorization policy.';
+        throw new Error(`IDP_AUTHORIZATION_DENIED: ${action} denied (${reason})`);
+      }
+      return;
+    }
+
+    if (this.strictAuthorize) {
+      throw new Error(
+        `IDP_AUTHORIZE_HOOK_REQUIRED: Strict authorization mode requires a Grantbound authorize hook for ${action}.`,
+      );
+    }
+
+    // Backwards-compatible legacy fallback ONLY when no authorize hook is configured and strictAuthorize is false.
+    if (callOpts?.actorIsAdmin === true) {
+      return;
+    }
+    if (
+      Array.isArray(callOpts?.actorRoles) &&
+      callOpts.actorRoles.some((r) => {
+        const norm = r.toLowerCase().trim();
+        return norm === 'admin' || norm === 'security_admin' || norm === 'owner';
+      })
+    ) {
+      return;
+    }
+
+    throw new Error(
+      'IDP_ADMIN_ONLY: Registering or modifying an identity provider requires Grantbound authorize policy approval (or legacy admin role).',
+    );
   }
 
   private encryptSecret(orgId: string, providerId: string, plaintext: string): { iv: string; tag: string; ciphertext: string } {
@@ -194,6 +394,10 @@ export class EnterpriseIdentityManager {
     return p;
   }
 
+  /**
+   * Registers an OIDC or SAML 2.0 Identity Provider.
+   * Control Plane MUST inject a Grantbound Core `authorize` hook (either in the constructor or on `input.authorize`).
+   */
   registerProvider(input: {
     id: string;
     orgId: string;
@@ -203,11 +407,31 @@ export class EnterpriseIdentityManager {
     issuerUrl: string;
     clientId?: string;
     clientSecretOrCert?: string;
-    actorIsAdmin: boolean;
+    idpCertificatePem?: string;
+    samlAudience?: string;
+    samlAcsUrl?: string;
+    authorize?: IdentityAuthorizeHook;
+    /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
+    actorIsAdmin?: boolean;
+    /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
+    actorRoles?: readonly string[];
   }): IdentityProviderRecord {
-    if (!input.actorIsAdmin) {
-      throw new Error('IDP_ADMIN_ONLY: Registering or modifying an identity provider requires admin role.');
-    }
+    this.assertAuthorized(
+      'identity.provider.register',
+      {
+        providerId: input.id,
+        orgId: input.orgId,
+        protocol: input.protocol,
+        issuerUrl: input.issuerUrl,
+        emailDomains: input.emailDomains,
+      },
+      {
+        authorize: input.authorize,
+        actorIsAdmin: input.actorIsAdmin,
+        actorRoles: input.actorRoles,
+      },
+    );
+
     const rec: IdentityProviderRecord = {
       id: input.id,
       orgId: input.orgId,
@@ -219,10 +443,122 @@ export class EnterpriseIdentityManager {
       encryptedSecret: input.clientSecretOrCert
         ? this.encryptSecret(input.orgId, input.id, input.clientSecretOrCert)
         : undefined,
+      ...(input.idpCertificatePem ? { idpCertificatePem: input.idpCertificatePem } : {}),
+      ...(input.samlAudience ? { samlAudience: input.samlAudience } : {}),
+      ...(input.samlAcsUrl ? { samlAcsUrl: input.samlAcsUrl } : {}),
       createdAt: new Date().toISOString(),
     };
     this.providers.set(rec.id, rec);
     return rec;
+  }
+
+  /**
+   * Updates an existing Identity Provider record.
+   * Control Plane MUST supply a Grantbound Core `authorize` hook.
+   */
+  updateProvider(
+    id: string,
+    patch: {
+      orgId?: string;
+      name?: string;
+      emailDomains?: string[];
+      issuerUrl?: string;
+      clientId?: string;
+      clientSecretOrCert?: string;
+      idpCertificatePem?: string;
+      samlAudience?: string;
+      samlAcsUrl?: string;
+      authorize?: IdentityAuthorizeHook;
+      /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
+      actorIsAdmin?: boolean;
+      /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
+      actorRoles?: readonly string[];
+    },
+  ): IdentityProviderRecord {
+    const existing = this.providers.get(id);
+    if (!existing || (patch.orgId && existing.orgId !== patch.orgId)) {
+      throw new Error(`IDP_NOT_FOUND: Identity provider "${id}" not found.`);
+    }
+
+    this.assertAuthorized(
+      'identity.provider.update',
+      {
+        providerId: id,
+        orgId: existing.orgId,
+        protocol: existing.protocol,
+        issuerUrl: patch.issuerUrl ?? existing.issuerUrl,
+      },
+      {
+        authorize: patch.authorize,
+        actorIsAdmin: patch.actorIsAdmin,
+        actorRoles: patch.actorRoles,
+      },
+    );
+
+    const prevIssuerClean = existing.issuerUrl.replace(/\/$/, '');
+    const nextIssuerUrl = patch.issuerUrl ?? existing.issuerUrl;
+    const updated: IdentityProviderRecord = {
+      ...existing,
+      name: patch.name ?? existing.name,
+      emailDomains: patch.emailDomains
+        ? patch.emailDomains.map((d) => d.toLowerCase().trim())
+        : existing.emailDomains,
+      issuerUrl: nextIssuerUrl,
+      clientId: patch.clientId !== undefined ? patch.clientId : existing.clientId,
+      encryptedSecret:
+        patch.clientSecretOrCert !== undefined
+          ? patch.clientSecretOrCert
+            ? this.encryptSecret(existing.orgId, existing.id, patch.clientSecretOrCert)
+            : undefined
+          : existing.encryptedSecret,
+      idpCertificatePem:
+        patch.idpCertificatePem !== undefined ? patch.idpCertificatePem : existing.idpCertificatePem,
+      samlAudience: patch.samlAudience !== undefined ? patch.samlAudience : existing.samlAudience,
+      samlAcsUrl: patch.samlAcsUrl !== undefined ? patch.samlAcsUrl : existing.samlAcsUrl,
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.providers.set(id, updated);
+    this.discoveryCache.delete(prevIssuerClean);
+    this.discoveryCache.delete(nextIssuerUrl.replace(/\/$/, ''));
+    return updated;
+  }
+
+  /**
+   * Deletes an Identity Provider record.
+   * Control Plane MUST supply a Grantbound Core `authorize` hook.
+   */
+  deleteProvider(
+    id: string,
+    options?: {
+      orgId?: string;
+      authorize?: IdentityAuthorizeHook;
+      /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
+      actorIsAdmin?: boolean;
+      /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
+      actorRoles?: readonly string[];
+    },
+  ): boolean {
+    const existing = this.providers.get(id);
+    this.assertAuthorized(
+      'identity.provider.delete',
+      {
+        providerId: id,
+        orgId: existing?.orgId ?? options?.orgId,
+      },
+      {
+        authorize: options?.authorize,
+        actorIsAdmin: options?.actorIsAdmin,
+        actorRoles: options?.actorRoles,
+      },
+    );
+
+    if (!existing) return false;
+    if (options?.orgId && existing.orgId !== options.orgId) return false;
+
+    this.providers.delete(id);
+    this.discoveryCache.delete(existing.issuerUrl.replace(/\/$/, ''));
+    return true;
   }
 
   exportProviders(orgId: string): IdentityProviderRecord[] {
@@ -235,16 +571,30 @@ export class EnterpriseIdentityManager {
     }
   }
 
-  exportScimState(): { users: ScimUserResource[]; deniedEmails: string[] } {
+  exportScimState(): { users: ScimUserResource[]; groups: ScimGroupResource[]; deniedEmails: string[] } {
     return {
       users: [...this.scimUsers.values()].map((u) => ({ ...u, groups: [...u.groups] })),
+      groups: [...this.scimGroups.values()].map((g) => ({
+        ...g,
+        members: g.members.map((m) => ({ ...m })),
+      })),
       deniedEmails: [...this.deniedEmails],
     };
   }
 
-  importScimState(state: { users?: ScimUserResource[]; deniedEmails?: string[] }): void {
+  importScimState(state: {
+    users?: ScimUserResource[];
+    groups?: ScimGroupResource[];
+    deniedEmails?: string[];
+  }): void {
     for (const u of state.users ?? []) {
       this.scimUsers.set(u.id, { ...u, groups: [...(u.groups ?? [])] });
+    }
+    for (const g of state.groups ?? []) {
+      this.scimGroups.set(g.id, {
+        ...g,
+        members: (g.members ?? []).map((m) => ({ ...m })),
+      });
     }
     for (const email of state.deniedEmails ?? []) {
       this.deniedEmails.add(email.toLowerCase().trim());
@@ -268,17 +618,20 @@ export class EnterpriseIdentityManager {
     return undefined;
   }
 
-  async discoverOidc(issuerUrl: string): Promise<OidcDiscoveryDocument> {
+  async discoverOidc(issuerUrl: string, ssrfOverride?: OidcSsrfOptions): Promise<OidcDiscoveryDocument> {
     const clean = issuerUrl.replace(/\/$/, '');
+    const ssrfOpts = this.getSsrfOptions(ssrfOverride);
+    const discoveryUrl = `${clean}/.well-known/openid-configuration`;
+
+    // Always validate SSRF before checking cache or making outbound requests
+    await assertSafeOidcUrl(discoveryUrl, ssrfOpts);
+
     const cached = this.discoveryCache.get(clean);
     if (cached && Date.now() - cached.fetchedAt < 10 * 60_000) {
       return cached.doc;
     }
-    const parsed = new URL(clean);
-    if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
-      throw new Error('OIDC_HTTPS_REQUIRED: OIDC issuer URL must use HTTPS.');
-    }
-    const res = await fetch(`${clean}/.well-known/openid-configuration`, {
+
+    const res = await fetch(discoveryUrl, {
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     });
@@ -287,22 +640,40 @@ export class EnterpriseIdentityManager {
     if (!doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
       throw new Error('OIDC_DISCOVERY_INCOMPLETE');
     }
+
+    // Validate discovered endpoints immediately to block SSRF via tampered discovery documents
+    assertSafeOidcRedirectUrl(doc.authorization_endpoint, {
+      allowLoopbackForTest: ssrfOpts.allowLoopbackForTest,
+    });
+    await assertSafeOidcUrl(doc.token_endpoint, ssrfOpts);
+    await assertSafeOidcUrl(doc.jwks_uri, ssrfOpts);
+    if (doc.userinfo_endpoint) {
+      await assertSafeOidcUrl(doc.userinfo_endpoint, ssrfOpts);
+    }
+
     this.discoveryCache.set(clean, { doc, fetchedAt: Date.now() });
     return doc;
   }
 
-  async startOidcLogin(providerId: string, redirectUri: string): Promise<OidcAuthStartResult> {
+  async startOidcLogin(
+    providerId: string,
+    redirectUri: string,
+    ssrfOverride?: OidcSsrfOptions,
+  ): Promise<OidcAuthStartResult> {
     const provider = this.providers.get(providerId);
     if (!provider || provider.protocol !== 'oidc' || !provider.clientId) {
       throw new Error(`OIDC_PROVIDER_UNAVAILABLE: ${providerId}`);
     }
-    const doc = await this.discoverOidc(provider.issuerUrl);
+    const ssrfOpts = this.getSsrfOptions(ssrfOverride);
+    const doc = await this.discoverOidc(provider.issuerUrl, ssrfOpts);
     const state = randomBytes(24).toString('base64url');
     const nonce = randomBytes(24).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');
     const codeChallenge = sha256Base64Url(codeVerifier);
 
-    const authUrl = new URL(doc.authorization_endpoint);
+    const authUrl = assertSafeOidcRedirectUrl(doc.authorization_endpoint, {
+      allowLoopbackForTest: ssrfOpts.allowLoopbackForTest,
+    });
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('client_id', provider.clientId);
     authUrl.searchParams.set('redirect_uri', redirectUri);
@@ -314,19 +685,53 @@ export class EnterpriseIdentityManager {
     return { authorizationUrl: authUrl.toString(), state, nonce, codeVerifier };
   }
 
+  /**
+   * Fetches OIDC UserInfo claims from the provider's `userinfo_endpoint` with DNS-pinned SSRF validation.
+   */
+  async fetchOidcUserInfo(
+    providerId: string,
+    accessToken: string,
+    ssrfOverride?: OidcSsrfOptions,
+  ): Promise<Record<string, unknown>> {
+    const provider = this.providers.get(providerId);
+    if (!provider || provider.protocol !== 'oidc') {
+      throw new Error(`OIDC_PROVIDER_UNAVAILABLE: ${providerId}`);
+    }
+    const ssrfOpts = this.getSsrfOptions(ssrfOverride);
+    const doc = await this.discoverOidc(provider.issuerUrl, ssrfOpts);
+    if (!doc.userinfo_endpoint) {
+      throw new Error('OIDC_USERINFO_ENDPOINT_MISSING');
+    }
+    await assertSafeOidcUrl(doc.userinfo_endpoint, ssrfOpts);
+
+    const res = await fetch(doc.userinfo_endpoint, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`OIDC_USERINFO_FAILED_${res.status}`);
+    return (await res.json()) as Record<string, unknown>;
+  }
+
   async completeOidcCallback(params: {
     providerId: string;
     code: string;
     redirectUri: string;
     codeVerifier: string;
     expectedNonce: string;
+    ssrfOptions?: OidcSsrfOptions;
   }): Promise<OidcVerifiedClaims> {
     const provider = this.providers.get(params.providerId);
     if (!provider || provider.protocol !== 'oidc' || !provider.clientId) {
       throw new Error(`OIDC_PROVIDER_UNAVAILABLE: ${params.providerId}`);
     }
-    const doc = await this.discoverOidc(provider.issuerUrl);
+    const ssrfOpts = this.getSsrfOptions(params.ssrfOptions);
+    const doc = await this.discoverOidc(provider.issuerUrl, ssrfOpts);
     const clientSecret = this.decryptProviderSecret(provider.id);
+
+    // Re-validate token_endpoint right before outbound fetch (DNS-pinned SSRF check)
+    await assertSafeOidcUrl(doc.token_endpoint, ssrfOpts);
 
     const form = new URLSearchParams({
       grant_type: 'authorization_code',
@@ -348,6 +753,8 @@ export class EnterpriseIdentityManager {
     const tokenJson = (await tokenRes.json()) as { id_token?: string; access_token?: string };
     if (!tokenJson.id_token) throw new Error('OIDC_MISSING_ID_TOKEN');
 
+    // Re-validate jwks_uri right before outbound fetch
+    await assertSafeOidcUrl(doc.jwks_uri, ssrfOpts);
     const jwksRes = await fetch(doc.jwks_uri, {
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
@@ -363,7 +770,23 @@ export class EnterpriseIdentityManager {
       expectedNonce: params.expectedNonce,
     });
 
-    const email = String(claims.email ?? claims.preferred_username ?? '').trim().toLowerCase();
+    let mergedClaims = claims;
+    const rawEmail = String(claims.email ?? claims.preferred_username ?? '').trim().toLowerCase();
+    if ((!rawEmail || !rawEmail.includes('@')) && doc.userinfo_endpoint && tokenJson.access_token) {
+      await assertSafeOidcUrl(doc.userinfo_endpoint, ssrfOpts);
+      const uiRes = await fetch(doc.userinfo_endpoint, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (uiRes.ok) {
+        const uiJson = (await uiRes.json()) as Record<string, unknown>;
+        mergedClaims = { ...uiJson, ...claims };
+      }
+    }
+
+    const email = String(mergedClaims.email ?? mergedClaims.preferred_username ?? '').trim().toLowerCase();
     if (!email || !email.includes('@')) throw new Error('OIDC_EMAIL_CLAIM_MISSING');
     if (this.deniedEmails.has(email)) throw new Error(`USER_DEPROVISIONED: Access denied for ${email}`);
     const domain = email.split('@')[1] ?? '';
@@ -372,11 +795,52 @@ export class EnterpriseIdentityManager {
     }
 
     return {
-      sub: String(claims.sub ?? email),
+      sub: String(mergedClaims.sub ?? email),
       email,
-      name: String(claims.name ?? claims.given_name ?? email.split('@')[0]),
-      groups: Array.isArray(claims.groups) ? (claims.groups as string[]).map(String) : undefined,
+      name: String(mergedClaims.name ?? mergedClaims.given_name ?? email.split('@')[0]),
+      groups: Array.isArray(mergedClaims.groups) ? (mergedClaims.groups as string[]).map(String) : undefined,
     };
+  }
+
+  /**
+   * Cryptographically verifies a SAML 2.0 XML Response/Assertion for a registered SAML provider.
+   * Fails closed if no IdP X.509 PEM certificate is configured, or if signature/digest/timestamps/audience/domain fail.
+   */
+  verifySamlResponse(params: {
+    providerId: string;
+    samlResponse: string;
+    expectedAudience?: string;
+    expectedDestination?: string;
+    expectedInResponseTo?: string;
+    clockSkewSec?: number;
+    nowMs?: number;
+  }): SamlVerifiedClaims {
+    const provider = this.providers.get(params.providerId);
+    if (!provider || provider.protocol !== 'saml2') {
+      throw new Error(`SAML_PROVIDER_UNAVAILABLE: ${params.providerId}`);
+    }
+
+    const certPem = provider.idpCertificatePem ?? this.decryptProviderSecret(provider.id) ?? '';
+    const claims = verifySaml2Response({
+      samlResponse: params.samlResponse,
+      idpCertificatePem: certPem,
+      expectedIssuer: provider.issuerUrl,
+      expectedAudience: params.expectedAudience ?? provider.samlAudience,
+      expectedDestination: params.expectedDestination ?? provider.samlAcsUrl,
+      expectedInResponseTo: params.expectedInResponseTo,
+      clockSkewSec: params.clockSkewSec,
+      nowMs: params.nowMs,
+    });
+
+    if (this.deniedEmails.has(claims.email)) {
+      throw new Error(`USER_DEPROVISIONED: Access denied for ${claims.email}`);
+    }
+    const domain = claims.email.split('@')[1] ?? '';
+    if (provider.emailDomains.length > 0 && !provider.emailDomains.includes(domain)) {
+      throw new Error(`SAML_DOMAIN_NOT_ALLOWED: ${domain}`);
+    }
+
+    return claims;
   }
 
   verifyScimBearer(token: string): boolean {
@@ -390,15 +854,71 @@ export class EnterpriseIdentityManager {
       .map(({ encryptedSecret, ...rest }) => ({ ...rest, hasSecret: Boolean(encryptedSecret) }));
   }
 
+  // --- SCIM 2.0 Users (GET / POST / PUT / PATCH / DELETE) ---
+
   listScimUsers(): ScimUserResource[] {
     return [...this.scimUsers.values()];
   }
 
+  getScimUser(bearerToken: string, userId: string): ScimUserResource | undefined {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const user = this.scimUsers.get(userId);
+    return user ? { ...user, groups: [...user.groups] } : undefined;
+  }
+
+  queryScimUsers(
+    bearerToken: string,
+    options: { filter?: string; startIndex?: number; count?: number; baseUrl?: string } = {},
+  ): ScimListResponse<Record<string, unknown>> {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const filtered = filterScimResources([...this.scimUsers.values()], options.filter);
+    const startIndex = Math.max(1, options.startIndex ?? 1);
+    const count = options.count !== undefined ? Math.max(0, options.count) : filtered.length;
+    const page = filtered.slice(startIndex - 1, startIndex - 1 + count);
+    return buildScimListResponse(
+      page.map((u) => buildScimUserResource(u, options.baseUrl)),
+      { totalResults: filtered.length, startIndex, itemsPerPage: page.length },
+    );
+  }
+
   provisionScimUser(bearerToken: string, user: ScimUserResource): ScimUserResource {
     if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
-    this.deniedEmails.delete(user.userName.toLowerCase());
-    this.scimUsers.set(user.id, { ...user, active: true });
-    return this.scimUsers.get(user.id)!;
+    const now = new Date().toISOString();
+    const normalizedEmail = user.userName.toLowerCase().trim();
+    this.deniedEmails.delete(normalizedEmail);
+    const stored: ScimUserResource = {
+      ...user,
+      userName: normalizedEmail,
+      groups: [...(user.groups ?? [])],
+      active: true,
+      createdAt: user.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.scimUsers.set(user.id, stored);
+    return stored;
+  }
+
+  replaceScimUser(bearerToken: string, userId: string, user: ScimUserResource): ScimUserResource {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const existing = this.scimUsers.get(userId);
+    if (!existing) throw new Error(`SCIM_USER_NOT_FOUND: ${userId}`);
+    const now = new Date().toISOString();
+    const normalizedEmail = user.userName.toLowerCase().trim();
+    const replaced: ScimUserResource = {
+      ...user,
+      id: userId,
+      userName: normalizedEmail,
+      groups: [...(user.groups ?? [])],
+      createdAt: existing.createdAt ?? now,
+      updatedAt: now,
+    };
+    if (replaced.active) {
+      this.deniedEmails.delete(normalizedEmail);
+    } else {
+      this.deniedEmails.add(normalizedEmail);
+    }
+    this.scimUsers.set(userId, replaced);
+    return replaced;
   }
 
   updateScimUser(
@@ -414,12 +934,61 @@ export class EnterpriseIdentityManager {
       displayName: patch.displayName ?? existing.displayName,
       groups: patch.groups ?? existing.groups,
       active: patch.active ?? existing.active,
+      updatedAt: new Date().toISOString(),
     };
     if (updated.active) {
       this.deniedEmails.delete(updated.userName.toLowerCase());
+    } else {
+      this.deniedEmails.add(updated.userName.toLowerCase());
     }
     this.scimUsers.set(userId, updated);
     return updated;
+  }
+
+  async patchScimUser(
+    bearerToken: string,
+    userId: string,
+    patch: ScimPatchRequest,
+    hooks?: OffboardingHooks,
+  ): Promise<ScimUserResource> {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const existing = this.scimUsers.get(userId);
+    if (!existing) throw new Error(`SCIM_USER_NOT_FOUND: ${userId}`);
+    const updated = applyScimUserPatch(existing, patch);
+    this.scimUsers.set(userId, updated);
+    if (updated.active) {
+      this.deniedEmails.delete(updated.userName.toLowerCase());
+    } else {
+      this.deniedEmails.add(updated.userName.toLowerCase());
+      if (existing.active && hooks) {
+        await hooks.onRevokeSessions(userId);
+        await hooks.onRevokeConnectorTokens(userId);
+        await hooks.onStopUserBotComputers(userId);
+      }
+    }
+    return updated;
+  }
+
+  async deleteScimUser(
+    bearerToken: string,
+    userId: string,
+    hooks?: OffboardingHooks,
+  ): Promise<{ deleted: boolean; userId: string }> {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const existing = this.scimUsers.get(userId);
+    if (!existing) return { deleted: false, userId };
+    this.deniedEmails.add(existing.userName.toLowerCase());
+    this.scimUsers.delete(userId);
+    // Remove user from all SCIM groups
+    for (const grp of this.scimGroups.values()) {
+      grp.members = grp.members.filter((m) => m.value !== userId);
+    }
+    if (hooks) {
+      await hooks.onRevokeSessions(userId);
+      await hooks.onRevokeConnectorTokens(userId);
+      await hooks.onStopUserBotComputers(userId);
+    }
+    return { deleted: true, userId };
   }
 
   /**
@@ -436,12 +1005,108 @@ export class EnterpriseIdentityManager {
     const existing = this.scimUsers.get(userId);
     if (existing) {
       existing.active = false;
+      existing.updatedAt = new Date().toISOString();
       this.deniedEmails.add(existing.userName.toLowerCase());
     }
     await hooks.onRevokeSessions(userId);
     await hooks.onRevokeConnectorTokens(userId);
     await hooks.onStopUserBotComputers(userId);
     return { deactivated: true, userId };
+  }
+
+  // --- SCIM 2.0 Groups (GET / POST / PUT / PATCH / DELETE) ---
+
+  listScimGroups(): ScimGroupResource[] {
+    return [...this.scimGroups.values()].map((g) => ({
+      ...g,
+      members: g.members.map((m) => ({ ...m })),
+    }));
+  }
+
+  getScimGroup(bearerToken: string, groupId: string): ScimGroupResource | undefined {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const grp = this.scimGroups.get(groupId);
+    return grp ? { ...grp, members: grp.members.map((m) => ({ ...m })) } : undefined;
+  }
+
+  queryScimGroups(
+    bearerToken: string,
+    options: { filter?: string; startIndex?: number; count?: number; baseUrl?: string } = {},
+  ): ScimListResponse<Record<string, unknown>> {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const filtered = filterScimResources([...this.scimGroups.values()], options.filter);
+    const startIndex = Math.max(1, options.startIndex ?? 1);
+    const count = options.count !== undefined ? Math.max(0, options.count) : filtered.length;
+    const page = filtered.slice(startIndex - 1, startIndex - 1 + count);
+    return buildScimListResponse(
+      page.map((g) => buildScimGroupResource(g, options.baseUrl)),
+      { totalResults: filtered.length, startIndex, itemsPerPage: page.length },
+    );
+  }
+
+  createScimGroup(bearerToken: string, group: ScimGroupResource): ScimGroupResource {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const now = new Date().toISOString();
+    const stored: ScimGroupResource = {
+      ...group,
+      members: group.members.map((m) => ({ ...m })),
+      createdAt: group.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.scimGroups.set(stored.id, stored);
+    this.syncGroupMembershipToUsers(stored);
+    return { ...stored, members: stored.members.map((m) => ({ ...m })) };
+  }
+
+  replaceScimGroup(bearerToken: string, groupId: string, group: ScimGroupResource): ScimGroupResource {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const existing = this.scimGroups.get(groupId);
+    if (!existing) throw new Error(`SCIM_GROUP_NOT_FOUND: ${groupId}`);
+    const now = new Date().toISOString();
+    const replaced: ScimGroupResource = {
+      ...group,
+      id: groupId,
+      members: group.members.map((m) => ({ ...m })),
+      createdAt: existing.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.scimGroups.set(groupId, replaced);
+    this.syncGroupMembershipToUsers(replaced, existing.displayName);
+    return { ...replaced, members: replaced.members.map((m) => ({ ...m })) };
+  }
+
+  patchScimGroup(bearerToken: string, groupId: string, patch: ScimPatchRequest): ScimGroupResource {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const existing = this.scimGroups.get(groupId);
+    if (!existing) throw new Error(`SCIM_GROUP_NOT_FOUND: ${groupId}`);
+    const updated = applyScimGroupPatch(existing, patch);
+    this.scimGroups.set(groupId, updated);
+    this.syncGroupMembershipToUsers(updated, existing.displayName);
+    return { ...updated, members: updated.members.map((m) => ({ ...m })) };
+  }
+
+  deleteScimGroup(bearerToken: string, groupId: string): { deleted: boolean; groupId: string } {
+    if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
+    const existing = this.scimGroups.get(groupId);
+    if (!existing) return { deleted: false, groupId };
+    this.scimGroups.delete(groupId);
+    for (const user of this.scimUsers.values()) {
+      user.groups = user.groups.filter((g) => g !== existing.displayName && g !== existing.id);
+    }
+    return { deleted: true, groupId };
+  }
+
+  private syncGroupMembershipToUsers(group: ScimGroupResource, previousDisplayName?: string): void {
+    const memberIds = new Set(group.members.map((m) => m.value));
+    for (const user of this.scimUsers.values()) {
+      let groups = user.groups.filter(
+        (g) => g !== group.displayName && g !== previousDisplayName,
+      );
+      if (memberIds.has(user.id)) {
+        groups = [...groups, group.displayName];
+      }
+      user.groups = [...new Set(groups)];
+    }
   }
 
   /**

@@ -3,10 +3,11 @@
 replicaCount: 1
 
 publicUrl: ""
+trustProxy: true
 
 image:
   repository: ghcr.io/grantbound/workforce-control-plane
-  tag: "0.1.0"
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
 
 service:
@@ -21,16 +22,19 @@ persistence:
   existingClaim: ""
 
 sandbox:
-  # Use "kata-fc" for Firecracker microVMs on AWS/Bare-Metal or "gvisor" on GKE Sandbox
-  runtimeClassName: gvisor
+  # Use "firecracker-kata" for Firecracker/Kata microVMs on AWS/Bare-Metal or "gvisor" on GKE Sandbox
+  runtimeClassName: firecracker-kata
+  allowSimulated: false
   egressProxyCidr: "10.0.10.0/24"
   egressProxyIpv6Cidr: ""
   egressProxyPort: 3128
 
 networkPolicy:
   enabled: true
-  # Additional VPC egress ports for Control Plane (e.g. MinIO/S3 9000, Ollama/vLLM 11434)
+  # Additional VPC egress ports for Control Plane (e.g. MinIO/S3 9000, Ollama/vLLM 11434, OTEL 4318)
   extraEgressPorts:
+    - 4318
+    - 8200
     - 9000
     - 11434
 
@@ -38,6 +42,8 @@ serviceAccount:
   create: true
   name: grantbound-control-plane
   automountServiceAccountToken: false
+  # Set IRSA (eks.amazonaws.com/role-arn), GCP WI (iam.gke.io/gcp-service-account), or Azure WI annotations here
+  annotations: {}
 
 # Enable PDB only when replicaCount >= 2 (enabling with 1 replica blocks node drain)
 pdb:
@@ -89,11 +95,28 @@ secrets:
   existingSecret: grantbound-control-plane-secrets
   masterKeyKey: GRANTBOUND_MASTER_KEY
   scimTokenKey: GRANTBOUND_SCIM_TOKEN
+  setupTokenKey: GRANTBOUND_SETUP_TOKEN
+  vaultTokenKey: VAULT_TOKEN
 
 kms:
   provider: aws-kms
+  keyId: ""
   keyArn: ""
+  vaultAddr: ""
+
+s3:
+  endpoint: ""
+  bucket: ""
+  region: "us-east-1"
+  objectLockMode: "COMPLIANCE"
 
 byom:
   provider: bedrock
+  endpoint: ""
+  model: ""
   vpcEndpointUrl: ""
+  zdrRequired: true
+
+observability:
+  otelExporterOtlpEndpoint: ""
+  metricsEnabled: true

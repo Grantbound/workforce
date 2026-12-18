@@ -360,9 +360,49 @@ export interface WorkforceEvent {
     | 'agui_event'
     | 'user_revoked'
     | 'group_updated'
-    | 'org_resumed';
+    | 'org_resumed'
+    | 'workspace_archived'
+    | 'workspace_restored';
   payload: Record<string, unknown>;
   at: string;
+}
+
+export interface WorkspaceRetentionPolicy {
+  enabled: boolean;
+  /** Days of inactivity before an active coworker workspace is archived and removed from active storage (default: 30). */
+  inactiveDaysBeforeArchive: number;
+  /** How frequently (in hours) the automatic cleanup sweeper runs (default: 24). */
+  cleanupIntervalHours: number;
+  lastCleanupAt?: string;
+  lastArchivedCount?: number;
+  updatedAt?: string;
+}
+
+export interface ArchivedWorkspaceFile {
+  path: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  preview: string;
+}
+
+export interface WorkspaceArchiveRecord {
+  id: string;
+  orgId: string;
+  botId: string;
+  botName: string;
+  scopeKey: string;
+  channelId?: string;
+  ownerUserId?: string;
+  fileCount: number;
+  totalBytes: number;
+  compressedBytes: number;
+  files: ArchivedWorkspaceFile[];
+  archivePath: string;
+  lastActivityAt: string;
+  archivedAt: string;
+  archivedBy: string;
+  reason: 'retention_policy' | 'manual';
+  restoredAt?: string;
 }
 
 export type MessagingBridgeProvider = 'slack' | 'teams';

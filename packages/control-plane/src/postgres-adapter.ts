@@ -443,3 +443,185 @@ export class PostgresNotifyRealtimeBus implements RealtimeBus {
     this.history.delete(channelId);
   }
 }
+
+export const WORKFORCE_POSTGRES_EXTENDED_SCHEMA = /* sql */ `
+CREATE TABLE IF NOT EXISTS ws_run_checkpoints (
+  request_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  messages_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  provenance_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  initiator_kind TEXT NOT NULL DEFAULT 'person',
+  credential_kind TEXT NOT NULL DEFAULT 'local_session',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_run_checkpoints_run ON ws_run_checkpoints (org_id, run_id);
+
+CREATE TABLE IF NOT EXISTS ws_run_events (
+  seq BIGSERIAL PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_run_events_channel_seq ON ws_run_events (org_id, channel_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_ws_run_events_run ON ws_run_events (org_id, run_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS ws_siem_dlq (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  payload_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_siem_dlq_retry ON ws_siem_dlq (org_id, next_retry_at ASC);
+
+CREATE TABLE IF NOT EXISTS ws_workspace_archives (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  bot_name TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  channel_id TEXT,
+  owner_user_id TEXT,
+  file_count INTEGER NOT NULL DEFAULT 0,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  compressed_bytes INTEGER NOT NULL DEFAULT 0,
+  files_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  search_text TEXT NOT NULL DEFAULT '',
+  archive_path TEXT NOT NULL,
+  last_activity_at TIMESTAMPTZ NOT NULL,
+  archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  archived_by TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'retention_policy',
+  restored_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_archived ON ws_workspace_archives (org_id, archived_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_bot ON ws_workspace_archives (org_id, bot_id);
+`;
+
+export interface PgPoolLike {
+  query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
+  end(): Promise<void>;
+}
+
+/**
+ * Production PostgreSQL 16 + pgvector Workforce Store adapter.
+ * Connects via `pg.Pool` when `DATABASE_URL` is configured, applies both core and extended
+ * schemas, supports durable AG-UI `ws_run_events` replay and `ws_run_checkpoints`, and ALWAYS
+ * fails closed (`POSTGRES_CONNECTION_FAILED`) rather than silently falling back to SQLite.
+ */
+export class PostgresWorkforceStore {
+  private readonly pool: PgPoolLike;
+
+  constructor(pool: PgPoolLike) {
+    this.pool = pool;
+  }
+
+  static async connect(
+    databaseUrl: string,
+    options?: { max?: number; connectionTimeoutMillis?: number; ssl?: boolean | Record<string, unknown> },
+  ): Promise<PostgresWorkforceStore> {
+    if (!databaseUrl || !/^postgres(?:ql)?:\/\//i.test(databaseUrl)) {
+      throw new Error('POSTGRES_CONFIG_INVALID: DATABASE_URL must use a postgres:// or postgresql:// URI.');
+    }
+    try {
+      const pgMod = await import('pg');
+      const PoolCtor = pgMod.Pool ?? pgMod.default?.Pool;
+      if (!PoolCtor) {
+        throw new Error('pg Pool export unavailable');
+      }
+      const pool = new PoolCtor({
+        connectionString: databaseUrl,
+        max: options?.max ?? 10,
+        connectionTimeoutMillis: options?.connectionTimeoutMillis ?? 5000,
+        ...(options?.ssl !== undefined ? { ssl: options.ssl } : {}),
+      });
+      const store = new PostgresWorkforceStore(pool);
+      await store.healthCheck();
+      return store;
+    } catch (err) {
+      throw new Error(
+        `POSTGRES_CONNECTION_FAILED: Unable to connect to PostgreSQL (${err instanceof Error ? err.message : String(err)}). Refusing to fall back silently to SQLite.`,
+      );
+    }
+  }
+
+  async healthCheck(): Promise<boolean> {
+    const res = await this.pool.query<{ ok: number }>('SELECT 1 AS ok');
+    if (res.rows[0]?.ok !== 1) {
+      throw new Error('POSTGRES_HEALTHCHECK_FAILED');
+    }
+    return true;
+  }
+
+  async migrate(): Promise<void> {
+    await this.pool.query(WORKFORCE_POSTGRES_SCHEMA);
+    await this.pool.query(WORKFORCE_POSTGRES_EXTENDED_SCHEMA);
+  }
+
+  async appendRunEvent(event: {
+    orgId: string;
+    channelId: string;
+    runId: string;
+    eventType: string;
+    payload: unknown;
+  }): Promise<number> {
+    const res = await this.pool.query<{ seq: string | number }>(
+      `INSERT INTO ws_run_events (org_id, channel_id, run_id, event_type, payload_json)
+       VALUES ($1, $2, $3, $4, $5::jsonb)
+       RETURNING seq`,
+      [event.orgId, event.channelId, event.runId, event.eventType, JSON.stringify(event.payload ?? {})],
+    );
+    return Number(res.rows[0]?.seq ?? 0);
+  }
+
+  async listRunEvents(
+    orgId: string,
+    filter: { channelId?: string; runId?: string; afterSeq?: number; limit?: number },
+  ): Promise<Array<{ seq: number; orgId: string; channelId: string; runId: string; eventType: string; payload: unknown; createdAt: string }>> {
+    const clauses = ['org_id = $1'];
+    const params: unknown[] = [orgId];
+    let idx = 2;
+    if (filter.channelId) {
+      clauses.push(`channel_id = $${idx++}`);
+      params.push(filter.channelId);
+    }
+    if (filter.runId) {
+      clauses.push(`run_id = $${idx++}`);
+      params.push(filter.runId);
+    }
+    if (typeof filter.afterSeq === 'number' && Number.isFinite(filter.afterSeq)) {
+      clauses.push(`seq > $${idx++}`);
+      params.push(filter.afterSeq);
+    }
+    const limit = Math.min(Math.max(1, filter.limit ?? 200), 1000);
+    params.push(limit);
+    const res = await this.pool.query<Record<string, unknown>>(
+      `SELECT seq, org_id, channel_id, run_id, event_type, payload_json, created_at
+       FROM ws_run_events WHERE ${clauses.join(' AND ')} ORDER BY seq ASC LIMIT $${idx}`,
+      params,
+    );
+    return res.rows.map((r) => ({
+      seq: Number(r.seq),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      runId: String(r.run_id),
+      eventType: String(r.event_type),
+      payload: r.payload_json,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+}

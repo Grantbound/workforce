@@ -35,20 +35,21 @@ AI labs are racing to launch always-on cloud coworkers (Grok Bot, OpenAI Dots, C
 - **Multiplayer Team Channels & Enforced Channel Permissions**: Pick exactly which **team members** and **AI coworkers** belong in any channel, edit or rename channels inline from the sidebar, and enforce channel-level permissions: approval policy (`Any channel member`, `Workspace admins only`, `Team / group approvers only`, or `Only the person who asked`), optional capability ceilings, bot-to-bot handoff toggle, channel-only vs ephemeral memory, and require-approval-for-all-writes.
 - **Coworker Settings & Per-User Shared Isolation**: Edit any coworker's instructions, Personal vs Shared Specialist type, AI model override, daily budget, web access allowlist, and allowed actions (live `@grantbound/core` policy refresh), and share coworkers with teammates, teams, or the whole workspace (each person gets their own isolated 1:1 chat and credentials).
 - **Native Slack & Microsoft Teams Coworker Bridges**: Add any coworker directly to Slack (firewall-friendly **Socket Mode** over Node 22 native `WebSocket`, or **Events API** with fail-closed HMAC-SHA256 verification and interactive Block Kit Approve/Deny buttons) or **Microsoft Teams** (Bot Framework + **Adaptive Card v1.4** Approve/Deny actions with SSRF-checked `serviceUrl`).
-- **Native AG-UI Streaming, Full CLI & MCP Server Parity**: Every workspace action is available across the Web UI, **AG-UI SSE streaming** (`POST /api/v1/orgs/default/channels/:id/agui`), **CLI**, and **MCP Server** (`npm run mcp` over stdio + `POST /mcp` JSON-RPC 2.0 with 45+ tools).
-- **BYOM (Bring Your Own Model)**: Route inference to local **Apple Silicon MLX / Ollama**, **AWS Bedrock**, **Google Vertex AI**, **Azure AI Foundry**, **OpenAI**, **Anthropic**, **Google Gemini**, or self-hosted **vLLM / SGLang**, with inline DLP redaction and spend circuit breakers.
+- **Native AG-UI Streaming, Full CLI & 108-Tool MCP Server Parity**: Every workspace action is available across the Web UI, **AG-UI SSE streaming** (`POST /api/v1/orgs/default/channels/:id/agui`), **CLI**, and **MCP Server** (`npm run mcp` over stdio + `POST /mcp` JSON-RPC 2.0 with **108 RBAC-enforced tools** achieving 100% Web UI parity).
+- **Coding-Agent Toolset & Automatic Workspace Archival (30-Day Default)**: Coworkers ship with read-only `workspace_list` and ReDoS-safe `workspace_grep`, targeted reversible `workspace_edit` (escalated by Priority-50 guardrails), and governed human file upload (`workforce_upload_workspace_file`). Inactive workspaces are automatically compressed into searchable, recoverable `.gb-workspace.json.gz` archives after **30 days** (configurable retention days & cleanup sweep interval in Settings, REST, and MCP) and removed from active storage without losing history.
+- **BYOM (Bring Your Own Model)**: Route inference to local **Apple Silicon MLX / Ollama**, **AWS Bedrock**, **Google Vertex AI**, **Azure AI Foundry**, **OpenAI**, **Anthropic**, **Google Gemini**, or self-hosted **vLLM / SGLang / sovereign `openai-compat` loopback**, with inline DLP redaction and spend circuit breakers.
 
 | Capability | Cloud Lab Coworkers | Open-Core Templates | **Grantbound Workforce (MIT)** |
 |---|---|---|---|
 | **100% Self-Hosted / Zero Telemetry** | No (SaaS only) | Partial (SaaS gateway) | **Yes** (`node:sqlite` or PostgreSQL 16 + S3/MinIO) |
 | **Authorization Kernel & RBAC** | Proprietary / prompt-based | Ad-hoc middleware | **`@grantbound/core` v0.5.0 `denyByDefault()` + 7-role RBAC & Teams** |
-| **Per-Bot Isolated Computers** | Shared per-user VM | Container per user | **Dedicated per-(org, bot, scope)** + IMDS/SSRF blocker |
+| **Per-Bot Isolated Computers** | Shared per-user VM | Container per user | **Dedicated per-(org, bot, scope)** + IMDS/SSRF blocker + **30-day auto-archival** |
 | **Priority-50 External-Input Guardrail** | Probabilistic review | None | **Deterministic `policy.guardrail()`, persisted & transitive across handoffs** |
 | **Cryptographic Approvals & Undo** | UI click only | UI click only | **Persistent HMAC-SHA256 `inputHash` + `actionToken` + Undo Revert** |
 | **Multiplayer Channels & Permissions** | Basic rooms | Basic rooms | **Member/bot pickers, role/group-bound approvals, capability ceilings, zero memory bleed** |
 | **Slack & Microsoft Teams Bridges** | Proprietary SaaS | Custom glue | **Built-in Socket Mode / Events API (Block Kit) & Teams (Adaptive Cards)** |
 | **BYOM + Inline DLP** | Lab models only | Bring your own key | **MLX · Ollama · Bedrock · Vertex · OpenAI · Anthropic · Gemini · vLLM + DLP** |
-| **CLI, MCP Server & AG-UI Parity** | Partial | Partial | **Full CLI, 45+ MCP tools (stdio + HTTP) & native AG-UI streaming** |
+| **CLI, MCP Server & AG-UI Parity** | Partial | Partial | **Full CLI, 108 MCP tools (100% UI parity, stdio + HTTP) & native AG-UI streaming** |
 
 ---
 
@@ -65,7 +66,7 @@ git clone https://github.com/Grantbound/workforce.git
 cd workforce
 npm install
 npm run build
-npm test          # 56 Node unit, adversarial & HTTP integration tests
+npm test          # Full multi-package unit, adversarial & HTTP integration suite across all 7 packages
 npm run test:e2e  # Real-browser Playwright E2E suite
 npm start
 # Later, pull latest code and rebuild in one step:
@@ -105,7 +106,7 @@ The web app (`apps/web`) ships as an **installable Desktop & Mobile Home-Screen 
 6. **Settings**:
    - **My Preferences**: Update profile name/email, password/session controls, and default Coworker Computer visibility.
    - **Team & Access**: Manage **7-role RBAC** (Owner, Admin, Security Admin, Auditor, Team Admin, Member, Viewer), **Coworker Permissions & Sharing** table, **Teams & Groups**, role matrix, **Effective Permissions Inspector**, active sessions, and instant offboarding.
-   - **Workspace & Security**: Activity log hash-chain verification, CSV/OCSF/CEF compliance exports, **Download Encrypted Backup** (AES-256-GCM `.enc.json`), **Encrypted API Keys** inventory, **+ Configure SSO** (OIDC / SAML 2.0), and **Emergency Controls** (Pause All / Resume All coworkers).
+   - **Workspace & Security**: Activity log hash-chain verification, CSV/OCSF/CEF compliance exports, **Workspace Lifecycle & Archives** (configurable inactivity archival defaulting to 30 days, live archive search, 1-click restore, and permanent delete), **Download Encrypted Backup** (AES-256-GCM `.enc.json`), **Encrypted API Keys** inventory, **+ Configure SSO** (OIDC / SAML 2.0), and **Emergency Controls** (Pause All / Resume All coworkers).
 
 ---
 
@@ -193,15 +194,22 @@ node packages/control-plane/dist/src/cli.js daemon print-systemd
 | `GRANTBOUND_DATA_DIR` | SQLite databases, `vault.key` & isolated sandboxes directory | `~/.grantbound-workforce` |
 | `GRANTBOUND_MASTER_KEY` | Optional explicit master key for Vault encryption & persistent HMAC signing | Auto-generated in `vault.key` (`0600`) |
 | `GRANTBOUND_DEMO` | Set `1` or `true` (or pass `--demo`) to seed a sample enterprise workspace | `false` (clean first-run wizard) |
-| `GRANTBOUND_BACKUP_KEY` | Passphrase/key for CLI AES-256-GCM encrypted backups (fail-closed) | *(required for CLI backup/restore)* |
-| `GRANTBOUND_SCIM_TOKEN` | Bearer token for `/scim/v2/Users` provisioning/offboarding (fail-closed) | *(unset — SCIM disabled until set)* |
-| `GRANTBOUND_PUBLIC_URL` | Public URL checked by fail-closed `assertSafeAuthBoot()` | *(unset — loopback allowed)* |
+| `GRANTBOUND_ALLOW_SIMULATED` | Allow simulated in-process sandbox mode (`true` for `--demo`/local dev; production fails closed) | `false` (fail-closed) |
+| `GRANTBOUND_SANDBOX_DRIVER` | Sandbox isolation driver (`firecracker-kata`, `gvisor-docker`, `apple-virt-arm64`, `in-process-sim`) | Fail-closed unless configured |
+| `GRANTBOUND_SETUP_TOKEN` | Optional constant-time bootstrap token required on `POST /users` when 0 users exist | *(unset)* |
+| `GRANTBOUND_TRUST_PROXY` | Set `true` ONLY behind a trusted TLS-terminating reverse proxy (`X-Forwarded-Proto`/`For`) | `false` |
+| `GRANTBOUND_BACKUP_KEY` | Passphrase/key for CLI AES-256-GCM portable encrypted backups (re-wraps vault secrets) | *(required for CLI backup/restore)* |
+| `GRANTBOUND_SCIM_TOKEN` | Bearer token for RFC 7643/7644 `/scim/v2/{Users,Groups,Schemas,ResourceTypes,ServiceProviderConfig}` | *(unset — SCIM disabled until set)* |
+| `GRANTBOUND_PUBLIC_URL` | Public URL used for CORS, OIDC `redirectUri`, and fail-closed `assertSafeAuthBoot()` | *(unset — loopback allowed)* |
+| `DATABASE_URL` | PostgreSQL 16 + pgvector URI (fails closed with `POSTGRES_CONNECTION_FAILED` if unreachable) | *(embedded `node:sqlite`)* |
+| `S3_ENDPOINT` / `S3_BUCKET` | S3 / MinIO WORM Object Lock audit archival endpoint & bucket (SigV4 + `Content-MD5`) | *(unset)* |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Optional OTLP/JSON OpenTelemetry trace collector URL (`/metrics` serves Prometheus v0.0.4) | *(unset)* |
 | `GRANTBOUND_DISABLE_BRIDGE_OUTBOUND` | Set `1` in offline tests to suppress outbound Slack/Teams HTTP/WS calls | *(unset)* |
 | `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | Local Ollama endpoint (sovereign) | `qwen2.5:14b` |
 | `MLX_BASE_URL` / `MLX_MODEL` | Apple Silicon MLX server (16GB Mac mini M4) | `mlx-community/Qwen2.5-14B-Instruct-4bit` |
 | `VLLM_BASE_URL` / `VLLM_MODEL` | Self-hosted VPC vLLM / SGLang endpoint | `meta-llama/Llama-3.3-70B-Instruct` |
-| `BEDROCK_MODEL` / `BEDROCK_BASE_URL` | AWS Bedrock Runtime Converse (PrivateLink) | `https://bedrock-runtime.us-east-1.amazonaws.com` |
-| `VERTEX_MODEL` / `VERTEX_BASE_URL` | Google Vertex AI GenerateContent (PSC) | `https://us-central1-aiplatform.googleapis.com/v1` |
+| `BEDROCK_MODEL` / `BEDROCK_BASE_URL` | AWS Bedrock Runtime Converse (PrivateLink + STS/IRSA `AWS_SESSION_TOKEN`) | `https://bedrock-runtime.us-east-1.amazonaws.com` |
+| `VERTEX_MODEL` / `VERTEX_BASE_URL` | Google Vertex AI GenerateContent (PSC + ADC JWT / metadata auth) | `https://us-central1-aiplatform.googleapis.com/v1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | Optional external ZDR frontier endpoints | *(unset)* |
 
 ---
@@ -216,16 +224,18 @@ node packages/control-plane/dist/src/cli.js daemon print-systemd
 
 | Area | Status | Notes |
 |---|---|---|
-| `@grantbound/core` v0.5.0 Kernel, Priority-50 Guardrails, Persistent HMAC Approvals & Hash-Chained Audit | **Implemented & Tested** | `policy.guardrail()` + `authorizeSync()`, persisted in SQLite + `vault.key` across restarts; **70 passing Node unit, adversarial & HTTP tests** |
-| Opt-In Bot Self-Administration (`Manage Grantbound`) | **Implemented & Tested** | Intersects bot capability with messaging user's 7-role permissions, requires 1-click approval on high-risk role/security/delete actions, and hard-denies in unattended routines/handoffs |
-| 7-Role RBAC, Teams/Groups, Password Sessions & Effective Permissions Inspector | **Implemented & Tested** | Owner/Admin/Security Admin/Auditor/Team Admin/Member/Viewer, scrypt password login, `HttpOnly; SameSite=Strict` cookies, rate limiting, instant offboarding |
-| Multiplayer Channels, Channel Permissions, Coworker Settings/Sharing & Typed Handoffs | **Implemented & Tested** | Member/bot pickers, role/group-bound approvals, capability ceilings, loop breaker, `@grantbound/core` delegation grants, scrollable Coworker Settings modal |
-| Slack & Microsoft Teams Coworker Bridges | **Implemented & Tested** | Slack Socket Mode (native Node 22 `WebSocket`), Events API + Block Kit Approve/Deny, Teams Bot Framework + Adaptive Cards v1.4, one-click manifest copy & connection test |
-| Workspace UI, AG-UI Streaming, Collapsible Computer, Settings, SSO, Backups & Mobile PWA | **Implemented & Live** | 6-tab React + Vite PWA with Light/Dark theme, Cron + Timezone + Signed Webhook automations, filtered CSV/OCSF/CEF/JSON exports, Backup & Restore, & **Playwright real-browser E2E suite** |
-| Full CLI & MCP Server Parity | **Implemented & Tested** | 45+ MCP tools over stdio (`npm run mcp`) and HTTP (`POST /mcp`) + matching CLI commands |
-| BYOM Model Router, Spend Circuit Breakers & Inline DLP | **Implemented & Tested** | Ollama, MLX, vLLM, Bedrock, Vertex, Azure AI Foundry, OpenAI, Anthropic, Gemini + regex/secret DLP |
-| Computer Supervisor, Egress/IMDS Proxy, KMS Secret Broker & SCIM 2.0 | **Wired (Runtime)** | Enforced in Control Plane; native Firecracker/gVisor VM & cloud KMS SDK drivers next |
-| Docker, Helm, Terraform & Air-Gap Packaging | **Production Ready** | Hardened non-root `Dockerfile`, Helm chart + NetworkPolicy + PodSecurity, AWS/GCP/Azure TF starters, offline bundle script |
+| `@grantbound/harness-engine` Coworker Runtime (`packages/bot-runtime`) | **Implemented & Tested** | Native `runAgentLoop` execution with compaction, parallel read-only tool batching, >40-tool `search_tools` deferral, Grantbound `AuthorizedView` projection, provenance propagation & checkpointed async approval pause/resume |
+| `@grantbound/core` v0.5.0 Kernel, Priority-50 Guardrails, Persistent HMAC Approvals & Hash-Chained Audit | **Implemented & Tested** | `registerSystemPolicy()` + `policy.batch()` + `policy.guardrail()` + `authorizeSync()` + `gb.reverse()`, persisted in SQLite/PostgreSQL + `vault.key` across restarts |
+| Opt-In Bot Self-Administration (`Manage Grantbound`) | **Implemented & Tested** | Intersects bot capability with messaging user's 7-role permissions, expands `workforce_manage` bundle on approval, and hard-denies in unattended routines/handoffs |
+| 7-Role RBAC, Teams/Groups, Password Sessions & Effective Permissions Inspector | **Implemented & Tested** | Owner/Admin/Security Admin/Auditor/Team Admin/Member/Viewer, scrypt password login, `HttpOnly; SameSite=Strict` cookies, `GRANTBOUND_SETUP_TOKEN` bootstrap guard, rate limiting, instant offboarding |
+| Multiplayer Channels, Channel Permissions, Coworker Settings/Sharing & Typed Handoffs | **Implemented & Tested** | Member/bot pickers, role/group-bound approvals, enforced capability ceilings, loop breaker, `@grantbound/core` delegation grants, scrollable Coworker Settings modal |
+| Slack & Microsoft Teams Coworker Bridges | **Implemented & Tested** | Slack Socket Mode (native Node 22 `WebSocket`), Events API + Block Kit Approve/Deny, Teams Bot Framework + Adaptive Cards v1.4, stripped webhook `actionToken`s & connection tests |
+| Workspace UI, AG-UI Streaming, Collapsible Computer, Settings, SSO, Backups & Mobile PWA | **Implemented & Live** | Modular 6-tab React + Vite PWA (`apps/web/src/components/`), persisted AG-UI replay (`GET /channels/:id/events`), portable cross-cluster encrypted backups, & **Playwright real-browser E2E suite** |
+| Coding Toolset & Workspace Lifecycle Archives | **Implemented & Tested** | `workspace_list`, ReDoS-safe `workspace_grep`, targeted reversible `workspace_edit` (Priority-50 escalated), governed file upload, `.harness/` sandbox isolation & configurable 30-day compressed searchable/recoverable `.gb-workspace.json.gz` archives |
+| Full CLI (`grantbound-workforce`) & MCP Server Parity | **Implemented & Tested** | 108 RBAC-enforced MCP tools (100% Web UI parity) over stdio (`npm run mcp`, fail-closed RBAC) and HTTP (`POST /mcp`) + matching CLI commands |
+| BYOM Model Router, SSE Streaming Tool Calls, ZDR & Inline DLP | **Implemented & Tested** | Ollama, MLX, vLLM, Bedrock (STS/IRSA), Vertex (ADC), Azure AI Foundry, OpenAI, Anthropic, Gemini + zero-ReDoS DLP + model tiering |
+| Fail-Closed Sandbox Isolation, KMS CMEK, SAML 2.0 XMLDSig, SCIM 2.0, Postgres, S3 WORM & Observability | **Implemented & Tested** | Fail-closed Firecracker/gVisor/Apple Virt/bubblewrap preflights, HashiCorp Vault/AWS/GCP/Azure KMS envelope encryption, real SAML 2.0 RSA-SHA256 XMLDSig, complete RFC 7643/7644 SCIM 2.0 Users/Groups/Discovery, `pg.Pool` PostgreSQL adapter, SigV4 S3 WORM Object Lock archiver, SIEM DLQ, Prometheus `/metrics` & OTLP tracing |
+| Docker, Helm, Terraform & Air-Gap Packaging | **Production Ready** | Hardened non-root `Dockerfile`, Helm chart + NetworkPolicy + PodSecurity, full AWS/GCP/Azure Terraform blueprints, CycloneDX SBOM + SHA-256 + Cosign air-gap bundle script |
 
 ---
 
@@ -240,20 +250,20 @@ workforce/
 ├── e2e/
 │   └── workforce.spec.ts               # Full real-browser E2E test suite (onboarding, approvals, restarts, channels, bridges, settings)
 ├── apps/
-│   └── web/                            # React + Vite 6-tab Workspace, Teams & Access, Audit & Spend, AG-UI client & Desktop/Mobile PWA
+│   └── web/                            # Modular React + Vite 6-tab Workspace, Teams & Access, Audit & Spend, AG-UI client & Desktop/Mobile PWA
 ├── packages/
-│   ├── control-plane/                  # HTTP/SSE/AG-UI server, GrantboundKernel, 7-role RBAC, SQLite store, PG adapter, Slack/Teams bridges, MCP server, routines, handoffs, SIEM, CLI & 56 tests
-│   ├── computer-supervisor/            # Per-bot computer lifecycle, derived HMAC tokens, Take Control lock & idle auto-suspend
-│   ├── computer-agent/                 # Egress filter proxy, IMDS/SSRF blocker, scrubbed-env PTY & browser state
-│   ├── model-router/                   # Sovereign BYOM router (Ollama/MLX/vLLM/Bedrock/Vertex/OpenAI/Anthropic/Gemini), DLP & circuit breakers
-│   ├── connectors/                     # Enterprise connector catalog, AccessRequest, MCP gateway, searchTools & KMS/Vault secret broker
-│   └── identity/                       # OIDC/SAML domain routing, encrypted IdP secrets, SCIM 2.0 & fail-closed boot guard
+│   ├── bot-runtime/                    # Native @grantbound/harness-engine runAgentLoop integration, ModelRouter adapter & approval checkpoint/resume
+│   ├── control-plane/                  # HTTP/SSE/AG-UI/Metrics server, GrantboundKernel, 7-role RBAC, SQLite & PostgreSQL stores, S3 WORM archiver, Slack/Teams bridges, MCP server, routines, handoffs, SIEM DLQ, CLI (`grantbound-workforce`) & tests
+│   ├── computer-supervisor/            # Fail-closed Firecracker/gVisor/Apple Virt lifecycle, derived HMAC tokens, Take Control lock & idle auto-suspend
+│   ├── computer-agent/                 # Egress filter proxy, IMDS/SSRF blocker, bwrap/sandbox-exec/gVisor PTY confinement & live Playwright/CDP browser hook
+│   ├── model-router/                   # Sovereign BYOM router (SSE streaming tool calls, Bedrock STS, Vertex ADC, ZDR/tiering), zero-ReDoS DLP & circuit breakers
+│   ├── connectors/                     # Enterprise connector catalog, OAuth2/OBO refresh, DNS-pinned SSRF MCP gateway, searchTools & real Vault/AWS/GCP/Azure KMS envelope broker
+│   └── identity/                       # DNS-pinned OIDC, SAML 2.0 XMLDSig verification, encrypted IdP secrets, full RFC 7643/7644 SCIM 2.0 & fail-closed boot guard
 ├── deploy/
 │   ├── docker/                         # Segmented multi-network Docker Compose (data / control / sandbox)
 │   ├── helm/grantbound-workforce/      # Kubernetes Deployment, Service, ServiceAccount, PDB, HPA & NetworkPolicy
-│   ├── terraform/{aws,gcp,azure}/      # Zero-public-internet Private VPC, KMS CMEK, WORM & PrivateLink blueprints
-│   └── airgap/                         # Offline bundle & SHA-256 manifest builder
-├── vendor/                             # Vendored @grantbound/core tarball for offline builds
+│   ├── terraform/{aws,gcp,azure}/      # Zero-public-internet Private VPC, KMS CMEK, WORM & PrivateLink Terraform modules
+│   └── airgap/                         # Offline bundle, CycloneDX SBOM, SHA-256 manifest & Cosign builder
 └── docs/                               # Research, roadmap, technical specs, guides, compliance pack & screenshots
 ```
 

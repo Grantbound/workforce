@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/workforce-control-plane",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -20,14 +20,17 @@
   },
   "dependencies": {
     "@grantbound/core": "file:../../vendor/grantbound-core-0.5.0.tgz",
+    "@grantbound/workforce-bot-runtime": "*",
     "@grantbound/workforce-computer-agent": "*",
     "@grantbound/workforce-computer-supervisor": "*",
     "@grantbound/workforce-connectors": "*",
     "@grantbound/workforce-identity": "*",
-    "@grantbound/workforce-model-router": "*"
+    "@grantbound/workforce-model-router": "*",
+    "pg": "^8.13.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.10",
     "typescript": "^5.7.0"
   }
 }

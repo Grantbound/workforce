@@ -143,6 +143,7 @@ Replicas subscribe to lightweight invalidation channels:
 | **Connectors & Secrets** | `connectors`, `connector_connections`, `secret_metadata`, `secret_envelopes`, `access_requests` | Per-user OAuth/OBO tokens, KMS-wrapped secret envelopes, self-service access requests. |
 | **Memory & Knowledge** | `memories`, `memory_embeddings` (`pgvector` / SQLite vec) | Strictly partitioned `personal` vs. `channel` vs. `org` reviewed memory with provenance (`formed_by_bot`, `confirmed_by_user`). Personal memories never bleed into multiplayer group channels. |
 | **Audit & SIEM** | `audit_events` (append-only, hash-chained) | Immutable ledger carrying `actor_id`, `bot_id`, `channel_id`, `initiator_kind`, `credential_kind`, `guardrail_triggered`, `decision`, `receipt_id`, `prev_hash`. |
+| **Workspace Lifecycle** | `ws_workspace_archives`, `ws_kv_state` (`workspace_retention`) | Configurable retention policy (default 30 days / 24-hour sweep), compressed `.gb-workspace.json.gz` archive metadata, full-text/filename search index, and restore history. |
 
 ---
 
@@ -200,13 +201,13 @@ To enable multi-agent teams without runaway loops or privilege escalation:
 
 ## 7. API Conventions
 
-- **REST API**: OpenAPI 3.1 under `/api/v1/orgs/{orgId}/...`, RFC 9457 `application/problem+json` errors, cursor-based pagination, mandatory `Idempotency-Key` on mutating requests.
+- **REST API**: OpenAPI 3.1 under `/api/v1/orgs/{orgId}/...` (including `/workspaces/retention`, `/workspaces/cleanup`, `/workspaces/active`, `/workspaces/files`, `/workspaces/archive`, and `/workspaces/archives/*`), RFC 9457 `application/problem+json` errors, cursor-based pagination, mandatory `Idempotency-Key` on mutating requests.
 - **Realtime API**: AsyncAPI 3.0 WebSocket/SSE endpoints for conversation streams, live microVM screen (MJPEG/WebRTC/VNC-over-WS), and interactive PTY terminal.
-- **External Agent Interop**: Optional MCP Server (`/mcp`) and AG-UI adapter so enterprises can connect existing internal agents (Bedrock AgentCore, LangGraph, Google ADK, CrewAI) into Grantbound Workforce while still governing every tool and UI action through `@grantbound/core`.
+- **External Agent Interop**: Full **108-tool MCP Server** (`POST /mcp` JSON-RPC 2.0 and `npm run mcp` stdio) with 100% Web UI parity and 7-role RBAC enforcement, plus native AG-UI SSE streaming so enterprises can connect existing agents (Bedrock AgentCore, LangGraph, Google ADK, CrewAI, Claude Desktop, Cursor) while governing every tool and UI action through `@grantbound/core`.
 
 ---
 
-## 8. Omnichannel Bridges, Memory Hygiene & Portable Backups
+## 8. Omnichannel Bridges, Memory Hygiene, Workspace Archival & Portable Backups
 
 1. **Omnichannel Messaging & Mobile Push Approvals**:
    - Bidirectional adapters for **Slack**, **Microsoft Teams**, **Email (SMTP/IMAP/Webhook)**, and **Telegram / WhatsApp** route messages into the same Grantbound-governed channels.
@@ -214,6 +215,9 @@ To enable multi-agent teams without runaway loops or privilege escalation:
 2. **Memory Hygiene (Review Queue, Provenance & Auto-Expiration TTL)**:
    - Bot-formed memories enter a pending review queue and are never recalled until confirmed by the user (or channel admin for shared rooms).
    - Every memory records provenance (`runId`, `sourceUri`, `createdByBot`) and supports pause, edit, and optional auto-expiration TTL to prevent stale assumptions.
-3. **Encrypted Backups & Git-Synced `.gb-bot.yaml` Templates**:
-   - `grantbound-workforce backup` writes AES-256-GCM / KMS-encrypted snapshots of SQLite/PostgreSQL state, policies, memories, and bot configs to S3, Backblaze B2, NAS, or external SSD.
+3. **Workspace Lifecycle Cleanup & Searchable Archives**:
+   - Per-org retention policy (`WorkspaceRetentionPolicy`, defaulting to **30 days** of inactivity and **24-hour** scheduled cleanup sweeps) automatically compresses inactive coworker sandboxes into self-contained `.gb-workspace.json.gz` bundles under `<sandboxesDir>/.archives/` and removes them from active workspace storage while skipping any workspace with a running job.
+   - Every archive is indexed in `ws_workspace_archives` (SQLite & PostgreSQL) by filename, text content, coworker name, and scope so users and admins can search archives, inspect individual files directly without extracting, or recover an archived workspace back into active storage in one click (creating reversible checkpoints and audit events).
+4. **Encrypted Backups & Git-Synced `.gb-bot.yaml` Templates**:
+   - `grantbound-workforce backup` writes AES-256-GCM / KMS-encrypted snapshots of SQLite/PostgreSQL state, policies, memories, and bot configs (re-wrapping vault secrets for cross-cluster portability) to S3, Backblaze B2, NAS, or external SSD.
    - Bots can be exported/imported as declarative `.gb-bot.yaml` bundles (role, skills, least-privilege policy template, routine schedule) for Git-synced team catalogs.

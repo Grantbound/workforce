@@ -3,14 +3,17 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
 export interface FileCheckpoint {
   id: string;
@@ -99,6 +102,9 @@ export class BotWorkspaceSandbox {
     if (segments[0] === '.grantbound-trash') {
       throw new Error('SANDBOX_TRASH_DENIED: Direct access to .grantbound-trash is forbidden.');
     }
+    if (segments[0] === '.harness') {
+      throw new Error('SANDBOX_HARNESS_DENIED: Direct access to internal .harness runtime state is forbidden.');
+    }
 
     // Walk every existing segment from root to target and reject any symlink or canonical escape
     let current = realRoot;
@@ -128,6 +134,42 @@ export class BotWorkspaceSandbox {
     }
 
     return target;
+  }
+
+  listFiles(
+    botId: string,
+    scopeKey: string,
+    relDir = '',
+    maxEntries = 500,
+  ): Array<{ path: string; sizeBytes: number; modifiedAt: string }> {
+    const root = this.sandboxRoot(botId, scopeKey);
+    const startDir = relDir && relDir !== '.' ? this.resolveSafePath(root, relDir) : root;
+    if (!existsSync(startDir)) return [];
+    const stStart = lstatSync(startDir);
+    if (stStart.isSymbolicLink() || !stStart.isDirectory()) {
+      throw new Error(`SANDBOX_NOT_A_DIRECTORY: ${relDir || '.'}`);
+    }
+    const out: Array<{ path: string; sizeBytes: number; modifiedAt: string }> = [];
+    const walk = (absDir: string) => {
+      if (out.length >= maxEntries) return;
+      for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+        if (out.length >= maxEntries) return;
+        if (entry.name === '.grantbound-trash' || entry.name === '.harness') continue;
+        if (entry.isSymbolicLink()) continue;
+        const absChild = resolve(absDir, entry.name);
+        const rel = relative(root, absChild).split(sep).join('/');
+        if (!rel || rel.startsWith('..') || rel.startsWith('.grantbound-trash') || rel.startsWith('.harness')) continue;
+        if (entry.isDirectory()) {
+          walk(absChild);
+        } else if (entry.isFile()) {
+          const st = statSync(absChild);
+          out.push({ path: rel, sizeBytes: st.size, modifiedAt: st.mtime.toISOString() });
+        }
+      }
+    };
+    walk(startDir);
+    out.sort((a, b) => a.path.localeCompare(b.path));
+    return out;
   }
 
   readFile(botId: string, scopeKey: string, relPath: string): string {
@@ -249,5 +291,295 @@ export class BotWorkspaceSandbox {
     const loaded = this.hook?.onLoad(checkpointId);
     if (loaded) this.cacheCheckpoint(loaded);
     return loaded;
+  }
+
+  /**
+   * Targeted find-and-replace edit inside an existing sandbox file with automatic reversible checkpoint.
+   */
+  editFile(
+    botId: string,
+    scopeKey: string,
+    relPath: string,
+    oldText: string,
+    newText: string,
+    options?: { replaceAll?: boolean },
+  ): { path: string; replacements: number; checkpointId: string } {
+    if (!oldText) {
+      throw new Error('EDIT_INVALID_TARGET: oldText must be a non-empty string.');
+    }
+    const existing = this.readFile(botId, scopeKey, relPath);
+    const occurrences = existing.split(oldText).length - 1;
+    if (occurrences === 0) {
+      throw new Error(`EDIT_TARGET_NOT_FOUND: Could not find target text in "${relPath}".`);
+    }
+    if (occurrences > 1 && !options?.replaceAll) {
+      throw new Error(
+        `EDIT_NOT_UNIQUE: Target text matched ${occurrences} times in "${relPath}". Provide more surrounding context or set replaceAll=true.`,
+      );
+    }
+    const updated = options?.replaceAll ? existing.split(oldText).join(newText) : existing.replace(oldText, newText);
+    const written = this.writeFile(botId, scopeKey, relPath, updated);
+    return {
+      path: written.path,
+      replacements: options?.replaceAll ? occurrences : 1,
+      checkpointId: written.checkpointId,
+    };
+  }
+
+  /**
+   * ReDoS-safe text/regex search across files in a coworker's isolated workspace sandbox.
+   */
+  grepFiles(
+    botId: string,
+    scopeKey: string,
+    query: string,
+    options?: { dir?: string; isRegex?: boolean; caseSensitive?: boolean; maxMatches?: number },
+  ): Array<{ path: string; line: number; text: string }> {
+    const pattern = String(query ?? '');
+    if (!pattern) throw new Error('GREP_EMPTY_QUERY: Search query must not be empty.');
+    if (pattern.length > 200) throw new Error('GREP_PATTERN_TOO_LONG: Search pattern must be <= 200 characters.');
+    let matcher: (line: string) => boolean;
+    if (options?.isRegex) {
+      // Reject catastrophic nested quantifiers (ReDoS protection)
+      if (/(\([^)]*[+*][^)]*\)|\[[^\]]+\][+*])[+*?]|\{[0-9]{3,}\}/.test(pattern)) {
+        throw new Error('GREP_UNSAFE_REGEX: Nested quantifiers or unbounded repetitions are not allowed.');
+      }
+      const re = new RegExp(pattern, options.caseSensitive ? '' : 'i');
+      matcher = (line) => re.test(line);
+    } else if (options?.caseSensitive) {
+      matcher = (line) => line.includes(pattern);
+    } else {
+      const lower = pattern.toLowerCase();
+      matcher = (line) => line.toLowerCase().includes(lower);
+    }
+
+    const maxMatches = Math.max(1, Math.min(500, options?.maxMatches ?? 100));
+    const files = this.listFiles(botId, scopeKey, options?.dir ?? '');
+    const matches: Array<{ path: string; line: number; text: string }> = [];
+
+    for (const f of files) {
+      if (matches.length >= maxMatches) break;
+      if (f.sizeBytes > MAX_SANDBOX_FILE_BYTES) continue;
+      let content: string;
+      try {
+        content = this.readFile(botId, scopeKey, f.path);
+      } catch {
+        continue;
+      }
+      if (content.includes('\0')) continue; // skip binary files
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (matches.length >= maxMatches) break;
+        const lineText = lines[i]!;
+        if (matcher(lineText)) {
+          matches.push({ path: f.path, line: i + 1, text: lineText.slice(0, 400) });
+        }
+      }
+    }
+    return matches;
+  }
+
+  // --- Workspace Lifecycle Cleanup & Compressed Archive Storage ---
+
+  private archivesRoot(): string {
+    const dir = resolve(this.baseDir, '.archives');
+    mkdirSync(dir, { recursive: true });
+    return realpathSync(dir);
+  }
+
+  /**
+   * Lists all active per-(botId, scopeKey) sandbox workspaces on disk with file counts, size, and lastActivityAt.
+   */
+  listActiveWorkspaces(): Array<{
+    botId: string;
+    scopeKey: string;
+    fileCount: number;
+    totalBytes: number;
+    lastActivityAt: string;
+  }> {
+    if (!existsSync(this.baseDir)) return [];
+    const results: Array<{
+      botId: string;
+      scopeKey: string;
+      fileCount: number;
+      totalBytes: number;
+      lastActivityAt: string;
+    }> = [];
+    for (const botEntry of readdirSync(this.baseDir, { withFileTypes: true })) {
+      if (!botEntry.isDirectory() || botEntry.isSymbolicLink()) continue;
+      if (botEntry.name.startsWith('.')) continue; // skip .archives
+      const botDir = resolve(this.baseDir, botEntry.name);
+      for (const scopeEntry of readdirSync(botDir, { withFileTypes: true })) {
+        if (!scopeEntry.isDirectory() || scopeEntry.isSymbolicLink()) continue;
+        if (scopeEntry.name.startsWith('.')) continue;
+        const files = this.listFiles(botEntry.name, scopeEntry.name, '', 5000);
+        if (files.length === 0) continue;
+        let totalBytes = 0;
+        let latestMs = 0;
+        for (const f of files) {
+          totalBytes += f.sizeBytes;
+          const m = Date.parse(f.modifiedAt);
+          if (Number.isFinite(m) && m > latestMs) latestMs = m;
+        }
+        const scopeStat = statSync(resolve(botDir, scopeEntry.name));
+        if (latestMs === 0) latestMs = scopeStat.mtimeMs;
+        results.push({
+          botId: botEntry.name,
+          scopeKey: scopeEntry.name,
+          fileCount: files.length,
+          totalBytes,
+          lastActivityAt: new Date(latestMs).toISOString(),
+        });
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Packages all user files in `(botId, scopeKey)` into a compressed `.gb-workspace.json.gz` archive
+   * and removes the active workspace directory so inactive workspaces stop accumulating disk usage.
+   */
+  archiveWorkspaceToFile(
+    botId: string,
+    scopeKey: string,
+    archiveId: string,
+  ): {
+    archivePath: string;
+    fileCount: number;
+    totalBytes: number;
+    compressedBytes: number;
+    lastActivityAt: string;
+    files: Array<{ path: string; sizeBytes: number; modifiedAt: string; preview: string }>;
+    searchText: string;
+  } {
+    const files = this.listFiles(botId, scopeKey, '', 5000);
+    if (files.length === 0) {
+      throw new Error(`WORKSPACE_EMPTY: No active files found in workspace "${botId}/${scopeKey}".`);
+    }
+
+    const bundleEntries: Array<{ path: string; sizeBytes: number; modifiedAt: string; contentBase64: string; isText: boolean }> = [];
+    const fileIndex: Array<{ path: string; sizeBytes: number; modifiedAt: string; preview: string }> = [];
+    const searchChunks: string[] = [];
+    let totalBytes = 0;
+    let latestMs = 0;
+    let searchBytes = 0;
+    const MAX_SEARCH_BYTES = 256 * 1024;
+
+    const root = this.sandboxRoot(botId, scopeKey);
+    for (const f of files) {
+      const target = this.resolveSafePath(root, f.path);
+      const raw = readFileSync(target);
+      totalBytes += raw.length;
+      const m = Date.parse(f.modifiedAt);
+      if (Number.isFinite(m) && m > latestMs) latestMs = m;
+      const isText = !raw.includes(0);
+      const text = isText ? raw.toString('utf8') : '';
+      const preview = isText ? text.slice(0, 240).replace(/\s+/g, ' ').trim() : `[binary ${raw.length} bytes]`;
+      bundleEntries.push({
+        path: f.path,
+        sizeBytes: raw.length,
+        modifiedAt: f.modifiedAt,
+        contentBase64: raw.toString('base64'),
+        isText,
+      });
+      fileIndex.push({
+        path: f.path,
+        sizeBytes: raw.length,
+        modifiedAt: f.modifiedAt,
+        preview,
+      });
+      if (searchBytes < MAX_SEARCH_BYTES) {
+        const chunk = `${f.path}\n${text.slice(0, 4096)}\n`;
+        searchChunks.push(chunk);
+        searchBytes += Buffer.byteLength(chunk, 'utf8');
+      }
+    }
+
+    const safeArchiveId = archiveId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const archivePath = resolve(this.archivesRoot(), `${safeArchiveId}.gb-workspace.json.gz`);
+    const payload = JSON.stringify({
+      version: 1,
+      archiveId: safeArchiveId,
+      botId,
+      scopeKey,
+      archivedAt: new Date().toISOString(),
+      entries: bundleEntries,
+    });
+    const compressed = gzipSync(Buffer.from(payload, 'utf8'), { level: 6 });
+    writeFileSync(archivePath, compressed);
+
+    // Clean up active workspace files (preserving root cleanup cleanly)
+    rmSync(root, { recursive: true, force: true });
+
+    return {
+      archivePath,
+      fileCount: files.length,
+      totalBytes,
+      compressedBytes: compressed.length,
+      lastActivityAt: new Date(latestMs || Date.now()).toISOString(),
+      files: fileIndex,
+      searchText: searchChunks.join('\n').slice(0, MAX_SEARCH_BYTES),
+    };
+  }
+
+  private assertSafeArchivePath(archivePath: string): string {
+    const root = this.archivesRoot();
+    const real = realpathSync(resolve(archivePath));
+    if (!real.startsWith(root + sep)) {
+      throw new Error('ARCHIVE_PATH_DENIED: Archive path escapes .archives directory.');
+    }
+    return real;
+  }
+
+  readArchivedFile(archivePath: string, relPath: string): { path: string; content: string; sizeBytes: number } {
+    const safePath = this.assertSafeArchivePath(archivePath);
+    const raw = gunzipSync(readFileSync(safePath)).toString('utf8');
+    const parsed = JSON.parse(raw) as {
+      entries: Array<{ path: string; sizeBytes: number; contentBase64: string; isText?: boolean }>;
+    };
+    const entry = parsed.entries.find((e) => e.path === relPath);
+    if (!entry) throw new Error(`ARCHIVED_FILE_NOT_FOUND: ${relPath}`);
+    const content = Buffer.from(entry.contentBase64, 'base64').toString('utf8');
+    return { path: entry.path, content, sizeBytes: entry.sizeBytes };
+  }
+
+  restoreArchiveFromFile(
+    archivePath: string,
+    botId: string,
+    scopeKey: string,
+    options?: { overwrite?: boolean },
+  ): { restoredFiles: number; skippedFiles: number } {
+    const safePath = this.assertSafeArchivePath(archivePath);
+    const raw = gunzipSync(readFileSync(safePath)).toString('utf8');
+    const parsed = JSON.parse(raw) as {
+      entries: Array<{ path: string; contentBase64: string; isText?: boolean }>;
+    };
+    const root = this.sandboxRoot(botId, scopeKey);
+    let restoredFiles = 0;
+    let skippedFiles = 0;
+    for (const entry of parsed.entries) {
+      const target = this.resolveSafePath(root, entry.path);
+      if (!options?.overwrite && existsSync(target)) {
+        skippedFiles += 1;
+        continue;
+      }
+      const buf = Buffer.from(entry.contentBase64, 'base64');
+      if (entry.isText !== false) {
+        this.writeFile(botId, scopeKey, entry.path, buf.toString('utf8'));
+      } else {
+        mkdirSync(dirname(target), { recursive: true });
+        this.resolveSafePath(root, entry.path);
+        writeFileSync(target, buf);
+      }
+      restoredFiles += 1;
+    }
+    return { restoredFiles, skippedFiles };
+  }
+
+  deleteArchiveFile(archivePath: string): boolean {
+    if (!existsSync(archivePath)) return false;
+    const safePath = this.assertSafeArchivePath(archivePath);
+    unlinkSync(safePath);
+    return true;
   }
 }

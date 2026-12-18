@@ -174,6 +174,16 @@ export async function executeTypedBotHandoff(
       capability: sharedCap,
       purpose: `handoff:${req.objective.slice(0, 80)}`,
       ttlMs: 5 * 60_000,
+      context: {
+        orgId: engine.orgId,
+        channel: req.channelId,
+        fromBotId: fromBot.id,
+        targetBotId: targetBot.id,
+        actorUserId: actor.id,
+        initiatorKind: 'handoff',
+        handoffDepth: depth + 1,
+        externalInputGuardrail: inheritedGuardrail,
+      },
     });
     grantId = grant.id;
   } catch (err) {

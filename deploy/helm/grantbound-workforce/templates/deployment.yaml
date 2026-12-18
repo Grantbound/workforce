@@ -56,28 +56,78 @@ spec:
               value: {{ .Values.service.port | quote }}
             - name: GRANTBOUND_DATA_DIR
               value: "/data"
+            - name: GRANTBOUND_TRUST_PROXY
+              value: {{ ternary "true" "false" (.Values.trustProxy | default false) | quote }}
             {{- if .Values.publicUrl }}
             - name: GRANTBOUND_PUBLIC_URL
               value: {{ .Values.publicUrl | quote }}
             {{- end }}
             - name: GRANTBOUND_SANDBOX_RUNTIME_CLASS
-              value: {{ .Values.sandbox.runtimeClassName | default "gvisor" | quote }}
+              value: {{ .Values.sandbox.runtimeClassName | default "firecracker-kata" | quote }}
+            - name: GRANTBOUND_ALLOW_SIMULATED
+              value: {{ ternary "true" "false" (.Values.sandbox.allowSimulated | default false) | quote }}
             {{- if .Values.kms.provider }}
             - name: GRANTBOUND_KMS_PROVIDER
               value: {{ .Values.kms.provider | quote }}
+            {{- end }}
+            {{- if or .Values.kms.keyId .Values.kms.keyArn }}
+            - name: GRANTBOUND_KMS_KEY_ID
+              value: {{ .Values.kms.keyId | default .Values.kms.keyArn | quote }}
             {{- end }}
             {{- if .Values.kms.keyArn }}
             - name: GRANTBOUND_KMS_KEY_ARN
               value: {{ .Values.kms.keyArn | quote }}
             {{- end }}
+            {{- if .Values.kms.vaultAddr }}
+            - name: VAULT_ADDR
+              value: {{ .Values.kms.vaultAddr | quote }}
+            {{- end }}
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default "grantbound-control-plane-secrets" }}
+                  key: {{ .Values.secrets.vaultTokenKey | default "VAULT_TOKEN" }}
+                  optional: true
             {{- if .Values.byom.provider }}
             - name: GRANTBOUND_BYOM_PROVIDER
               value: {{ .Values.byom.provider | quote }}
+            {{- end }}
+            {{- if or .Values.byom.endpoint .Values.byom.vpcEndpointUrl }}
+            - name: GRANTBOUND_BYOM_ENDPOINT
+              value: {{ .Values.byom.endpoint | default .Values.byom.vpcEndpointUrl | quote }}
+            {{- end }}
+            {{- if .Values.byom.model }}
+            - name: GRANTBOUND_BYOM_MODEL
+              value: {{ .Values.byom.model | quote }}
             {{- end }}
             {{- if .Values.byom.vpcEndpointUrl }}
             - name: GRANTBOUND_BYOM_VPC_URL
               value: {{ .Values.byom.vpcEndpointUrl | quote }}
             {{- end }}
+            - name: GRANTBOUND_ZDR_REQUIRED
+              value: {{ ternary "true" "false" (.Values.byom.zdrRequired | default true) | quote }}
+            {{- if .Values.s3.endpoint }}
+            - name: S3_ENDPOINT
+              value: {{ .Values.s3.endpoint | quote }}
+            {{- end }}
+            {{- if .Values.s3.bucket }}
+            - name: S3_BUCKET
+              value: {{ .Values.s3.bucket | quote }}
+            {{- end }}
+            {{- if .Values.s3.region }}
+            - name: S3_REGION
+              value: {{ .Values.s3.region | quote }}
+            {{- end }}
+            {{- if .Values.s3.objectLockMode }}
+            - name: S3_OBJECT_LOCK_MODE
+              value: {{ .Values.s3.objectLockMode | quote }}
+            {{- end }}
+            {{- if .Values.observability.otelExporterOtlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.observability.otelExporterOtlpEndpoint | quote }}
+            {{- end }}
+            - name: GRANTBOUND_METRICS_ENABLED
+              value: {{ ternary "true" "false" (.Values.observability.metricsEnabled | default true) | quote }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -94,6 +144,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecret | default "grantbound-control-plane-secrets" }}
                   key: {{ .Values.secrets.scimTokenKey | default "GRANTBOUND_SCIM_TOKEN" }}
+                  optional: true
+            - name: GRANTBOUND_SETUP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | default "grantbound-control-plane-secrets" }}
+                  key: {{ .Values.secrets.setupTokenKey | default "GRANTBOUND_SETUP_TOKEN" }}
                   optional: true
           volumeMounts:
             - name: control-plane-data

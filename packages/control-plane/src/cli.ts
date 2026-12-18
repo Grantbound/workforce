@@ -1209,22 +1209,40 @@ async function main(): Promise<void> {
     const port = portIdx >= 0 ? Number(args[portIdx + 1]) : Number(process.env.PORT ?? 4110);
     const host = process.env.HOST ?? '127.0.0.1';
     const publicUrl = process.env.GRANTBOUND_PUBLIC_URL;
+    const isContainer =
+      existsSync('/.dockerenv') ||
+      Boolean(process.env.KUBERNETES_SERVICE_HOST) ||
+      process.env.GRANTBOUND_CONTAINER === 'true';
+    const isLoopbackBind = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const singleUserMode =
+      process.env.GRANTBOUND_SINGLE_USER === 'true'
+        ? true
+        : process.env.GRANTBOUND_SINGLE_USER === 'false'
+          ? false
+          : isLoopbackBind && !isContainer && !publicUrl;
+
     engine.identity.assertSafeAuthBoot({
       publicUrl,
       host,
-      singleUserMode: process.env.GRANTBOUND_SINGLE_USER !== 'false',
+      singleUserMode,
       requireAuth: true,
     });
+
+    let pgStore: Awaited<ReturnType<typeof import('./postgres-adapter.js').PostgresWorkforceStore.connect>> | undefined;
     if (process.env.DATABASE_URL) {
-      console.warn(
-        '[grantbound-workforce] Notice: DATABASE_URL is set, but the built-in CLI server uses embedded SQLite (GRANTBOUND_DATA_DIR). Mount a persistent volume at /data and keep replicaCount=1 unless running a custom PostgreSQL adapter.',
-      );
+      const { PostgresWorkforceStore } = await import('./postgres-adapter.js');
+      // Fail closed if DATABASE_URL is configured but unreachable (never silently fall back to SQLite)
+      pgStore = await PostgresWorkforceStore.connect(process.env.DATABASE_URL);
+      await pgStore.migrate();
+      console.log('[grantbound-workforce] Connected to PostgreSQL and verified schema migrations.');
     }
 
     engine.routines.start(15_000);
     const maintenanceTimer = setInterval(() => {
       engine.supervisor.cullIdle(10 * 60_000);
       engine.store.pruneExpiredSessions();
+      void engine.replaySiemDlq();
+      engine.maybeRunScheduledWorkspaceCleanup();
     }, 5 * 60_000);
     maintenanceTimer.unref();
 
@@ -1241,7 +1259,7 @@ async function main(): Promise<void> {
     server.listen(port, host, () => {
       console.log(`Grantbound Workforce Control Plane listening on http://${host}:${port}`);
       console.log(`HTTP MCP endpoint: http://${host}:${port}/mcp · AG-UI: /api/v1/orgs/default/channels/:id/agui`);
-      console.log(`Data directory: ${dataDir} (embedded node:sqlite · zero telemetry)`);
+      console.log(`Data directory: ${dataDir} (${pgStore ? 'PostgreSQL + SQLite state' : 'embedded node:sqlite'} · zero telemetry)`);
       if (engine.store.listUsers(engine.orgId).length === 0) {
         console.log(`First-run setup ready — open http://${host}:${port} to configure your admin account, AI model, and Setup Architect.`);
       }
@@ -1255,6 +1273,7 @@ async function main(): Promise<void> {
       clearInterval(maintenanceTimer);
       engine.routines.stop();
       server.close(() => {
+        void pgStore?.close();
         engine.close();
         process.exit(0);
       });

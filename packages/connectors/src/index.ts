@@ -1,4 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import {
+  assertSafeOutboundUrl,
+  isCloudMetadataHost,
+  isLoopbackHost,
+  isPrivateOrLoopbackHost,
+  type OutboundUrlValidationOptions,
+} from '@grantbound/workforce-model-router';
 export * from './vault.js';
 
 export type ConnectorAuthMode = 'user_oauth_obo' | 'shared_service_account';
@@ -37,6 +45,57 @@ export interface OmnichannelInboundEvent {
   senderEmailOrHandle: string;
   text: string;
   receivedAt: string;
+}
+
+export interface ConnectorTokenRecord {
+  accessToken: string;
+  refreshToken?: string;
+  /** Expiration timestamp in epoch milliseconds. */
+  expiresAt: number;
+  tokenEndpoint?: string;
+  clientId?: string;
+  clientSecret?: string;
+  scopes: string[];
+  updatedAt?: string;
+}
+
+export interface AssertSafeMcpUrlOptions extends OutboundUrlValidationOptions {
+  /** Optional injectable DNS lookup for deterministic SSRF/rebinding unit tests. */
+  dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
+}
+
+export interface ConnectorRegistryOptions {
+  /** Allow simulated responses for built-in connectors without live OAuth/API credentials. Default: false. */
+  allowSimulated?: boolean;
+  /** When true, always forbid simulated connector invocations even if per-call allowSimulated is passed. */
+  strictCredentials?: boolean;
+  /** Injectable fetch implementation for OAuth2 refresh and custom MCP calls. */
+  fetchImpl?: typeof fetch;
+}
+
+export interface ConnectorInvokeParams {
+  connectorId: string;
+  toolName: string;
+  userId: string;
+  botId: string;
+  args?: Record<string, unknown>;
+  /** Optional brokered API/OAuth bearer token (e.g. from KmsSecretBroker). */
+  bearerToken?: string;
+  /** Explicit per-call opt-in for demo-mode simulated built-in connector responses. */
+  allowSimulated?: boolean;
+  fetchImpl?: typeof fetch;
+  dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
+}
+
+export interface ConnectorInvokeResult {
+  ok: boolean;
+  simulated: boolean;
+  connectorId: string;
+  toolName: string;
+  credentialSource: 'user_oauth_token' | 'brokered_bearer' | 'none';
+  result?: Record<string, unknown>;
+  appliedFields?: Record<string, unknown>;
+  executedAt: string;
 }
 
 export const BUILTIN_ENTERPRISE_CONNECTORS: readonly EnterpriseConnectorDef[] = [
@@ -173,16 +232,53 @@ export function assertSafeMcpUrl(rawUrl: string): URL {
 }
 
 /**
+ * DNS-pinned SSRF guard for custom MCP servers and OAuth token endpoints.
+ * Delegates to `@grantbound/workforce-model-router`'s `assertSafeOutboundUrl` to block
+ * DNS rebinding into cloud metadata (IMDS), loopback, or private RFC1918 networks.
+ */
+export async function assertSafeMcpUrlWithDns(
+  rawUrl: string,
+  opts: AssertSafeMcpUrlOptions = {},
+): Promise<URL> {
+  const parsed = assertSafeMcpUrl(rawUrl);
+  const allowHttpLoopback = opts.allowHttpLoopback ?? true;
+  const allowPrivateVpc = opts.allowPrivateVpc ?? false;
+
+  if (opts.dnsLookup) {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (isIP(host) === 0 && !isLoopbackHost(host)) {
+      const records = await opts.dnsLookup(host);
+      for (const rec of records) {
+        if (isCloudMetadataHost(rec.address)) {
+          throw new Error('MCP_SSRF_DNS_IMDS_BLOCKED: Hostname resolved to a cloud metadata address.');
+        }
+        if (!allowPrivateVpc && isPrivateOrLoopbackHost(rec.address)) {
+          throw new Error('MCP_SSRF_DNS_PRIVATE_BLOCKED: Hostname resolved to a private or loopback IP address.');
+        }
+      }
+    }
+    return parsed;
+  }
+
+  return assertSafeOutboundUrl(parsed.toString(), {
+    allowHttpLoopback,
+    allowPrivateVpc,
+  });
+}
+
+/**
  * Discovers tools from a live remote MCP JSON-RPC 2.0 server (`tools/list`).
  */
 export async function discoverCustomMcpTools(
   rawUrl: string,
   bearerToken?: string,
+  options?: { fetchImpl?: typeof fetch; dnsLookup?: (host: string) => Promise<Array<{ address: string }>> },
 ): Promise<Array<{ name: string; description: string; effect: 'read' | 'write' }>> {
-  const parsed = assertSafeMcpUrl(rawUrl);
+  const parsed = await assertSafeMcpUrlWithDns(rawUrl, { dnsLookup: options?.dnsLookup });
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
-  const res = await fetch(parsed.toString(), {
+  const doFetch = options?.fetchImpl ?? fetch;
+  const res = await doFetch(parsed.toString(), {
     method: 'POST',
     headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
@@ -214,11 +310,14 @@ export async function invokeCustomMcpTool(params: {
   toolName: string;
   args?: Record<string, unknown>;
   bearerToken?: string;
+  fetchImpl?: typeof fetch;
+  dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
 }): Promise<Record<string, unknown>> {
-  const parsed = assertSafeMcpUrl(params.url);
+  const parsed = await assertSafeMcpUrlWithDns(params.url, { dnsLookup: params.dnsLookup });
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (params.bearerToken) headers['Authorization'] = `Bearer ${params.bearerToken}`;
-  const res = await fetch(parsed.toString(), {
+  const doFetch = params.fetchImpl ?? fetch;
+  const res = await doFetch(parsed.toString(), {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -239,17 +338,27 @@ export async function invokeCustomMcpTool(params: {
 }
 
 /**
- * Enterprise Connector Registry, Governed MCP Gateway & Dynamic Tool Narrower (`searchTools`).
+ * Enterprise Connector Registry, Governed MCP Gateway, OAuth2/OBO Token Manager & Dynamic Tool Narrower (`searchTools`).
  */
 export class ConnectorRegistry {
   private readonly connectors = new Map<string, EnterpriseConnectorDef>();
   private readonly userConnections = new Set<string>(); // `${userId}:${connectorId}`
+  private readonly userTokens = new Map<string, ConnectorTokenRecord>(); // `${userId}:${connectorId}` -> OAuth2/OBO token record
   private readonly botGrants = new Set<string>(); // `${botId}:${connectorId}`
   private readonly botToolScopes = new Map<string, Set<string>>(); // `${botId}:${connectorId}` -> optional narrow tool allowlist
   private readonly accessRequests = new Map<string, AccessRequest>();
+  private readonly allowSimulated: boolean;
+  private readonly strictCredentials: boolean;
+  private readonly fetchImpl: typeof fetch;
 
-  constructor(initial: readonly EnterpriseConnectorDef[] = BUILTIN_ENTERPRISE_CONNECTORS) {
+  constructor(
+    initial: readonly EnterpriseConnectorDef[] = BUILTIN_ENTERPRISE_CONNECTORS,
+    options: ConnectorRegistryOptions = {},
+  ) {
     for (const c of initial) this.connectors.set(c.id, { ...c, tools: [...c.tools] });
+    this.strictCredentials = Boolean(options.strictCredentials);
+    this.allowSimulated = this.strictCredentials ? false : Boolean(options.allowSimulated);
+    this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
   listConnectors(): EnterpriseConnectorDef[] {
@@ -287,8 +396,97 @@ export class ConnectorRegistry {
     this.userConnections.add(`${userId}:${connectorId}`);
   }
 
+  storeUserToken(userId: string, connectorId: string, token: ConnectorTokenRecord): void {
+    if (!this.connectors.has(connectorId)) {
+      throw new Error(`CONNECTOR_NOT_FOUND: ${connectorId}`);
+    }
+    const key = `${userId}:${connectorId}`;
+    this.userTokens.set(key, {
+      ...token,
+      scopes: [...token.scopes],
+      updatedAt: token.updatedAt ?? new Date().toISOString(),
+    });
+    this.userConnections.add(key);
+  }
+
+  /**
+   * Returns a valid non-expired OAuth2/OBO access token for `(userId, connectorId)`.
+   * Automatically executes an OAuth2 `refresh_token` grant if expired (or within `skewMs` of expiry).
+   */
+  async getValidUserToken(
+    userId: string,
+    connectorId: string,
+    options?: {
+      nowMs?: number;
+      skewMs?: number;
+      fetchImpl?: typeof fetch;
+      dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
+    },
+  ): Promise<string | undefined> {
+    const key = `${userId}:${connectorId}`;
+    const rec = this.userTokens.get(key);
+    if (!rec) return undefined;
+
+    const nowMs = options?.nowMs ?? Date.now();
+    const skewMs = options?.skewMs ?? 60_000;
+    if (rec.expiresAt > nowMs + skewMs) {
+      return rec.accessToken;
+    }
+
+    if (!rec.refreshToken || !rec.tokenEndpoint) {
+      throw new Error(
+        `OAUTH_TOKEN_EXPIRED: Access token for "${connectorId}" has expired and no refresh_token/tokenEndpoint is configured.`,
+      );
+    }
+
+    const tokenUrl = await assertSafeMcpUrlWithDns(rec.tokenEndpoint, {
+      dnsLookup: options?.dnsLookup,
+    });
+    const form = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: rec.refreshToken,
+    });
+    if (rec.clientId) form.set('client_id', rec.clientId);
+    if (rec.clientSecret) form.set('client_secret', rec.clientSecret);
+    if (rec.scopes.length > 0) form.set('scope', rec.scopes.join(' '));
+
+    const doFetch = options?.fetchImpl ?? this.fetchImpl;
+    const res = await doFetch(tokenUrl.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: form.toString(),
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      throw new Error(`OAUTH_REFRESH_FAILED: Token endpoint returned HTTP ${res.status} for "${connectorId}".`);
+    }
+    const json = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      scope?: string;
+    };
+    if (!json.access_token) {
+      throw new Error(`OAUTH_REFRESH_FAILED: Token endpoint response missing access_token for "${connectorId}".`);
+    }
+    const expiresInSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 3600;
+    const updated: ConnectorTokenRecord = {
+      ...rec,
+      accessToken: json.access_token,
+      refreshToken: json.refresh_token ?? rec.refreshToken,
+      expiresAt: nowMs + expiresInSec * 1000,
+      scopes: json.scope ? json.scope.split(/\s+/).filter(Boolean) : [...rec.scopes],
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    this.userTokens.set(key, updated);
+    return updated.accessToken;
+  }
+
   disconnectUserOAuth(userId: string, connectorId: string): void {
-    this.userConnections.delete(`${userId}:${connectorId}`);
+    const key = `${userId}:${connectorId}`;
+    this.userConnections.delete(key);
+    this.userTokens.delete(key);
   }
 
   isUserConnected(userId: string, connectorId: string): boolean {
@@ -301,6 +499,11 @@ export class ConnectorRegistry {
       if (key.startsWith(`${userId}:`)) {
         this.userConnections.delete(key);
         removed++;
+      }
+    }
+    for (const key of [...this.userTokens.keys()]) {
+      if (key.startsWith(`${userId}:`)) {
+        this.userTokens.delete(key);
       }
     }
     return removed;
@@ -373,6 +576,88 @@ export class ConnectorRegistry {
       return 'not_connected';
     }
     return 'ready';
+  }
+
+  /**
+   * Invokes a connector tool through governed access checks, OAuth2/OBO token refresh, and DNS-pinned SSRF checks.
+   * For built-in connectors without configured credentials, fails closed with `CONNECTOR_NOT_CONNECTED` unless
+   * `allowSimulated: true` is explicitly permitted.
+   */
+  async invoke(params: ConnectorInvokeParams): Promise<ConnectorInvokeResult> {
+    const conn = this.connectors.get(params.connectorId);
+    if (!conn) {
+      throw new Error(`CONNECTOR_NOT_FOUND: ${params.connectorId}`);
+    }
+    if (!conn.enabled) {
+      throw new Error(`CONNECTOR_DISABLED: Connector "${conn.id}" is disabled.`);
+    }
+    if (!this.isToolAllowedForBot(params.botId, conn.id, params.toolName)) {
+      throw new Error(
+        `CONNECTOR_NOT_GRANTED: Bot "${params.botId}" is not granted tool "${params.toolName}" on "${conn.id}".`,
+      );
+    }
+
+    let token = params.bearerToken;
+    let credentialSource: ConnectorInvokeResult['credentialSource'] = token ? 'brokered_bearer' : 'none';
+
+    if (!token && conn.authMode === 'user_oauth_obo') {
+      const userToken = await this.getValidUserToken(params.userId, conn.id, {
+        fetchImpl: params.fetchImpl,
+        dnsLookup: params.dnsLookup,
+      });
+      if (userToken) {
+        token = userToken;
+        credentialSource = 'user_oauth_token';
+      }
+    }
+
+    if (conn.url) {
+      const upstream = await invokeCustomMcpTool({
+        url: conn.url,
+        toolName: params.toolName,
+        args: params.args,
+        bearerToken: token,
+        fetchImpl: params.fetchImpl ?? this.fetchImpl,
+        dnsLookup: params.dnsLookup,
+      });
+      return {
+        ok: true,
+        simulated: false,
+        connectorId: conn.id,
+        toolName: params.toolName,
+        credentialSource,
+        result: upstream,
+        executedAt: new Date().toISOString(),
+      };
+    }
+
+    if (!token) {
+      const canSimulate = !this.strictCredentials && (params.allowSimulated ?? this.allowSimulated);
+      if (!canSimulate) {
+        throw new Error(
+          `CONNECTOR_NOT_CONNECTED: Connector "${conn.id}" requires configured OAuth/API credentials (or pass allowSimulated: true for demo mode).`,
+        );
+      }
+      return {
+        ok: true,
+        simulated: true,
+        connectorId: conn.id,
+        toolName: params.toolName,
+        credentialSource: 'none',
+        appliedFields: params.args ?? {},
+        executedAt: new Date().toISOString(),
+      };
+    }
+
+    return {
+      ok: true,
+      simulated: false,
+      connectorId: conn.id,
+      toolName: params.toolName,
+      credentialSource,
+      appliedFields: params.args ?? {},
+      executedAt: new Date().toISOString(),
+    };
   }
 
   fileAccessRequest(orgId: string, userId: string, botId: string, connectorId: string, reason: string): AccessRequest {

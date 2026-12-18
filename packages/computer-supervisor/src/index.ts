@@ -1,6 +1,11 @@
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
 import { createHmac } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import {
   ComputerAgentRuntime,
+  detectGvisorDocker,
+  detectOsJail,
+  type ComputerExecutionMode,
   type EgressPolicyConfig,
 } from '@grantbound/workforce-computer-agent';
 
@@ -21,6 +26,161 @@ export interface BotComputerRecord {
   createdAt: string;
 }
 
+export interface DriverPreflightResult {
+  driver: SandboxDriverKind;
+  available: boolean;
+  isolationMode: 'hardware' | 'subprocess' | 'simulated';
+  errorCode?: 'SANDBOX_DRIVER_UNAVAILABLE' | 'SIMULATED_SANDBOX_DISABLED';
+  reason?: string;
+}
+
+export interface PreflightDriverOptions {
+  allowSimulated?: boolean;
+  allowUnsandboxedSubprocess?: boolean;
+  strictMode?: boolean;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  env?: Record<string, string | undefined>;
+  existsSyncImpl?: (path: string) => boolean;
+  spawnSyncImpl?: (
+    command: string,
+    args: readonly string[],
+    options: SpawnSyncOptionsWithStringEncoding,
+  ) => SpawnSyncReturns<string>;
+}
+
+export interface ComputerSupervisorOptions {
+  masterKey: string;
+  driver?: SandboxDriverKind;
+  enableLiveFetch?: boolean;
+  enableLiveBrowser?: boolean;
+  cdpEndpoint?: string;
+  containerImage?: string;
+  /** Explicitly allow or forbid `in-process-sim`. When false, throws `SIMULATED_SANDBOX_DISABLED`. */
+  allowSimulated?: boolean;
+  /** Allow `subprocess-jail` to run without OS-level `bwrap`/`sandbox-exec` confinement. Default: false. */
+  allowUnsandboxedSubprocess?: boolean;
+  /** When true, require explicit `allowSimulated`, `GRANTBOUND_ALLOW_SIMULATED=true`, or `NODE_ENV=test` for `in-process-sim`. */
+  strictMode?: boolean;
+  /** Optional injectable preflight override for deterministic tests. */
+  preflightOverride?: (driver: SandboxDriverKind) => DriverPreflightResult;
+}
+
+function hasBinary(
+  name: string,
+  spawnFn: (
+    command: string,
+    args: readonly string[],
+    options: SpawnSyncOptionsWithStringEncoding,
+  ) => SpawnSyncReturns<string> = spawnSync,
+): boolean {
+  const res = spawnFn('which', [name], { encoding: 'utf8', timeout: 3_000 });
+  return !res.error && res.status === 0 && Boolean((res.stdout ?? '').trim());
+}
+
+/**
+ * Fail-closed preflight verification for a configured sandbox driver.
+ * Hardware drivers (`firecracker-kata`, `gvisor-docker`, `apple-virt-arm64`) never silently downgrade to simulation.
+ */
+export function preflightDriver(
+  driver: SandboxDriverKind,
+  options: PreflightDriverOptions = {},
+): DriverPreflightResult {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const env = options.env ?? process.env;
+  const checkExists = options.existsSyncImpl ?? existsSync;
+  const spawnFn = options.spawnSyncImpl ?? spawnSync;
+
+  if (driver === 'gvisor-docker') {
+    const gvisor = detectGvisorDocker(spawnFn);
+    if (!gvisor.available) {
+      return {
+        driver,
+        available: false,
+        isolationMode: 'hardware',
+        errorCode: 'SANDBOX_DRIVER_UNAVAILABLE',
+        reason: `gvisor-docker requires Docker with the runsc runtime.${gvisor.reason ? ` (${gvisor.reason})` : ''}`,
+      };
+    }
+    return { driver, available: true, isolationMode: 'hardware' };
+  }
+
+  if (driver === 'firecracker-kata') {
+    const hasKvm = platform === 'linux' && checkExists('/dev/kvm');
+    const hasHypervisor = hasBinary('kata-runtime', spawnFn) || hasBinary('firecracker', spawnFn);
+    if (!hasKvm || !hasHypervisor) {
+      return {
+        driver,
+        available: false,
+        isolationMode: 'hardware',
+        errorCode: 'SANDBOX_DRIVER_UNAVAILABLE',
+        reason: 'firecracker-kata requires Linux with /dev/kvm and either kata-runtime or firecracker installed.',
+      };
+    }
+    return { driver, available: true, isolationMode: 'hardware' };
+  }
+
+  if (driver === 'apple-virt-arm64') {
+    const isAppleSilicon = platform === 'darwin' && arch === 'arm64';
+    const hasVirtHelper =
+      hasBinary('vfkit', spawnFn) ||
+      hasBinary('tart', spawnFn) ||
+      checkExists('/usr/local/bin/grantbound-apple-virt');
+    if (!isAppleSilicon || !hasVirtHelper) {
+      return {
+        driver,
+        available: false,
+        isolationMode: 'hardware',
+        errorCode: 'SANDBOX_DRIVER_UNAVAILABLE',
+        reason: 'apple-virt-arm64 requires macOS on Apple Silicon (darwin/arm64) with vfkit, tart, or the Apple Virtualization helper installed.',
+      };
+    }
+    return { driver, available: true, isolationMode: 'hardware' };
+  }
+
+  if (driver === 'subprocess-jail') {
+    const jail = detectOsJail(platform, spawnFn);
+    if (!jail.available && !options.allowUnsandboxedSubprocess) {
+      return {
+        driver,
+        available: false,
+        isolationMode: 'subprocess',
+        errorCode: 'SANDBOX_DRIVER_UNAVAILABLE',
+        reason: `subprocess-jail requires Linux bwrap or macOS sandbox-exec (${jail.reason ?? 'not detected'}). Pass allowUnsandboxedSubprocess: true to explicitly opt out.`,
+      };
+    }
+    return { driver, available: true, isolationMode: 'subprocess' };
+  }
+
+  // in-process-sim
+  if (options.allowSimulated === false) {
+    return {
+      driver,
+      available: false,
+      isolationMode: 'simulated',
+      errorCode: 'SIMULATED_SANDBOX_DISABLED',
+      reason: 'Pass --demo or set GRANTBOUND_ALLOW_SIMULATED=true to use in-process-sim.',
+    };
+  }
+  if (options.strictMode === true) {
+    const allowed =
+      options.allowSimulated === true ||
+      env.GRANTBOUND_ALLOW_SIMULATED === 'true' ||
+      env.NODE_ENV === 'test';
+    if (!allowed) {
+      return {
+        driver,
+        available: false,
+        isolationMode: 'simulated',
+        errorCode: 'SIMULATED_SANDBOX_DISABLED',
+        reason: 'Pass --demo or set GRANTBOUND_ALLOW_SIMULATED=true to use in-process-sim.',
+      };
+    }
+  }
+  return { driver, available: true, isolationMode: 'simulated' };
+}
+
 /**
  * Derives a unique per-computer HMAC-SHA256 token so even root inside one bot's
  * microVM cannot authenticate to any other bot's computer or the Control Plane.
@@ -33,8 +193,9 @@ export function deriveComputerToken(masterKey: string, orgId: string, botId: str
 
 /**
  * Per-Bot Isolated Computer Supervisor.
- * Supports Firecracker/Kata, gVisor, Apple Virtualization (16GB Mac mini M4), scrubbed-env subprocesses, and in-process sim.
+ * Supports Firecracker/Kata, gVisor, Apple Virtualization (16GB Mac mini M4), scrubbed-env OS-jailed subprocesses, and in-process sim.
  * Enforces:
+ * - Fail-closed driver preflight (never silently downgrades hardware drivers to simulation)
  * - Separate computer per (orgId, botId, scopeKey) — solving shared-computer login leakage
  * - Automatic idle suspension (default 10 minutes) & stopped-entry eviction for low-RAM servers
  * - Single-holder "Take Control" lock (`computer.control_taken` / `computer.control_released`)
@@ -43,12 +204,26 @@ export class ComputerSupervisor {
   private readonly masterKey: string;
   private readonly driver: SandboxDriverKind;
   private readonly enableLiveFetch: boolean;
+  private readonly enableLiveBrowser: boolean;
+  private readonly cdpEndpoint?: string;
+  private readonly containerImage?: string;
+  private readonly allowSimulated?: boolean;
+  private readonly allowUnsandboxedSubprocess: boolean;
+  private readonly strictMode: boolean;
+  private readonly preflightOverride?: (driver: SandboxDriverKind) => DriverPreflightResult;
   private readonly computers = new Map<string, { record: BotComputerRecord; runtime: ComputerAgentRuntime }>();
 
-  constructor(options: { masterKey: string; driver?: SandboxDriverKind; enableLiveFetch?: boolean }) {
+  constructor(options: ComputerSupervisorOptions) {
     this.masterKey = options.masterKey;
     this.driver = options.driver ?? 'in-process-sim';
     this.enableLiveFetch = Boolean(options.enableLiveFetch);
+    this.enableLiveBrowser = Boolean(options.enableLiveBrowser);
+    this.cdpEndpoint = options.cdpEndpoint;
+    this.containerImage = options.containerImage;
+    this.allowSimulated = options.allowSimulated;
+    this.allowUnsandboxedSubprocess = Boolean(options.allowUnsandboxedSubprocess);
+    this.strictMode = Boolean(options.strictMode);
+    this.preflightOverride = options.preflightOverride;
   }
 
   private key(orgId: string, botId: string, scopeKey: string): string {
@@ -57,6 +232,17 @@ export class ComputerSupervisor {
 
   tokenFor(orgId: string, botId: string, scopeKey: string): string {
     return deriveComputerToken(this.masterKey, orgId, botId, scopeKey);
+  }
+
+  preflight(): DriverPreflightResult {
+    if (this.preflightOverride) {
+      return this.preflightOverride(this.driver);
+    }
+    return preflightDriver(this.driver, {
+      allowSimulated: this.allowSimulated,
+      allowUnsandboxedSubprocess: this.allowUnsandboxedSubprocess,
+      strictMode: this.strictMode,
+    });
   }
 
   ensure(params: {
@@ -78,24 +264,44 @@ export class ComputerSupervisor {
       return existing.record;
     }
 
+    const check = this.preflight();
+    if (!check.available) {
+      const code = check.errorCode ?? (this.driver === 'in-process-sim' ? 'SIMULATED_SANDBOX_DISABLED' : 'SANDBOX_DRIVER_UNAVAILABLE');
+      throw new Error(`${code}: ${check.reason ?? `Driver "${this.driver}" is unavailable.`}`);
+    }
+
+    if (this.driver === 'subprocess-jail' && !params.sandboxDir) {
+      throw new Error('SANDBOX_DRIVER_UNAVAILABLE: subprocess-jail requires a sandboxDir path.');
+    }
+
+    let executionMode: ComputerExecutionMode = 'simulated';
+    if (this.driver === 'gvisor-docker') {
+      executionMode = 'gvisor-docker';
+    } else if (this.driver === 'subprocess-jail') {
+      executionMode = 'subprocess';
+    }
+
     const now = new Date().toISOString();
-    const useSubprocess = this.driver === 'subprocess-jail' && Boolean(params.sandboxDir);
     const record: BotComputerRecord = {
       computerId: `vm_${params.botId}_${params.scopeKey}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
       orgId: params.orgId,
       botId: params.botId,
       scopeKey: params.scopeKey,
       driver: this.driver,
-      isolationMode: useSubprocess ? 'subprocess' : 'simulated',
+      isolationMode: check.isolationMode,
       status: 'running',
       egressPolicy: params.egressPolicy,
       lastActivityAt: now,
       createdAt: now,
     };
     const runtime = new ComputerAgentRuntime(token, params.egressPolicy, {
-      executionMode: useSubprocess ? 'subprocess' : 'simulated',
+      executionMode,
       sandboxDir: params.sandboxDir,
       enableLiveFetch: this.enableLiveFetch,
+      enableLiveBrowser: this.enableLiveBrowser,
+      cdpEndpoint: this.cdpEndpoint,
+      containerImage: this.containerImage,
+      allowUnsandboxedSubprocess: this.allowUnsandboxedSubprocess,
     });
     this.computers.set(k, { record, runtime });
     return record;
@@ -122,15 +328,15 @@ export class ComputerSupervisor {
    * While a human holds control (e.g., solving MFA or CAPTCHA), bot actions are refused.
    * Locks auto-expire after 30 minutes so disconnected users never permanently stall a shared computer.
    */
-  takeControl(orgId: string, botId: string, scopeKey: string, userId: string): BotComputerRecord {
+  takeControl(orgId: string, botId: string, scopeKey: string, userId: string, nowMs = Date.now()): BotComputerRecord {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
     if (!entry) throw new Error('COMPUTER_NOT_FOUND');
-    this.expireStaleControlLock(entry.record);
+    this.expireStaleControlLock(entry.record, nowMs);
     if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId) {
       throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
     }
     entry.record.controlledByUserId = userId;
-    entry.record.controlTakenAt = new Date().toISOString();
+    entry.record.controlTakenAt = new Date(nowMs).toISOString();
     entry.record.lastActivityAt = entry.record.controlTakenAt;
     return entry.record;
   }
@@ -140,24 +346,25 @@ export class ComputerSupervisor {
     botId: string,
     scopeKey: string,
     userId: string,
-    options?: { forceAdmin?: boolean },
+    options?: { forceAdmin?: boolean; nowMs?: number },
   ): BotComputerRecord {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
     if (!entry) throw new Error('COMPUTER_NOT_FOUND');
-    this.expireStaleControlLock(entry.record);
+    const nowMs = options?.nowMs ?? Date.now();
+    this.expireStaleControlLock(entry.record, nowMs);
     if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId && !options?.forceAdmin) {
       throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
     }
     entry.record.controlledByUserId = undefined;
     entry.record.controlTakenAt = undefined;
-    entry.record.lastActivityAt = new Date().toISOString();
+    entry.record.lastActivityAt = new Date(nowMs).toISOString();
     return entry.record;
   }
 
-  assertBotMayAct(orgId: string, botId: string, scopeKey: string): void {
+  assertBotMayAct(orgId: string, botId: string, scopeKey: string, nowMs = Date.now()): void {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
     if (!entry) throw new Error('COMPUTER_NOT_FOUND');
-    this.expireStaleControlLock(entry.record);
+    this.expireStaleControlLock(entry.record, nowMs);
     if (entry.record.status !== 'running') throw new Error(`COMPUTER_NOT_RUNNING:${entry.record.status}`);
     if (entry.record.controlledByUserId) {
       throw new Error(`HUMAN_IN_CONTROL:${entry.record.controlledByUserId}`);

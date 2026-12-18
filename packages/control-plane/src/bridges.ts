@@ -1080,6 +1080,7 @@ export class MessagingBridgeManager {
       }
     }
 
+    const sanitizedApprovals = result.pendingApprovals.map((ap) => ({ ...ap, actionToken: '' }));
     return {
       status: 200,
       body: {
@@ -1087,7 +1088,7 @@ export class MessagingBridgeManager {
         channelId: targetChannelId,
         replyText,
         blocks,
-        pendingApprovals: result.pendingApprovals,
+        pendingApprovals: sanitizedApprovals,
       },
     };
   }
@@ -1588,6 +1589,7 @@ export class MessagingBridgeManager {
       }
     }
 
+    const sanitizedApprovals = result.pendingApprovals.map((ap) => ({ ...ap, actionToken: '' }));
     return {
       status: 200,
       body: {
@@ -1595,7 +1597,7 @@ export class MessagingBridgeManager {
         channelId: targetChannelId,
         replyText,
         activity: replyActivity,
-        pendingApprovals: result.pendingApprovals,
+        pendingApprovals: sanitizedApprovals,
       },
     };
   }

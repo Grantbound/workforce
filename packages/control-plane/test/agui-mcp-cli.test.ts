@@ -173,7 +173,17 @@ test('HTTP /mcp JSON-RPC 2.0 server exposes full Workforce tools and enforces Gr
 
 test('CLI exposes end-to-end Workforce commands (users, bots, channels, chat, approvals, connectors, status)', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'gb-wf-cli-'));
-  const env = { ...process.env, GRANTBOUND_DATA_DIR: dataDir };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GRANTBOUND_DATA_DIR: dataDir,
+    GRANTBOUND_ALLOW_SIMULATED: 'true',
+  };
+  delete env.GEMINI_API_KEY;
+  delete env.OPENAI_API_KEY;
+  delete env.ANTHROPIC_API_KEY;
+  delete env.GOOGLE_API_KEY;
+  delete env.AWS_ACCESS_KEY_ID;
+  delete env.AWS_SECRET_ACCESS_KEY;
   const runCli = (...cliArgs: string[]) => {
     const out = execFileSync(process.execPath, [CLI_PATH, ...cliArgs], { env, encoding: 'utf8' });
     return JSON.parse(out) as Record<string, unknown>;

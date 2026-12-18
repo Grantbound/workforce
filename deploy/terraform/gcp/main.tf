@@ -1,4 +1,7 @@
-# Grantbound Workforce — GCP Private VPC + VPC-Native Private GKE (Control Plane + gVisor Sandbox) + Cloud KMS CMEK + GCS Audit WORM
+# Grantbound Workforce — GCP Sovereign Private Reference Architecture (v0.2.0)
+# Private VPC + Private Service Connect + Private GKE (gVisor Sandbox) +
+# Cloud SQL PostgreSQL 16 Private IP + Cloud KMS CMEK + GCS Bucket Lock WORM +
+# Workload Identity Service Account + VPC Service Controls Perimeter
 
 terraform {
   required_version = ">= 1.7.0"
@@ -33,6 +36,34 @@ variable "master_authorized_cidrs" {
   ]
 }
 
+variable "db_password" {
+  description = "Password for the Cloud SQL PostgreSQL 16 grantbound user."
+  type        = string
+  sensitive   = true
+}
+
+variable "lock_audit_bucket_retention" {
+  description = "Set true to permanently lock the GCS Bucket Lock WORM retention policy."
+  type        = bool
+  default     = false
+}
+
+variable "control_plane_namespace" {
+  type    = string
+  default = "grantbound"
+}
+
+variable "control_plane_k8s_sa" {
+  type    = string
+  default = "grantbound-control-plane"
+}
+
+variable "access_policy_id" {
+  description = "Optional GCP Organization Access Context Manager policy numeric ID to enforce VPC Service Controls perimeter."
+  type        = string
+  default     = ""
+}
+
 provider "google" {
   project = var.project_id
   region  = var.region
@@ -40,6 +71,9 @@ provider "google" {
 
 data "google_project" "current" {}
 
+# ---------------------------------------------------------------------------
+# Private VPC + Private Service Connect / Private Services Access
+# ---------------------------------------------------------------------------
 resource "google_compute_network" "grantbound" {
   name                    = "grantbound-workforce-vpc"
   auto_create_subnetworks = false
@@ -63,6 +97,37 @@ resource "google_compute_subnetwork" "private" {
   }
 }
 
+resource "google_compute_global_address" "private_service_access" {
+  name          = "grantbound-workforce-psa-range"
+  purpose       = "VPC_PEERING"
+  address_type  = "INTERNAL"
+  prefix_length = 20
+  network       = google_compute_network.grantbound.id
+}
+
+resource "google_service_networking_connection" "private_vpc_connection" {
+  network                 = google_compute_network.grantbound.id
+  service                 = "servicenetworking.googleapis.com"
+  reserved_peering_ranges = [google_compute_global_address.private_service_access.name]
+}
+
+# Private Service Connect endpoint for Google APIs (Vertex AI, KMS, Storage)
+resource "google_compute_global_address" "psc_google_apis" {
+  name         = "grantbound-psc-google-apis"
+  purpose      = "PRIVATE_SERVICE_CONNECT"
+  address_type = "INTERNAL"
+  network      = google_compute_network.grantbound.id
+  address      = "10.44.240.10"
+}
+
+resource "google_compute_global_forwarding_rule" "psc_google_apis" {
+  name                  = "grantboundpscgoogleapis"
+  target                = "all-apis"
+  network               = google_compute_network.grantbound.id
+  ip_address            = google_compute_global_address.psc_google_apis.id
+  load_balancing_scheme = ""
+}
+
 resource "google_compute_router" "grantbound" {
   name    = "grantbound-workforce-router"
   region  = var.region
@@ -82,6 +147,9 @@ resource "google_compute_router_nat" "grantbound" {
   }
 }
 
+# ---------------------------------------------------------------------------
+# Cloud KMS Key Ring & CMEK Crypto Key
+# ---------------------------------------------------------------------------
 resource "google_kms_key_ring" "grantbound" {
   name     = "grantbound-workforce-ring"
   location = var.region
@@ -99,6 +167,15 @@ resource "google_kms_crypto_key_iam_member" "gcs_cmek" {
   member        = "serviceAccount:service-${data.google_project.current.number}@gs-project-accounts.iam.gserviceaccount.com"
 }
 
+resource "google_kms_crypto_key_iam_member" "sql_cmek" {
+  crypto_key_id = google_kms_crypto_key.cmek.id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-cloud-sql.iam.gserviceaccount.com"
+}
+
+# ---------------------------------------------------------------------------
+# GCS WORM Audit Bucket (Bucket Lock Retention Policy + CMEK)
+# ---------------------------------------------------------------------------
 resource "google_storage_bucket" "audit_worm" {
   name                        = "grantbound-workforce-audit-${var.project_id}"
   location                    = var.region
@@ -110,12 +187,62 @@ resource "google_storage_bucket" "audit_worm" {
   }
 
   retention_policy {
+    is_locked        = var.lock_audit_bucket_retention
     retention_period = 31536000 # 365 days
   }
 
   depends_on = [google_kms_crypto_key_iam_member.gcs_cmek]
 }
 
+# ---------------------------------------------------------------------------
+# Cloud SQL PostgreSQL 16 (Private IP Only + CMEK)
+# ---------------------------------------------------------------------------
+resource "google_sql_database_instance" "postgres" {
+  name                = "grantbound-workforce-pg16"
+  region              = var.region
+  database_version    = "POSTGRES_16"
+  encryption_key_name = google_kms_crypto_key.cmek.id
+  deletion_protection = true
+
+  settings {
+    tier              = "db-custom-2-8192"
+    availability_type = "REGIONAL"
+    disk_autoresize   = true
+    disk_size         = 100
+
+    ip_configuration {
+      ipv4_enabled                                  = false
+      private_network                               = google_compute_network.grantbound.id
+      enable_private_path_for_google_cloud_services = true
+      ssl_mode                                      = "ENCRYPTED_ONLY"
+    }
+
+    backup_configuration {
+      enabled                        = true
+      point_in_time_recovery_enabled = true
+    }
+  }
+
+  depends_on = [
+    google_service_networking_connection.private_vpc_connection,
+    google_kms_crypto_key_iam_member.sql_cmek,
+  ]
+}
+
+resource "google_sql_database" "workforce" {
+  name     = "grantbound_workforce"
+  instance = google_sql_database_instance.postgres.name
+}
+
+resource "google_sql_user" "grantbound" {
+  name     = "grantbound"
+  instance = google_sql_database_instance.postgres.name
+  password = var.db_password
+}
+
+# ---------------------------------------------------------------------------
+# Private GKE Cluster (Dataplane V2 + Workload Identity + gVisor Sandbox Pool)
+# ---------------------------------------------------------------------------
 resource "google_container_cluster" "grantbound" {
   name                     = "grantbound-workforce-gke"
   location                 = var.region
@@ -152,7 +279,6 @@ resource "google_container_cluster" "grantbound" {
   }
 }
 
-# Standard node pool for Grantbound Control Plane pods
 resource "google_container_node_pool" "control_plane" {
   name       = "control-plane"
   location   = var.region
@@ -174,7 +300,6 @@ resource "google_container_node_pool" "control_plane" {
   }
 }
 
-# Dedicated gVisor GKE Sandbox node pool for isolated Bot Computers
 resource "google_container_node_pool" "sandbox_gvisor" {
   name       = "bot-sandboxes-gvisor"
   location   = var.region
@@ -199,6 +324,66 @@ resource "google_container_node_pool" "sandbox_gvisor" {
   }
 }
 
+# ---------------------------------------------------------------------------
+# Workload Identity Service Account for Grantbound Control Plane
+# ---------------------------------------------------------------------------
+resource "google_service_account" "control_plane" {
+  account_id   = "grantbound-control-plane"
+  display_name = "Grantbound Workforce Control Plane (Workload Identity)"
+}
+
+resource "google_service_account_iam_member" "workload_identity" {
+  service_account_id = google_service_account.control_plane.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "serviceAccount:${var.project_id}.svc.id.goog[${var.control_plane_namespace}/${var.control_plane_k8s_sa}]"
+  depends_on         = [google_container_cluster.grantbound]
+}
+
+resource "google_kms_crypto_key_iam_member" "control_plane_kms" {
+  crypto_key_id = google_kms_crypto_key.cmek.id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${google_service_account.control_plane.email}"
+}
+
+resource "google_storage_bucket_iam_member" "control_plane_audit" {
+  bucket = google_storage_bucket.audit_worm.name
+  role   = "roles/storage.objectUser"
+  member = "serviceAccount:${google_service_account.control_plane.email}"
+}
+
+resource "google_project_iam_member" "control_plane_vertex" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.control_plane.email}"
+}
+
+# ---------------------------------------------------------------------------
+# VPC Service Controls Perimeter (enabled when var.access_policy_id is set)
+# ---------------------------------------------------------------------------
+resource "google_access_context_manager_service_perimeter" "grantbound" {
+  count  = var.access_policy_id != "" ? 1 : 0
+  parent = "accessPolicies/${var.access_policy_id}"
+  name   = "accessPolicies/${var.access_policy_id}/servicePerimeters/grantbound_workforce_perimeter"
+  title  = "Grantbound Workforce Sovereign Perimeter"
+
+  status {
+    resources = ["projects/${data.google_project.current.number}"]
+    restricted_services = [
+      "aiplatform.googleapis.com",
+      "cloudkms.googleapis.com",
+      "sqladmin.googleapis.com",
+      "storage.googleapis.com",
+    ]
+    vpc_accessible_services {
+      enable_restriction = true
+      allowed_services   = ["RESTRICTED-SERVICES"]
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
 output "network_id" {
   value = google_compute_network.grantbound.id
 }
@@ -207,8 +392,20 @@ output "subnetwork_id" {
   value = google_compute_subnetwork.private.id
 }
 
+output "psc_google_apis_ip" {
+  value = google_compute_global_address.psc_google_apis.address
+}
+
 output "gke_cluster_name" {
   value = google_container_cluster.grantbound.name
+}
+
+output "cloudsql_private_ip" {
+  value = google_sql_database_instance.postgres.private_ip_address
+}
+
+output "control_plane_gsa_email" {
+  value = google_service_account.control_plane.email
 }
 
 output "cmek_key_id" {

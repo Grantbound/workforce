@@ -9,8 +9,10 @@ import {
   type DelegationGrant,
   type Grantbound,
   type NodeSqliteHandle,
+  type PolicyBatchOperation,
   type PolicyInput,
   type Receipt,
+  type Resource,
   type Subject,
 } from '@grantbound/core';
 import type { ComputerSupervisor } from '@grantbound/workforce-computer-supervisor';
@@ -19,11 +21,13 @@ import { assertSafeOutboundUrl } from '@grantbound/workforce-model-router';
 import type { BotWorkspaceSandbox } from './sandbox.js';
 import type {
   BotProfile,
+  BotShare,
   Channel,
   CredentialKind,
   EffectiveCapabilityDecision,
   EffectivePermissionReport,
   InitiatorKind,
+  PendingApproval,
   SignedRunAssertion,
   WorkforceUser,
 } from './types.js';
@@ -154,6 +158,17 @@ export interface WorkforceAdminHandlers {
   }) => Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
+export interface MemoryCapabilityHandlers {
+  proposeMemory: (input: {
+    botId: string;
+    channelId: string;
+    actorUserId: string;
+    scope: 'personal' | 'channel' | 'org';
+    content: string;
+    runId?: string;
+  }) => Record<string, unknown>;
+}
+
 export interface KernelOptions {
   grantboundDbPath: string;
   confirmationKey?: string;
@@ -165,6 +180,7 @@ export interface KernelOptions {
   setupHandlers?: SetupCapabilityHandlers;
   handoffHandlers?: HandoffCapabilityHandlers;
   adminHandlers?: WorkforceAdminHandlers;
+  memoryHandlers?: MemoryCapabilityHandlers;
 }
 
 export interface PolicyMatrixRow {
@@ -198,8 +214,11 @@ export const WORKFORCE_ADMIN_CAPABILITY_IDS = [
 ] as const;
 
 export const CORE_CAPABILITY_IDS = [
+  'workspace_list',
+  'workspace_grep',
   'workspace_read',
   'workspace_write',
+  'workspace_edit',
   'workspace_delete',
   'external_inbox_read',
   'mail_send',
@@ -209,6 +228,7 @@ export const CORE_CAPABILITY_IDS = [
   'connector_invoke',
   'bot_handoff',
   'human_ask',
+  'propose_memory',
 ] as const;
 
 export const SETUP_CAPABILITY_IDS = [
@@ -245,12 +265,14 @@ export const CONTROL_PLANE_OWNER_ACTIONS = [
 
 const GUARDRAIL_ESCALATED_CAPS = new Set([
   'workspace_write',
+  'workspace_edit',
   'workspace_delete',
   'mail_send',
   'computer_navigate',
   'computer_shell',
   'connector_invoke',
   'bot_handoff',
+  'propose_memory',
   'workforce_admin_routine',
   'workforce_admin_high_risk',
   ...SETUP_CAPABILITY_IDS,
@@ -273,6 +295,7 @@ export class GrantboundKernel {
   private readonly setupHandlers?: SetupCapabilityHandlers;
   private readonly handoffHandlers?: HandoffCapabilityHandlers;
   readonly adminHandlers?: WorkforceAdminHandlers;
+  private readonly memoryHandlers?: MemoryCapabilityHandlers;
 
   constructor(options: KernelOptions) {
     this.sandbox = options.sandbox;
@@ -282,6 +305,7 @@ export class GrantboundKernel {
     this.setupHandlers = options.setupHandlers;
     this.handoffHandlers = options.handoffHandlers;
     this.adminHandlers = options.adminHandlers;
+    this.memoryHandlers = options.memoryHandlers;
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
     this.assertionSigningKey = options.assertionSigningKey ?? randomBytes(32).toString('hex');
 
@@ -303,6 +327,70 @@ export class GrantboundKernel {
 
   private registerCoreCapabilities(): void {
     const caps: Capability[] = [
+      defineCapability({
+        id: 'workspace_list',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'List files inside the isolated per-(bot, scope) workspace sandbox (read-only).',
+        inputSchema: {
+          type: 'object',
+          properties: { dir: { type: 'string', description: 'Optional relative subdirectory.' } },
+        },
+        outputSchema: { type: 'object', properties: { files: { type: 'array' } } },
+        sensitivity: 'confidential',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          const { dir } = (input && typeof input === 'object' ? input : {}) as { dir?: string };
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          return { dir: dir ?? '', files: this.sandbox.listFiles(botId, scopeKey, dir ?? '') };
+        },
+      }),
+      defineCapability({
+        id: 'workspace_grep',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Search text or safe regex patterns across files in the isolated workspace sandbox (read-only).',
+        inputSchema: {
+          type: 'object',
+          required: ['query'],
+          properties: {
+            query: { type: 'string' },
+            dir: { type: 'string' },
+            isRegex: { type: 'boolean' },
+            caseSensitive: { type: 'boolean' },
+            maxMatches: { type: 'number' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { matches: { type: 'array' } } },
+        sensitivity: 'confidential',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          const { query, dir, isRegex, caseSensitive, maxMatches } = input as {
+            query: string;
+            dir?: string;
+            isRegex?: boolean;
+            caseSensitive?: boolean;
+            maxMatches?: number;
+          };
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          return {
+            query,
+            matches: this.sandbox.grepFiles(botId, scopeKey, query, { dir, isRegex, caseSensitive, maxMatches }),
+          };
+        },
+      }),
       defineCapability({
         id: 'workspace_read',
         version: '1.0',
@@ -342,11 +430,51 @@ export class GrantboundKernel {
         confirmation: 'none',
         idempotency: 'supported',
         reversibility: 'reversible',
+        reverseCapability: 'workspace_revert_checkpoint',
         handler: async (input, ctx) => {
           const { path, content } = input as { path: string; content: string };
           const botId = String(ctx.botId ?? 'default');
           const scopeKey = String(ctx.sandboxScope ?? 'default');
           return this.sandbox.writeFile(botId, scopeKey, path, content);
+        },
+      }),
+      defineCapability({
+        id: 'workspace_edit',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Apply a targeted find-and-replace patch to an existing file in the isolated workspace sandbox with an automatic reversible checkpoint.',
+        inputSchema: {
+          type: 'object',
+          required: ['path', 'oldText', 'newText'],
+          properties: {
+            path: { type: 'string' },
+            oldText: { type: 'string' },
+            newText: { type: 'string' },
+            replaceAll: { type: 'boolean' },
+          },
+        },
+        outputSchema: {
+          type: 'object',
+          properties: { path: { type: 'string' }, replacements: { type: 'number' }, checkpointId: { type: 'string' } },
+        },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        reverseCapability: 'workspace_revert_checkpoint',
+        handler: async (input, ctx) => {
+          const { path, oldText, newText, replaceAll } = input as {
+            path: string;
+            oldText: string;
+            newText: string;
+            replaceAll?: boolean;
+          };
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          return this.sandbox.editFile(botId, scopeKey, path, oldText, newText, { replaceAll });
         },
       }),
       defineCapability({
@@ -366,11 +494,43 @@ export class GrantboundKernel {
         confirmation: 'explicit',
         idempotency: 'none',
         reversibility: 'reversible',
+        reverseCapability: 'workspace_revert_checkpoint',
         handler: async (input, ctx) => {
           const { path } = input as { path: string };
           const botId = String(ctx.botId ?? 'default');
           const scopeKey = String(ctx.sandboxScope ?? 'default');
           return this.sandbox.softDeleteFile(botId, scopeKey, path);
+        },
+      }),
+      defineCapability({
+        id: 'workspace_revert_checkpoint',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Revert a file write or soft-delete checkpoint via Grantbound reverse().',
+        inputSchema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          const payload = (input && typeof input === 'object' ? input : {}) as {
+            checkpointId?: string;
+            originalResultSummary?: { checkpointId?: string };
+            originalReceipt?: { resultSummary?: { checkpointId?: string }; decision?: { context?: Record<string, unknown> } };
+          };
+          const checkpointId =
+            payload.checkpointId ??
+            payload.originalResultSummary?.checkpointId ??
+            payload.originalReceipt?.resultSummary?.checkpointId;
+          if (!checkpointId) throw new Error('CHECKPOINT_ID_MISSING');
+          const origCtx = payload.originalReceipt?.decision?.context ?? {};
+          const botId = String(ctx.botId ?? origCtx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? origCtx.sandboxScope ?? 'default');
+          return this.sandbox.revertCheckpoint(botId, scopeKey, checkpointId);
         },
       }),
       defineCapability({
@@ -1008,46 +1168,98 @@ export class GrantboundKernel {
           });
         },
       }),
+      defineCapability({
+        id: 'propose_memory',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Propose a new coworker memory (stored in pending_review until approved by a human reviewer; escalated under Priority-50).',
+        inputSchema: {
+          type: 'object',
+          required: ['content'],
+          properties: {
+            content: { type: 'string', description: 'Concise factual memory to propose for future turns.' },
+            scope: { type: 'string', enum: ['personal', 'channel', 'org'] },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.memoryHandlers) throw new Error('MEMORY_HANDLERS_UNAVAILABLE');
+          const args = input as { content: string; scope?: 'personal' | 'channel' | 'org' };
+          return this.memoryHandlers.proposeMemory({
+            botId: String(ctx.botId ?? ''),
+            channelId: String(ctx.channel ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            scope: args.scope ?? 'personal',
+            content: String(args.content ?? ''),
+            runId: typeof ctx.runId === 'string' ? ctx.runId : undefined,
+          });
+        },
+      }),
     ];
 
     for (const cap of caps) {
       this.gb.register(cap);
     }
 
-    // Priority-49 Unattended / Handoff Hard-Deny for Grantbound self-administration mutations:
+    // Priority-80 Unattended / Handoff Hard-Deny for Grantbound self-administration mutations (system-protected):
     // Coworkers may NEVER mutate Grantbound Workforce inside unattended routines, webhooks, or bot-to-bot handoffs.
     for (const capId of ['workforce_admin_routine', 'workforce_admin_high_risk'] as const) {
-      this.gb.policy.deny({
+      this.gb.policy.registerSystemPolicy({
         id: `gb.sys.deny.unattended_workforce_admin.${capId}`,
+        effect: 'deny',
         principal: { any: true },
         operation: 'execute',
         resource: { id: capId },
-        priority: 49,
+        priority: 80,
         conditions: [{ field: 'context.initiatorKind', op: 'neq', value: 'person' }],
       });
     }
+
+    // Priority-80 Hard-Deny on Approval Resolution for read-only roles (system-protected)
+    this.gb.policy.registerSystemPolicy({
+      id: 'gb.sys.deny.approval_readonly',
+      effect: 'deny',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 80,
+      conditions: [
+        { field: 'context.canWriteWorkspace', op: 'eq', value: false },
+        { field: 'context.isPrivilegedApprover', op: 'eq', value: false },
+      ],
+    });
 
     // Priority-50 External-Input Guardrail (`effect: 'escalate'`, system-protected):
     // Whenever a run has read untrusted external input (context.externalInputGuardrail === true),
     // any ALREADY-PERMITTED state-mutating or outbound capability escalates to mandatory human_review
     // without ever granting access on its own or overriding explicit denies.
     for (const capId of GUARDRAIL_ESCALATED_CAPS) {
-      this.gb.policy.guardrail({
+      this.gb.policy.registerSystemPolicy({
         id: `gb.sys.p50.external_input_guardrail.${capId}`,
+        effect: 'escalate',
         principal: { any: true },
         operation: 'execute',
         resource: { id: capId },
         priority: 50,
-        conditions: [
-          { field: 'context.externalInputGuardrail', op: 'eq', value: true },
-        ],
+        conditions: [{ field: 'context.externalInputGuardrail', op: 'eq', value: true }],
         obligations: [{ type: 'require_confirmation', mode: 'human_review' }, { type: 'write_receipt' }],
       });
     }
 
-    // Control-Plane Multi-Role RBAC Authorization Policies (Invariant 1: @grantbound/core is sole boundary)
+    // Control-Plane Multi-Role RBAC Authorization Policies (batched into a single revision bump)
+    const cpOps: PolicyBatchOperation[] = [];
+    const allowOp = (input: PolicyInput) => cpOps.push({ type: 'allow', input });
+
     // 0. Organization Owner authority (owner-only actions such as managing/demoting Owners)
-    this.gb.policy.allow({
+    allowOp({
       id: 'gb.sys.cp.owner_role.owner',
       principal: { type: 'user' },
       operation: 'execute',
@@ -1056,9 +1268,9 @@ export class GrantboundKernel {
       conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'owner' }],
     });
 
-    // 1. Org Administration (owner, admin)
+    // 1. Org Administration (owner, admin) — includes privileged bot provisioning & admin bot access
     for (const adminRole of ['owner', 'admin'] as const) {
-      this.gb.policy.allow({
+      allowOp({
         id: `gb.sys.cp.admin_only.${adminRole}`,
         principal: { type: 'user' },
         operation: 'execute',
@@ -1066,7 +1278,7 @@ export class GrantboundKernel {
         priority: 30,
         conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: adminRole }],
       });
-      this.gb.policy.allow({
+      allowOp({
         id: `gb.sys.cp.owner_or_admin.${adminRole}`,
         principal: { type: 'user' },
         operation: 'execute',
@@ -1074,11 +1286,30 @@ export class GrantboundKernel {
         priority: 30,
         conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: adminRole }],
       });
+      allowOp({
+        id: `gb.sys.cp.bot_provision_privileged.${adminRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.bot.provision_privileged' },
+        priority: 30,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: adminRole }],
+      });
+      allowOp({
+        id: `gb.sys.cp.bot_access.org_admin.${adminRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'cp.bot.access.*' },
+        priority: 30,
+        conditions: [
+          { field: 'subject.attributes.roles', op: 'contains', value: adminRole },
+          { field: 'context.sameOrg', op: 'eq', value: true },
+        ],
+      });
     }
 
     // 2. Security Administration (owner, admin, security_admin)
     for (const secRole of ['owner', 'admin', 'security_admin'] as const) {
-      this.gb.policy.allow({
+      allowOp({
         id: `gb.sys.cp.security.${secRole}`,
         principal: { type: 'user' },
         operation: 'execute',
@@ -1086,11 +1317,155 @@ export class GrantboundKernel {
         priority: 30,
         conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: secRole }],
       });
+      allowOp({
+        id: `gb.sys.cp.revert_checkpoint.${secRole}`,
+        principal: { type: 'user' },
+        operation: 'execute',
+        resource: { id: 'workspace_revert_checkpoint' },
+        priority: 30,
+        conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: secRole }],
+      });
     }
+    allowOp({
+      id: 'gb.sys.cp.bot_access.security_admin',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.bot.access.*' },
+      priority: 30,
+      conditions: [
+        { field: 'subject.attributes.roles', op: 'contains', value: 'security_admin' },
+        { field: 'context.sameOrg', op: 'eq', value: true },
+      ],
+    });
 
-    // 3. Organization-wide Read-Only Audit & Compliance (owner, admin, security_admin, auditor)
+    // 2b. Bot Owner Access & Share-Based Access
+    allowOp({
+      id: 'gb.sys.cp.bot_access.owner',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.bot.access.*' },
+      priority: 28,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.isBotOwner', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.bot_access.shared',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.bot.access.*' },
+      priority: 25,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.sharedAccessMatch', op: 'eq', value: true },
+      ],
+    });
+
+    // 2c. Approval Resolution Policies (`cp.approval.resolve`)
+    allowOp({
+      id: 'gb.sys.cp.approval.admins_only',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 30,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'admins_only' },
+        { field: 'context.isPrivilegedApprover', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.approval.actor_only',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 30,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'actor_only' },
+        { field: 'context.isRequestingActor', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.approval.group_only_admin',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 30,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'group_only' },
+        { field: 'context.isPrivilegedApprover', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.approval.group_only_member',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 28,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'group_only' },
+        { field: 'context.isChannelMember', op: 'eq', value: true },
+        { field: 'context.inTargetApproverGroup', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.approval.default_actor',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 25,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'default' },
+        { field: 'context.isRequestingActor', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.approval.default_privileged',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 25,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'default' },
+        { field: 'context.isPrivilegedApprover', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.approval.default_group_member',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 24,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'default' },
+        { field: 'context.isGroupMultiBotChannel', op: 'eq', value: true },
+        { field: 'context.isChannelMember', op: 'eq', value: true },
+      ],
+    });
+    allowOp({
+      id: 'gb.sys.cp.approval.default_approver_group',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 23,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.approvalPolicy', op: 'eq', value: 'default' },
+        { field: 'context.isChannelMember', op: 'eq', value: true },
+        { field: 'context.inTargetApproverGroup', op: 'eq', value: true },
+      ],
+    });
+
+    // 3. Organization-wide Read-Only Audit & Compliance
     for (const auditRole of ['owner', 'admin', 'security_admin', 'auditor'] as const) {
-      this.gb.policy.allow({
+      allowOp({
         id: `gb.sys.cp.audit.${auditRole}`,
         principal: { type: 'user' },
         operation: 'execute',
@@ -1100,12 +1475,9 @@ export class GrantboundKernel {
       });
     }
 
-    // 4. Team / Group Management:
-    // - owner & admin can manage any team org-wide
-    // - team_admin can create new teams (`cp.team.create`) & read directory, and update ONLY teams they administer (`isGroupAdmin`)
-    // - designated group leads (`isGroupAdmin`) can update their assigned team (if they hold a write-capable role)
+    // 4. Team / Group Management
     for (const orgTeamRole of ['owner', 'admin'] as const) {
-      this.gb.policy.allow({
+      allowOp({
         id: `gb.sys.cp.team.${orgTeamRole}`,
         principal: { type: 'user' },
         operation: 'execute',
@@ -1114,7 +1486,7 @@ export class GrantboundKernel {
         conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: orgTeamRole }],
       });
     }
-    this.gb.policy.allow({
+    allowOp({
       id: 'gb.sys.cp.team.team_admin_create',
       principal: { type: 'user' },
       operation: 'execute',
@@ -1122,7 +1494,7 @@ export class GrantboundKernel {
       priority: 30,
       conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: 'team_admin' }],
     });
-    this.gb.policy.allow({
+    allowOp({
       id: 'gb.sys.cp.team.group_admin',
       principal: { type: 'user' },
       operation: 'execute',
@@ -1133,7 +1505,7 @@ export class GrantboundKernel {
         { field: 'context.canWriteWorkspace', op: 'eq', value: true },
       ],
     });
-    this.gb.policy.allow({
+    allowOp({
       id: 'gb.sys.cp.team.manage_scoped',
       principal: { type: 'user' },
       operation: 'execute',
@@ -1145,8 +1517,8 @@ export class GrantboundKernel {
       ],
     });
 
-    // 5. Resource Owner Management (strictly requires write-capable role so demoted Viewer/Auditor cannot mutate old resources)
-    this.gb.policy.allow({
+    // 5. Resource Owner Management
+    allowOp({
       id: 'gb.sys.cp.owner_or_admin.owner',
       principal: { type: 'user' },
       operation: 'execute',
@@ -1160,7 +1532,7 @@ export class GrantboundKernel {
 
     // 6. Standard Workspace Write Access (excludes pure viewer / pure auditor roles)
     for (const writeRole of ['owner', 'admin', 'security_admin', 'team_admin', 'member'] as const) {
-      this.gb.policy.allow({
+      allowOp({
         id: `gb.sys.cp.member_write.${writeRole}`,
         principal: { type: 'user' },
         operation: 'execute',
@@ -1169,6 +1541,21 @@ export class GrantboundKernel {
         conditions: [{ field: 'subject.attributes.roles', op: 'contains', value: writeRole }],
       });
     }
+
+    // 7. Governed Data Reads for Memory & Transcript Resources (`gb.read()`)
+    allowOp({
+      id: 'gb.sys.data.read_channel_resources',
+      principal: { type: 'user' },
+      operation: 'read',
+      resource: { id: 'data.*' },
+      priority: 25,
+      conditions: [
+        { field: 'context.sameOrg', op: 'eq', value: true },
+        { field: 'context.channelMemberOrAdmin', op: 'eq', value: true },
+      ],
+    });
+
+    this.gb.policy.batch(cpOps);
   }
 
   private userHasWriteRole(user: WorkforceUser): boolean {
@@ -1298,13 +1685,153 @@ export class GrantboundKernel {
     };
   }
 
+  canProvisionPrivilegedBot(user: WorkforceUser): boolean {
+    return this.authorizeControlPlaneActionSync({
+      actor: user,
+      resourceId: 'cp.bot.provision_privileged',
+    }).allowed;
+  }
+
+  installBotSharePolicy(share: BotShare): void {
+    const policyId = `bot.share.${share.id}`;
+    const conditions: PolicyInput['conditions'] = [
+      { field: 'context.sameOrg', op: 'eq', value: true },
+    ];
+    let principal: PolicyInput['principal'] = { type: 'user' };
+    if (share.targetType === 'user') {
+      principal = { id: `user:${share.orgId}:${share.targetId}` };
+    } else if (share.targetType === 'group') {
+      conditions.push({ field: 'subject.attributes.groups', op: 'contains', value: share.targetId });
+    } else if (share.targetType === 'org') {
+      conditions.push({ field: 'subject.attributes.orgId', op: 'eq', value: share.targetId });
+    }
+    this.gb.policy.allow({
+      id: policyId,
+      principal,
+      operation: 'execute',
+      resource: { id: `cp.bot.access.${share.botId}` },
+      priority: 26,
+      conditions,
+    });
+  }
+
+  removeBotSharePolicy(shareId: string): void {
+    this.gb.policy.remove(`bot.share.${shareId}`);
+  }
+
+  authorizeBotAccessSync(params: {
+    user: WorkforceUser;
+    bot: BotProfile;
+    shares?: readonly BotShare[];
+  }): { allowed: boolean; reason: string } {
+    const { user, bot, shares = [] } = params;
+    if (user.orgId !== bot.orgId) return { allowed: false, reason: 'ORG_MISMATCH' };
+    if (!user.active) return { allowed: false, reason: 'USER_INACTIVE' };
+    const matchedShare = shares.find(
+      (s) =>
+        (s.targetType === 'org' && s.targetId === user.orgId) ||
+        (s.targetType === 'user' && s.targetId === user.id) ||
+        (s.targetType === 'group' && user.groups.includes(s.targetId)),
+    );
+    const decision = this.gb.authorizeSync({
+      subject: this.userSubject(user),
+      operation: 'execute',
+      resource: { id: `cp.bot.access.${bot.id}` },
+      purpose: 'bot_access_check',
+      context: {
+        orgId: user.orgId,
+        sameOrg: user.orgId === bot.orgId,
+        isBotOwner: bot.ownerUserId === user.id,
+        sharedAccessMatch: Boolean(matchedShare),
+      },
+    });
+    if (decision.effect !== 'allow') {
+      return { allowed: false, reason: 'NOT_SHARED' };
+    }
+    if (bot.ownerUserId === user.id) return { allowed: true, reason: 'OWNER' };
+    if (user.roles.includes('owner') || user.roles.includes('admin')) return { allowed: true, reason: 'ORG_ADMIN' };
+    if (user.roles.includes('security_admin')) return { allowed: true, reason: 'SECURITY_ADMIN' };
+    if (matchedShare?.targetType === 'org') return { allowed: true, reason: 'SHARED_WITH_ORG' };
+    if (matchedShare?.targetType === 'user') return { allowed: true, reason: 'SHARED_WITH_USER' };
+    if (matchedShare?.targetType === 'group') return { allowed: true, reason: `SHARED_WITH_GROUP:${matchedShare.targetId}` };
+    return { allowed: true, reason: decision.reasonCode || 'GRANTBOUND_POLICY_ALLOWED' };
+  }
+
+  authorizeApprovalSync(params: {
+    user: WorkforceUser;
+    approval: PendingApproval;
+    channel?: Channel;
+  }): { allowed: boolean; reason: string } {
+    const { user, approval: ap, channel } = params;
+    if (!user.active || user.orgId !== ap.orgId) {
+      return { allowed: false, reason: 'USER_INACTIVE_OR_WRONG_ORG' };
+    }
+    const isPrivilegedApprover = this.isSecurityAdmin(user);
+    const canWrite = this.canWriteWorkspace(user);
+    const rawPolicy = channel?.permissions?.approvalPolicy;
+    const approvalPolicy =
+      rawPolicy === 'admins_only' || rawPolicy === 'actor_only' || rawPolicy === 'group_only'
+        ? rawPolicy
+        : 'default';
+    const isChannelMember = Boolean(channel?.memberUserIds.includes(user.id));
+    const targetGroup =
+      approvalPolicy === 'group_only'
+        ? (channel?.permissions?.approverGroupId ?? ap.approverGroup ?? 'approvers')
+        : ap.approverGroup;
+    const inTargetApproverGroup = Boolean(targetGroup && user.groups.includes(targetGroup));
+
+    const decision = this.gb.authorizeSync({
+      subject: this.userSubject(user),
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      purpose: 'approval_resolution_check',
+      context: {
+        orgId: user.orgId,
+        sameOrg: user.orgId === ap.orgId,
+        canWriteWorkspace: canWrite,
+        isPrivilegedApprover,
+        approvalPolicy,
+        isRequestingActor: user.id === ap.actorUserId,
+        isChannelMember,
+        isGroupMultiBotChannel: channel?.kind === 'group_multi_bot',
+        inTargetApproverGroup,
+      },
+    });
+
+    if (decision.effect !== 'allow') {
+      if (!isPrivilegedApprover && !canWrite) return { allowed: false, reason: 'READ_ONLY_ROLE_CANNOT_APPROVE' };
+      if (approvalPolicy === 'admins_only') return { allowed: false, reason: 'CHANNEL_ADMINS_ONLY' };
+      if (approvalPolicy === 'actor_only') return { allowed: false, reason: 'CHANNEL_ACTOR_ONLY' };
+      if (approvalPolicy === 'group_only') return { allowed: false, reason: `REQUIRES_GROUP:${targetGroup ?? 'approvers'}` };
+      return { allowed: false, reason: 'NOT_AUTHORIZED_APPROVER' };
+    }
+    if (approvalPolicy === 'admins_only') return { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' };
+    if (approvalPolicy === 'actor_only') return { allowed: true, reason: 'REQUESTING_ACTOR' };
+    if (approvalPolicy === 'group_only') {
+      return isPrivilegedApprover
+        ? { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' }
+        : { allowed: true, reason: `APPROVER_GROUP:${targetGroup ?? 'approvers'}` };
+    }
+    if (user.id === ap.actorUserId) return { allowed: true, reason: 'REQUESTING_ACTOR' };
+    if (isPrivilegedApprover) return { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' };
+    if (channel?.kind === 'group_multi_bot' && isChannelMember) return { allowed: true, reason: 'CHANNEL_MEMBER' };
+    if (targetGroup && isChannelMember && inTargetApproverGroup) return { allowed: true, reason: `APPROVER_GROUP:${targetGroup}` };
+    return { allowed: true, reason: decision.reasonCode || 'GRANTBOUND_POLICY_ALLOWED' };
+  }
+
   removeBotPolicies(botId: string): void {
     const prefix = `bot.${botId}.allow.`;
+    const sharePrefix = `bot.share.`;
+    const ops: PolicyBatchOperation[] = [];
     for (const rule of this.gb.policy.list()) {
       if (rule.id.startsWith(prefix)) {
-        this.gb.policy.remove(rule.id);
+        ops.push({ type: 'remove', id: rule.id });
+      }
+      if (rule.id.startsWith(sharePrefix) && rule.resource.id === `cp.bot.access.${botId}`) {
+        ops.push({ type: 'remove', id: rule.id });
       }
     }
+    if (ops.length > 0) this.gb.policy.batch(ops);
   }
 
   expandBotCapabilityIds(bot: BotProfile): string[] {
@@ -1320,19 +1847,29 @@ export class GrantboundKernel {
   }
 
   installBotPolicies(bot: BotProfile): void {
-    this.removeBotPolicies(bot.id);
     const principalId = `bot:${bot.kind}:${bot.orgId}:${bot.id}`;
-    for (const capId of this.expandBotCapabilityIds(bot)) {
-      const policy: PolicyInput = {
-        id: `bot.${bot.id}.allow.${capId}`,
-        principal: { id: principalId },
-        operation: ['discover', 'execute', 'delegate'],
-        resource: { id: capId },
-        priority: 20,
-        obligations: [{ type: 'write_receipt' }],
-      };
-      this.gb.policy.allow(policy);
+    const prefix = `bot.${bot.id}.allow.`;
+    const capIds = this.expandBotCapabilityIds(bot);
+    const ops: PolicyBatchOperation[] = [];
+    for (const rule of this.gb.policy.list()) {
+      if (rule.id.startsWith(prefix)) {
+        ops.push({ type: 'remove', id: rule.id });
+      }
     }
+    for (const capId of capIds) {
+      ops.push({
+        type: 'allow',
+        input: {
+          id: `bot.${bot.id}.allow.${capId}`,
+          principal: { id: principalId },
+          operation: ['discover', 'execute', 'delegate'],
+          resource: { id: capId },
+          priority: 20,
+          obligations: [{ type: 'write_receipt' }],
+        },
+      });
+    }
+    if (ops.length > 0) this.gb.policy.batch(ops);
   }
 
   getPolicyMatrix(bots: readonly BotProfile[]): PolicyMatrixRow[] {
@@ -1567,10 +2104,11 @@ export class GrantboundKernel {
     };
   }
 
-  signRunAssertion(input: Omit<SignedRunAssertion, 'signature'>): SignedRunAssertion {
-    const payload = JSON.stringify(input);
+  signRunAssertion(input: Omit<SignedRunAssertion, 'signature'> & { signature?: string }): SignedRunAssertion {
+    const { signature: _ignored, ...clean } = input;
+    const payload = JSON.stringify(clean);
     const signature = createHmac('sha256', this.assertionSigningKey).update(payload).digest('hex');
-    return { ...input, signature };
+    return { ...clean, signature };
   }
 
   verifyRunAssertion(assertion: SignedRunAssertion): boolean {
@@ -1598,6 +2136,7 @@ export class GrantboundKernel {
     capability: string;
     purpose: string;
     ttlMs?: number;
+    context?: Record<string, unknown>;
   }): Promise<DelegationGrant> {
     return this.gb.delegate({
       from: params.fromSubject,
@@ -1607,6 +2146,74 @@ export class GrantboundKernel {
       purpose: params.purpose,
       expiresInMs: params.ttlMs ?? 5 * 60_000,
       maxDepth: 0,
+      context: params.context,
+    });
+  }
+
+  async discoverBotCapabilities(params: {
+    bot: BotProfile;
+    actor: WorkforceUser;
+    channelId: string;
+    initiatorKind: InitiatorKind;
+    externalInputGuardrail?: boolean;
+  }) {
+    return this.gb.discover({
+      subject: this.botSubject(params.bot, params.actor),
+      context: {
+        orgId: params.bot.orgId,
+        channel: params.channelId,
+        botId: params.bot.id,
+        actorUserId: params.actor.id,
+        initiatorKind: params.initiatorKind,
+        externalInputGuardrail: Boolean(params.externalInputGuardrail),
+      },
+    });
+  }
+
+  async readGovernedData<T>(params: {
+    actor: WorkforceUser;
+    resourceId: string;
+    channelMemberOrAdmin: boolean;
+    purpose: string;
+    fetchData: () => Promise<T[]> | T[];
+  }): Promise<T[]> {
+    const id = params.resourceId.startsWith('data.') ? params.resourceId : `data.${params.resourceId}`;
+    const dataResource: Resource = {
+      id,
+      type: 'data',
+      version: '1.0',
+      schema: { type: 'object' },
+      sensitivity: 'confidential',
+      description: `Governed Workforce data resource ${id}`,
+      read: async () => params.fetchData(),
+    };
+    this.gb.register(dataResource);
+    const result = await this.gb.read({
+      subject: this.userSubject(params.actor),
+      resource: id,
+      purpose: params.purpose,
+      context: {
+        orgId: params.actor.orgId,
+        sameOrg: true,
+        channelMemberOrAdmin: params.channelMemberOrAdmin,
+      },
+    });
+    return result.items as T[];
+  }
+
+  async reverseReceipt(params: {
+    receiptId: string;
+    actor: WorkforceUser;
+    purpose?: string;
+  }): Promise<Receipt> {
+    const subject = this.userSubject(params.actor);
+    return this.gb.reverse(params.receiptId, {
+      subject,
+      purpose: params.purpose ?? 'checkpoint_revert',
+      context: {
+        orgId: params.actor.orgId,
+        actorUserId: params.actor.id,
+      },
     });
   }
 

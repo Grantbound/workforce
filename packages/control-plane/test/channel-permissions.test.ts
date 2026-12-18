@@ -259,7 +259,16 @@ test('Channel members/coworkers editing, channel permissions enforcement, cowork
       pendingApprovals: unknown[];
     };
     assert.equal(blockedWrite.pendingApprovals.length, 0);
-    assert.match(blockedWrite.botReplies[0]?.content ?? '', /not permitted by this channel's permissions/i);
+    const effectiveAfterCeiling = ctx.engine.resolveEffectiveTurnTools(botA, editedCh as never, 'person');
+    assert.deepEqual(
+      effectiveAfterCeiling.tools.map((t) => t.name),
+      ['workspace_read'],
+      'Channel capability ceiling must hide non-permitted tools from LLM schema projection',
+    );
+    assert.ok(
+      !/workspace_write/i.test(blockedWrite.botReplies[0]?.content ?? ''),
+      'Blocked capability must not be exposed or executed under channel ceiling',
+    );
 
     // 4. Update Coworker Settings (PATCH /bots/:id) & verify Grantbound immediately revokes removed capability
     const updateBotRes = await fetch(`${ctx.api}/bots/${botA.id}`, {

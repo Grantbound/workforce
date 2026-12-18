@@ -51,7 +51,14 @@ test('Sandbox env scrubbing strips all ambient secrets and cloud credentials', (
 });
 
 test('ComputerSupervisor derives unique per-bot HMAC tokens and isolates bot computers', () => {
-  const sup = new ComputerSupervisor({ masterKey: 'cluster-master-key', driver: 'apple-virt-arm64' });
+  const hwSup = new ComputerSupervisor({ masterKey: 'cluster-master-key', driver: 'apple-virt-arm64' });
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+    assert.throws(
+      () => hwSup.ensure({ orgId: 'acme', botId: 'bot_a', scopeKey: 'user_1', egressPolicy: { mode: 'deny_all', allowlistHosts: [] } }),
+      /SANDBOX_DRIVER_UNAVAILABLE/,
+    );
+  }
+  const sup = new ComputerSupervisor({ masterKey: 'cluster-master-key', driver: 'in-process-sim', allowSimulated: true });
   const t1 = deriveComputerToken('cluster-master-key', 'acme', 'bot_a', 'user_1');
   const t2 = deriveComputerToken('cluster-master-key', 'acme', 'bot_b', 'user_1');
   assert.notEqual(t1, t2);
@@ -63,7 +70,7 @@ test('ComputerSupervisor derives unique per-bot HMAC tokens and isolates bot com
 });
 
 test('ComputerSupervisor enforces single-holder Take Control lock and idle auto-suspend', () => {
-  const sup = new ComputerSupervisor({ masterKey: 'k', driver: 'apple-virt-arm64' });
+  const sup = new ComputerSupervisor({ masterKey: 'k', driver: 'in-process-sim', allowSimulated: true });
   sup.ensure({ orgId: 'acme', botId: 'bot_a', scopeKey: 'ch_1', egressPolicy: { mode: 'deny_all', allowlistHosts: [] } });
 
   sup.takeControl('acme', 'bot_a', 'ch_1', 'usr_alice');
@@ -159,7 +166,11 @@ test('Fail-closed startup refuses single-user unauthenticated mode on public URL
 // --- KMS Secret Broker, Connectors & MCP Gateway Security Tests ---
 
 test('KMS Secret Broker fails closed on unauthorized targets and never leaks plaintext in metadata', () => {
-  const vault = new KmsSecretBroker({ provider: 'aws-kms', keyId: 'arn:aws:kms:us-east-1:123:key/abc', masterKey: 'kms-key' });
+  assert.throws(
+    () => new KmsSecretBroker({ provider: 'aws-kms', keyId: 'arn:aws:kms:us-east-1:123:key/abc', masterKey: 'kms-key' }),
+    /KMS_CONFIG_INVALID/,
+  );
+  const vault = new KmsSecretBroker({ provider: 'local-aes256', keyId: 'local-cmek-v1', masterKey: 'kms-key' });
   vault.setSecret('acme', 'SALESFORCE_TOKEN', 'sf-live-secret-999', ['mcp:salesforce']);
 
   const meta = vault.listMetadata('acme');

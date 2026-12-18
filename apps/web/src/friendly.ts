@@ -36,6 +36,18 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     category: 'Team',
     description: 'Create a new user account in this workspace.',
   },
+  workspace_list: {
+    title: 'List workspace files',
+    shortLabel: 'List Files',
+    category: 'Files',
+    description: 'Browse directory listings inside the coworker workspace.',
+  },
+  workspace_grep: {
+    title: 'Search workspace files',
+    shortLabel: 'Search Files',
+    category: 'Files',
+    description: 'Search text or patterns across files inside the coworker workspace.',
+  },
   workspace_read: {
     title: 'Read a workspace file',
     shortLabel: 'Read Files',
@@ -47,6 +59,12 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     shortLabel: 'Write Files',
     category: 'Files',
     description: 'Create or modify a file inside the coworker workspace.',
+  },
+  workspace_edit: {
+    title: 'Edit a section of a file',
+    shortLabel: 'Edit Files',
+    category: 'Files',
+    description: 'Apply a targeted, reversible text patch inside a workspace file.',
   },
   workspace_delete: {
     title: 'Delete a file',

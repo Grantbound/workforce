@@ -1,13 +1,21 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  applyApprovedToolResultToCheckpoint,
+  routerMessagesToChatMessages,
+  runWorkforceBotTurn,
+  type ChatMessage,
+} from '@grantbound/workforce-bot-runtime';
 import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforce-computer-supervisor';
 import { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
 import { EnterpriseIdentityManager, type IdentityProviderRecord } from '@grantbound/workforce-identity';
 import {
   isLoopbackUrl,
   ModelRouter,
+  redactText,
   type BudgetPolicy,
+  type DataSensitivity,
   type EndpointTestResult,
   type ModelEndpoint,
   type ModelProviderKind,
@@ -37,8 +45,10 @@ import {
 import { KillSwitchController, type KillResult } from './kill-switch.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
 import { RoutineScheduler } from './routines.js';
+import { S3WormArchiver, type S3ArchiveResult } from './s3-archiver.js';
 import { BotWorkspaceSandbox } from './sandbox.js';
 import { SiemPushForwarder } from './siem.js';
+import { WorkforceTracer } from './observability.js';
 import { WorkforceStore, type PersistedModelEndpoint, type WorkforceBackupSnapshot } from './store.js';
 import type {
   BotProfile,
@@ -57,6 +67,8 @@ import type {
   WorkforceGroup,
   WorkforceRole,
   WorkforceUser,
+  WorkspaceArchiveRecord,
+  WorkspaceRetentionPolicy,
 } from './types.js';
 
 export const VALID_WORKFORCE_ROLES = new Set<WorkforceRole>([
@@ -77,8 +89,11 @@ export interface WorkforceEngineOptions {
   masterKey?: string;
   scimBearerToken?: string;
   sandboxDriver?: SandboxDriverKind;
+  allowSimulated?: boolean;
+  allowUnsandboxedSubprocess?: boolean;
   modelRouter?: ModelRouter;
   realtime?: RealtimeBus;
+  s3Archiver?: S3WormArchiver;
 }
 
 export interface SendMessageResult {
@@ -112,7 +127,8 @@ function loadOrCreateMasterKey(dataDir: string, explicitKey?: string): string {
 /**
  * Main Grantbound Workforce Engine orchestrating:
  * - @grantbound/core security kernel & Priority-50 external-input guardrails
- * - Embedded SQLite store (16GB Mac mini M4 single-node ready)
+ * - @grantbound/workforce-bot-runtime (powered natively by @grantbound/harness-engine)
+ * - Embedded SQLite store (16GB Mac mini M4 single-node ready) & PostgreSQL multi-replica support
  * - Per-bot isolated ComputerSupervisor + egress proxy & Take Control lock
  * - Enterprise Connectors, KMS/Vault secret broker & OIDC/SAML/SCIM 2.0 Identity
  * - Proactive RoutineScheduler & typed multi-bot handoffs
@@ -121,6 +137,7 @@ function loadOrCreateMasterKey(dataDir: string, explicitKey?: string): string {
  */
 export class WorkforceEngine {
   readonly orgId: string;
+  readonly dataDir: string;
   readonly store: WorkforceStore;
   readonly sandbox: BotWorkspaceSandbox;
   readonly supervisor: ComputerSupervisor;
@@ -133,6 +150,8 @@ export class WorkforceEngine {
   readonly realtime: RealtimeBus;
   readonly routines: RoutineScheduler;
   readonly bridges: MessagingBridgeManager;
+  readonly tracer: WorkforceTracer;
+  readonly s3Archiver?: S3WormArchiver;
   private readonly activeRuns = new Map<string, ActiveRunState>();
   private readonly resolvingApprovals = new Set<string>();
   private readonly tempSandboxDir?: string;
@@ -142,12 +161,54 @@ export class WorkforceEngine {
     return [...this.activeRuns.values()];
   }
 
+  getSiemStats(): { queued: number; delivered: number; failed: number; dlqSize: number } {
+    if (!this.siemForwarder) {
+      return {
+        queued: 0,
+        delivered: 0,
+        failed: 0,
+        dlqSize: this.store.listSiemDlq(this.orgId, undefined, 1000).length,
+      };
+    }
+    return this.siemForwarder.getStats();
+  }
+
+  async replaySiemDlq(): Promise<{ replayed: number; failed: number }> {
+    if (!this.siemForwarder) return { replayed: 0, failed: 0 };
+    return this.siemForwarder.replayDlq();
+  }
+
+  async archiveAuditToS3(actorUserId: string, limit = 5000): Promise<S3ArchiveResult> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canReadOrgAudit(actor) && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('AUDIT_ARCHIVE_DENIED: Requires audit or admin role.');
+    }
+    if (!this.s3Archiver) {
+      throw new Error('S3_ARCHIVER_NOT_CONFIGURED: Set S3_ENDPOINT, S3_BUCKET, and AWS credentials.');
+    }
+    const events = this.store.listAuditEvents(this.orgId, limit);
+    return this.s3Archiver.archiveAuditEvents(this.orgId, events);
+  }
+
   private emitAgUi(event: AgUiEvent): void {
     this.realtime.publish(event.threadId, 'agui_event', { event });
+    try {
+      this.store.appendRunEvent({
+        orgId: this.orgId,
+        channelId: event.threadId,
+        runId: event.runId,
+        eventType: event.type,
+        payload: event,
+      });
+    } catch {
+      // Never fail a live turn if event log append fails on shutdown
+    }
   }
 
   constructor(options: WorkforceEngineOptions) {
     this.orgId = options.orgId ?? 'default';
+    this.dataDir = options.dataDir;
     const isMemory = options.dataDir === ':memory:';
     const wsDbPath = isMemory ? ':memory:' : join(options.dataDir, 'workspace.db');
     const gbDbPath = isMemory ? ':memory:' : join(options.dataDir, 'grantbound.db');
@@ -155,12 +216,17 @@ export class WorkforceEngine {
     if (isMemory) this.tempSandboxDir = sandboxDir;
     const masterKey = loadOrCreateMasterKey(options.dataDir, options.masterKey ?? options.assertionSigningKey);
 
+    this.tracer = new WorkforceTracer();
+    this.s3Archiver = options.s3Archiver ?? S3WormArchiver.fromEnv();
+
     this.store = new WorkforceStore(wsDbPath);
     if (process.env.SIEM_PUSH_URL) {
       this.siemForwarder = new SiemPushForwarder({
         url: process.env.SIEM_PUSH_URL,
+        orgId: this.orgId,
         format: process.env.SIEM_PUSH_FORMAT === 'cef' ? 'cef' : 'ocsf',
         token: process.env.SIEM_PUSH_TOKEN,
+        dlqStore: this.store,
       });
       this.store.onAuditEvent = (ev) => this.siemForwarder?.enqueue(ev);
     }
@@ -200,17 +266,31 @@ export class WorkforceEngine {
 
     const configuredDriver =
       options.sandboxDriver ??
+      (process.env.GRANTBOUND_SANDBOX_RUNTIME_CLASS as SandboxDriverKind | undefined) ??
       (process.env.GRANTBOUND_SANDBOX_DRIVER as SandboxDriverKind | undefined) ??
       'in-process-sim';
     this.supervisor = new ComputerSupervisor({
       masterKey,
       driver: configuredDriver,
+      allowSimulated: options.allowSimulated ?? (process.env.GRANTBOUND_ALLOW_SIMULATED !== 'false'),
+      allowUnsandboxedSubprocess:
+        options.allowUnsandboxedSubprocess ?? (process.env.GRANTBOUND_ALLOW_UNSANDBOXED_SUBPROCESS === 'true'),
     });
     this.connectors = new ConnectorRegistry();
     this.vault = new KmsSecretBroker({ provider: 'local-aes256', keyId: 'workforce-local-cmek-v1', masterKey });
     this.identity = new EnterpriseIdentityManager({
       masterKey,
       scimBearerToken: options.scimBearerToken ?? process.env.GRANTBOUND_SCIM_TOKEN,
+      authorize: (_action, ctx) => {
+        if (typeof ctx.actorUserId === 'string' && ctx.actorUserId) {
+          const u = this.store.getUser(ctx.actorUserId, this.orgId);
+          if (!u || !u.active) return { allowed: false, reason: 'IDP_ADMIN_ONLY' };
+          const dec = this.kernel.authorizeControlPlaneActionSync({ actor: u, resourceId: 'cp.admin.idp' });
+          return { allowed: dec.allowed, reason: dec.allowed ? undefined : 'IDP_ADMIN_ONLY' };
+        }
+        if (ctx.actorIsAdmin === true) return { allowed: true };
+        return { allowed: false, reason: 'IDP_ADMIN_ONLY' };
+      },
     });
 
     const derivedConfirmationKey =
@@ -228,6 +308,20 @@ export class WorkforceEngine {
       supervisor: this.supervisor,
       connectors: this.connectors,
       vault: this.vault,
+      memoryHandlers: {
+        proposeMemory: (input) => {
+          const item = this.proposeMemory({
+            botId: input.botId,
+            scope: input.scope,
+            ownerUserId: input.scope === 'personal' ? input.actorUserId : undefined,
+            channelId: input.channelId,
+            content: input.content,
+            provenanceRunId: input.runId,
+            provenanceSource: 'bot_propose_memory',
+          });
+          return { memoryId: item.id, status: item.status, scope: item.scope };
+        },
+      },
       handoffHandlers: {
         executeHandoff: async (input) => {
           const targetBot =
@@ -364,6 +458,7 @@ export class WorkforceEngine {
       },
       adminHandlers: createWorkforceAdminHandlers(this),
     });
+    this.store.setBotAccessEvaluator((p) => this.kernel.authorizeBotAccessSync(p));
     this.modelRouter = options.modelRouter ?? new ModelRouter();
     this.killSwitch = new KillSwitchController();
     this.realtime = options.realtime ?? new InProcessRealtimeBus();
@@ -372,6 +467,25 @@ export class WorkforceEngine {
 
     this.hydrateRuntimeState();
     this.ensureDefaultGroups();
+  }
+
+  private getVaultDlpSecrets(): Array<{ name: string; value: string }> {
+    const out: Array<{ name: string; value: string }> = [];
+    for (const meta of this.vault.listMetadata(this.orgId)) {
+      if (meta.provider !== 'local-aes256') continue;
+      for (const target of meta.allowTargets) {
+        try {
+          const val = this.vault.resolveSecretForTarget(this.orgId, meta.name, target);
+          if (val && val.length >= 6) {
+            out.push({ name: meta.name, value: val });
+          }
+          break;
+        } catch {
+          // ignore target mismatch
+        }
+      }
+    }
+    return out;
   }
 
   private hydrateRuntimeState(): void {
@@ -406,12 +520,15 @@ export class WorkforceEngine {
       );
     }
 
-    // Re-install Grantbound policies for any persisted bots on boot
+    // Re-install Grantbound policies for any persisted bots & shares on boot
     for (const bot of this.store.listBots(this.orgId)) {
       this.kernel.installBotPolicies(bot);
       if (bot.frozen) {
         void this.killSwitch.killBot(bot.id, (gid) => this.kernel.revokeGrant(gid));
       }
+    }
+    for (const share of this.store.listBotShares(this.orgId)) {
+      this.kernel.installBotSharePolicy(share);
     }
 
     // Hydrate org-wide kill switch freeze state
@@ -1040,8 +1157,11 @@ export class WorkforceEngine {
       throw new Error('BOT_CREATE_DENIED: Read-only roles (Viewer / Auditor) cannot create coworkers.');
     }
     const requestedCaps = input.allowedCapabilities ?? [
+      'workspace_list',
+      'workspace_grep',
       'workspace_read',
       'workspace_write',
+      'workspace_edit',
       'workspace_delete',
       'external_inbox_read',
       'mail_send',
@@ -1052,8 +1172,9 @@ export class WorkforceEngine {
       'bot_handoff',
       'human_ask',
     ];
-    // Prevent non-admin users from minting bots with privileged setup capabilities, specialist identity, wildcard egress, or unbounded budgets
-    if (owner && !ownerIsAdmin) {
+    // Enforce privileged provisioning policy through @grantbound/core (`cp.bot.provision_privileged`)
+    const ownerCanProvisionPrivileged = owner ? this.kernel.canProvisionPrivilegedBot(owner) : false;
+    if (owner && !ownerCanProvisionPrivileged) {
       if (input.kind === 'specialist') {
         throw new Error('SPECIALIST_ADMIN_ONLY: Only workspace admins may provision organization-wide specialist coworkers.');
       }
@@ -1120,8 +1241,8 @@ export class WorkforceEngine {
       throw new Error('BOT_UPDATE_DENIED: Only the coworker owner or an admin can edit this coworker.');
     }
 
-    const actorIsAdmin = this.kernel.isOrgAdmin(actor);
-    if (!actorIsAdmin) {
+    const actorCanProvisionPrivileged = this.kernel.canProvisionPrivilegedBot(actor);
+    if (!actorCanProvisionPrivileged) {
       if (patch.kind === 'specialist' && bot.kind !== 'specialist') {
         throw new Error('SPECIALIST_ADMIN_ONLY: Only workspace admins may promote a coworker to specialist.');
       }
@@ -1279,6 +1400,7 @@ export class WorkforceEngine {
       createdAt: new Date().toISOString(),
     };
     this.store.saveBotShare(share);
+    this.kernel.installBotSharePolicy(share);
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId: bot.id,
@@ -1308,6 +1430,7 @@ export class WorkforceEngine {
       throw new Error('SHARE_REVOKE_DENIED: Only the coworker owner or an admin can revoke access.');
     }
     const deleted = this.store.deleteBotShare(this.orgId, shareId);
+    this.kernel.removeBotSharePolicy(shareId);
     this.store.appendAuditEvent({
       orgId: this.orgId,
       botId: share.botId,
@@ -1657,7 +1780,7 @@ export class WorkforceEngine {
     const effectiveCapIds: string[] = [];
     const tools: RouterToolSpec[] = [];
     for (const capId of this.kernel.expandBotCapabilityIds(bot)) {
-      // Hide Grantbound admin mutation tools outside interactive human turns (also hard-denied at Priority 49)
+      // Hide Grantbound admin mutation tools outside interactive human turns (also hard-denied at Priority 80)
       if (
         initiatorKind !== 'person' &&
         (capId === 'workforce_admin_routine' || capId === 'workforce_admin_high_risk')
@@ -1668,12 +1791,12 @@ export class WorkforceEngine {
       if (res && res.type === 'capability' && 'inputSchema' in res) {
         if (!ceilingSet || ceilingSet.has(capId)) {
           effectiveCapIds.push(capId);
+          tools.push({
+            name: res.id,
+            description: res.description ?? res.id,
+            inputSchema: res.inputSchema as Record<string, unknown>,
+          });
         }
-        tools.push({
-          name: res.id,
-          description: res.description ?? res.id,
-          inputSchema: res.inputSchema as Record<string, unknown>,
-        });
       }
     }
     return { effectiveCapIds, tools };
@@ -1761,6 +1884,9 @@ export class WorkforceEngine {
     credentialKind: CredentialKind;
     budgetPolicy?: Partial<BudgetPolicy>;
     handoffDepth?: number;
+    resumeMessages?: ChatMessage[];
+    resumeProvenance?: string[];
+    sensitivity?: DataSensitivity;
   }): Promise<{ reply?: ChannelMessage; pendingApproval?: PendingApproval; pendingApprovals: PendingApproval[] }> {
     const { channel, bot, actor, initiatorKind, credentialKind } = params;
 
@@ -1851,48 +1977,61 @@ export class WorkforceEngine {
         issuedAt: new Date().toISOString(),
       });
 
-      // Strictly partitioned memory recall (no personal memory bleed in multiplayer group channels)
-      const memories = this.store.recallMemoriesForChannel(channel, actor.id, bot.id);
       const history = this.store.listMessages(channel.id, 30);
+      const lastHumanMsg = [...history].reverse().find((m) => m.authorType === 'human')?.content;
+      // Strictly partitioned + relevance-ranked memory recall (no personal memory bleed in multiplayer group channels)
+      const memories = this.store.recallMemoriesForChannel(channel, actor.id, bot.id, new Date(), lastHumanMsg);
 
-      // Discover authorized capabilities via @grantbound/core (expanding `workforce_manage` bundle
-      // and applying channel capability ceiling + interactive-only admin mutation rule)
       const botSub = this.kernel.botSubject(bot, actor);
       const effectiveTools = this.resolveEffectiveTurnTools(bot, channel, initiatorKind);
-      const tools: RouterToolSpec[] = effectiveTools.tools;
+      const effectiveCapSet = new Set(effectiveTools.effectiveCapIds);
+      const vaultSecrets = this.getVaultDlpSecrets();
+      const redactOutput = (raw: string): string => redactText(raw, vaultSecrets).text;
 
-      const permissionsContext = this.buildRuntimePermissionsContext({
-        bot,
-        actor,
-        channel,
-        initiatorKind,
-        guardrailArmed: assertion.externalInputGuardrail,
-        guardrailTriggerUri: assertion.guardrailTriggerUri,
-        effectiveCapIds: effectiveTools.effectiveCapIds,
-        tools,
-      });
+      // Determine data sensitivity for sovereign BYOM routing
+      const effectiveSensitivity: DataSensitivity =
+        params.sensitivity ??
+        (bot.egressPolicy === 'deny_all' ? 'restricted' : 'confidential');
 
-      const systemParts = [
-        `You are ${bot.name}. ${bot.rolePrompt}`,
-        permissionsContext,
-        memories.length > 0 ? `Approved memories:\n${memories.map((m) => `- [${m.scope}] ${m.content}`).join('\n')}` : '',
-      ].filter(Boolean);
+      let initialChatMessages: ChatMessage[];
+      if (params.resumeMessages && params.resumeMessages.length > 0) {
+        initialChatMessages = params.resumeMessages;
+      } else {
+        const permissionsContext = this.buildRuntimePermissionsContext({
+          bot,
+          actor,
+          channel,
+          initiatorKind,
+          guardrailArmed: assertion.externalInputGuardrail,
+          guardrailTriggerUri: assertion.guardrailTriggerUri,
+          effectiveCapIds: effectiveTools.effectiveCapIds,
+          tools: effectiveTools.tools,
+        });
 
-      const messages: RouterMessage[] = [
-        { role: 'system', content: systemParts.join('\n\n') },
-        ...history.map((m) => ({
-          role: m.authorType === 'human' ? ('user' as const) : ('assistant' as const),
-          content: `[${m.authorName}]: ${m.content}`,
-        })),
-      ];
+        const systemParts = [
+          `You are ${bot.name}. ${bot.rolePrompt}`,
+          permissionsContext,
+          memories.length > 0 ? `Approved memories:\n${memories.map((m) => `- [${m.scope}] ${m.content}`).join('\n')}` : '',
+        ].filter(Boolean);
+
+        const routerMsgs: RouterMessage[] = [
+          { role: 'system', content: systemParts.join('\n\n') },
+          ...history.map((m) => ({
+            role: m.authorType === 'human' ? ('user' as const) : ('assistant' as const),
+            content: `[${m.authorName}]: ${m.content}`,
+          })),
+        ];
+        initialChatMessages = routerMessagesToChatMessages(routerMsgs);
+      }
 
       // Per-(User, Bot) sandbox scope prevents shared personal browser/file leakage across users
       const sandboxScope = channel.kind === 'direct' ? `user_${actor.id}` : `channel_${channel.id}`;
+      const sandboxRoot = this.sandbox.sandboxRoot(bot.id, sandboxScope);
       this.supervisor.ensure({
         orgId: this.orgId,
         botId: bot.id,
         scopeKey: sandboxScope,
-        sandboxDir: this.sandbox.sandboxRoot(bot.id, sandboxScope),
+        sandboxDir: sandboxRoot,
         egressPolicy: {
           mode: bot.egressPolicy,
           allowlistHosts: bot.egressAllowlist ?? [],
@@ -1900,191 +2039,92 @@ export class WorkforceEngine {
       });
 
       const replyId = `msg_${randomUUID()}`;
-      let finalReplyText = '';
       let streamedLive = false;
       const pendingApprovals: PendingApproval[] = [];
       const approvalSummaries: string[] = [];
-      const MAX_AGENT_STEPS = 6;
-      let toolCallsInRun = 0;
+      const deferredCallByRequestId = new Map<string, string>();
+      let haltedUnattendedMessage: string | undefined;
+      let explicitDenyMessage: string | undefined;
+      const channelCapCeiling = channel.permissions?.allowedCapabilities;
+      const isAllowedByChannelCeiling = (capId: string): boolean =>
+        !channelCapCeiling ||
+        channelCapCeiling.length === 0 ||
+        channelCapCeiling.includes(capId) ||
+        (capId.startsWith('workforce_admin_') && channelCapCeiling.includes(WORKFORCE_MANAGE_BUNDLE_ID));
 
-      for (let step = 0; step < MAX_AGENT_STEPS; step++) {
-        if (controller.signal.aborted || this.killSwitch.isFrozen(this.orgId, bot.id)) {
-          finalReplyText = finalReplyText || `Execution stopped: "${bot.name}" was interrupted by the Kill Switch.`;
-          break;
-        }
-
-        const isFinalStep = step === MAX_AGENT_STEPS - 1;
-        const stepLabel = step === 0 ? 'Thinking' : 'Writing response';
-        setRunStep(stepLabel);
-        this.emitAgUi({ ...baseAgUi, type: 'STEP_STARTED', stepName: stepLabel, timestamp: Date.now() });
-
-        const turn = await this.modelRouter.complete({
-          scopeKey: `${this.orgId}:${bot.id}`,
-          messages,
-          tools: isFinalStep ? undefined : tools,
-          sensitivity: 'confidential',
-          preferredEndpointId: bot.modelEndpointId,
-          budgetPolicy: effectiveBudgetPolicy,
-          toolCallsInRun,
-          signal: controller.signal,
-          onTextDelta:
-            isFinalStep || tools.length === 0
-              ? (delta) => {
-                  if (!streamedLive) {
-                    streamedLive = true;
-                    this.emitAgUi({
-                      ...baseAgUi,
-                      type: 'TEXT_MESSAGE_START',
-                      messageId: replyId,
-                      role: 'assistant',
-                      timestamp: Date.now(),
-                    });
-                  }
-                  this.emitAgUi({
-                    ...baseAgUi,
-                    type: 'TEXT_MESSAGE_CONTENT',
-                    messageId: replyId,
-                    delta,
-                    timestamp: Date.now(),
-                  });
-                }
-              : undefined,
-        });
-        this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: stepLabel, timestamp: Date.now() });
-        this.persistBudgetState();
-
-        finalReplyText = turn.text || finalReplyText;
-        if (turn.toolCalls.length === 0) {
-          break;
-        }
-
-        const stepToolResults: Array<{ toolCallId: string; toolName: string; content: string }> = [];
-        let haltedOrAwaitingApproval = false;
-        const batchCalls = turn.toolCalls.slice(0, 5);
-
-        for (const tc of batchCalls) {
-          if (controller.signal.aborted || this.killSwitch.isFrozen(this.orgId, bot.id)) {
-            haltedOrAwaitingApproval = true;
-            break;
-          }
-          toolCallsInRun += 1;
-          const toolCallId = tc.id || `tc_${randomUUID()}`;
-          this.emitAgUi({
-            ...baseAgUi,
-            type: 'TOOL_CALL_START',
-            toolCallId,
-            toolCallName: tc.name,
-            timestamp: Date.now(),
-          });
-          this.emitAgUi({
-            ...baseAgUi,
-            type: 'TOOL_CALL_ARGS',
-            toolCallId,
-            delta: JSON.stringify(tc.arguments ?? {}),
-            timestamp: Date.now(),
-          });
-          this.emitAgUi({
-            ...baseAgUi,
-            type: 'TOOL_CALL_END',
-            toolCallId,
-            timestamp: Date.now(),
-          });
-
-          setRunStep('Checking permissions');
-          this.emitAgUi({ ...baseAgUi, type: 'STEP_STARTED', stepName: 'Checking permissions', timestamp: Date.now() });
-
-          const execContext = this.kernel.buildExecutionContext(assertion, sandboxScope);
-          const capResource = this.kernel.gb.getResource(tc.name);
-
-          // Enforce optional channel-level capability ceiling (attenuation on top of bot policy)
-          const channelCapCeiling = channel.permissions?.allowedCapabilities;
-          const allowedByChannelCeiling =
-            !channelCapCeiling ||
-            channelCapCeiling.length === 0 ||
-            channelCapCeiling.includes(tc.name) ||
-            (tc.name.startsWith('workforce_admin_') && channelCapCeiling.includes(WORKFORCE_MANAGE_BUNDLE_ID));
-          if (!allowedByChannelCeiling) {
-            this.emitAgUi({
-              ...baseAgUi,
-              type: 'CUSTOM',
-              name: 'grantbound.policy_check',
-              value: {
-                capability: tc.name,
-                effect: 'deny',
-                requiresApproval: false,
-                guardrailTriggered: assertion.externalInputGuardrail,
-                reasonCode: 'CHANNEL_CAPABILITY_RESTRICTED',
-              },
-              timestamp: Date.now(),
-            });
-            this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Checking permissions', timestamp: Date.now() });
-            this.emitAgUi({
-              ...baseAgUi,
-              type: 'TOOL_CALL_RESULT',
-              toolCallId,
-              role: 'tool',
-              content: `Blocked by channel permissions in "${channel.name}"`,
-              timestamp: Date.now(),
-            });
-            this.store.appendAuditEvent({
-              orgId: this.orgId,
-              channelId: channel.id,
-              botId: bot.id,
-              actorId: actor.id,
-              initiatorKind,
-              credentialKind,
-              guardrailTriggered: assertion.externalInputGuardrail,
-              capability: tc.name,
-              decision: 'denied',
-              summary: `Blocked "${tc.name}" by channel permissions in "${channel.name}"`,
-            });
-            finalReplyText = `Action "${tc.name}" is not permitted by this channel's permissions (${channel.name}).`;
-            haltedOrAwaitingApproval = true;
-            continue;
-          }
-
-          // For Grantbound self-administration tools, enforce the messaging user's exact Grantbound RBAC
-          // permission BEFORE prepare()/approval queuing (and re-verified again inside the handler on execution).
+      let currentStepLabel = 'Thinking';
+      const loopResult = await runWorkforceBotTurn({
+        grantbound: this.kernel.gb,
+        botSubject: botSub,
+        sandboxRoot,
+        sessionId: runId,
+        modelRouter: this.modelRouter,
+        scopeKey: `${this.orgId}:${bot.id}`,
+        initialMessages: initialChatMessages,
+        channel: channel.id,
+        purpose: `${initiatorKind}_action`,
+        maxTurns: 6,
+        maxToolCallsPerTurn: 5,
+        toolDeferralThreshold: 40,
+        sensitivity: effectiveSensitivity,
+        preferredEndpointId: bot.modelEndpointId,
+        budgetPolicy: effectiveBudgetPolicy,
+        enableDlp: true,
+        extraSecrets: vaultSecrets,
+        initialProvenance: params.resumeProvenance ?? (assertion.externalInputGuardrail ? ['external_input'] : []),
+        extraContext: () => ({
+          ...this.kernel.buildExecutionContext(assertion, sandboxScope),
+          runId,
+        }),
+        filterCapabilities: (cap) => {
           if (
-            this.kernel.adminHandlers &&
-            (tc.name === 'workforce_admin_read' ||
-              tc.name === 'workforce_admin_routine' ||
-              tc.name === 'workforce_admin_high_risk')
+            initiatorKind !== 'person' &&
+            (cap.id === 'workforce_admin_routine' || cap.id === 'workforce_admin_high_risk')
           ) {
-            const tier =
-              tc.name === 'workforce_admin_read'
-                ? 'read'
-                : tc.name === 'workforce_admin_routine'
-                  ? 'routine'
-                  : 'high_risk';
-            const argsObj = (tc.arguments ?? {}) as { action?: string; params?: Record<string, unknown> };
-            const actorCheck = this.kernel.adminHandlers.canActorPerform({
-              actorUserId: actor.id,
-              tier,
-              action: String(argsObj.action ?? ''),
-              params: argsObj.params,
-            });
-            if (!actorCheck.allowed) {
+            return false;
+          }
+          return effectiveCapSet.has(cap.id) && isAllowedByChannelCeiling(cap.id);
+        },
+        forceConfirmation: (call, cap) => {
+          if (!channel.permissions?.requireApprovalForAllWrites) return false;
+          const isMutating =
+            (cap.sideEffects && cap.sideEffects.length > 0) ||
+            call.name.includes('write') ||
+            call.name.includes('edit') ||
+            call.name.includes('delete') ||
+            call.name.includes('send') ||
+            call.name.includes('shell');
+          return isMutating;
+        },
+        signal: controller.signal,
+        onModelTurnCompleted: () => {
+          this.persistBudgetState();
+        },
+        hooks: {
+          preTool: async (call, rawInput) => {
+            if (controller.signal.aborted || this.killSwitch.isFrozen(this.orgId, bot.id)) {
+              return { allow: false, reason: 'RUN_ABORTED' };
+            }
+            if (!isAllowedByChannelCeiling(call.name)) {
               this.emitAgUi({
                 ...baseAgUi,
                 type: 'CUSTOM',
                 name: 'grantbound.policy_check',
                 value: {
-                  capability: tc.name,
+                  capability: call.name,
                   effect: 'deny',
                   requiresApproval: false,
                   guardrailTriggered: assertion.externalInputGuardrail,
-                  reasonCode: actorCheck.reason,
+                  reasonCode: 'CHANNEL_CAPABILITY_RESTRICTED',
                 },
                 timestamp: Date.now(),
               });
-              this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Checking permissions', timestamp: Date.now() });
               this.emitAgUi({
                 ...baseAgUi,
                 type: 'TOOL_CALL_RESULT',
-                toolCallId,
+                toolCallId: call.id,
                 role: 'tool',
-                content: `Denied: your account lacks permission for "${String(argsObj.action ?? tc.name)}" (${actorCheck.reason})`,
+                content: `Blocked by channel permissions in "${channel.name}"`,
                 timestamp: Date.now(),
               });
               this.store.appendAuditEvent({
@@ -2095,107 +2135,164 @@ export class WorkforceEngine {
                 initiatorKind,
                 credentialKind,
                 guardrailTriggered: assertion.externalInputGuardrail,
-                capability: `${tc.name}:${String(argsObj.action ?? '')}`,
+                capability: call.name,
                 decision: 'denied',
-                summary: `Denied bot self-admin action "${String(argsObj.action ?? '')}" because messaging user lacks permission (${actorCheck.reason})`,
+                summary: redactOutput(`Blocked "${call.name}" by channel permissions in "${channel.name}"`),
               });
-              finalReplyText = `I cannot perform "${String(argsObj.action ?? tc.name)}" because your account does not have permission (${actorCheck.reason}).`;
-              haltedOrAwaitingApproval = true;
-              continue;
+              explicitDenyMessage = `Action "${call.name}" is not permitted by this channel's permissions (${channel.name}).`;
+              controller.abort();
+              return { allow: false, reason: 'CHANNEL_CAPABILITY_RESTRICTED' };
             }
-          }
 
-          const decision = await this.kernel.gb.authorize({
-            subject: botSub,
-            operation: 'execute',
-            resource: { id: tc.name },
-            proposedInput: tc.arguments,
-            purpose: `${initiatorKind}_action`,
-            context: execContext,
-          });
-
-          if (decision.effect === 'deny') {
+            if (
+              this.kernel.adminHandlers &&
+              (call.name === 'workforce_admin_read' ||
+                call.name === 'workforce_admin_routine' ||
+                call.name === 'workforce_admin_high_risk')
+            ) {
+              const tier =
+                call.name === 'workforce_admin_read'
+                  ? 'read'
+                  : call.name === 'workforce_admin_routine'
+                    ? 'routine'
+                    : 'high_risk';
+              const argsObj = ((rawInput && typeof rawInput === 'object' ? rawInput : {}) as {
+                action?: string;
+                params?: Record<string, unknown>;
+              });
+              const actorCheck = this.kernel.adminHandlers.canActorPerform({
+                actorUserId: actor.id,
+                tier,
+                action: String(argsObj.action ?? ''),
+                params: argsObj.params,
+              });
+              if (!actorCheck.allowed) {
+                this.emitAgUi({
+                  ...baseAgUi,
+                  type: 'CUSTOM',
+                  name: 'grantbound.policy_check',
+                  value: {
+                    capability: call.name,
+                    effect: 'deny',
+                    requiresApproval: false,
+                    guardrailTriggered: assertion.externalInputGuardrail,
+                    reasonCode: actorCheck.reason,
+                  },
+                  timestamp: Date.now(),
+                });
+                this.emitAgUi({
+                  ...baseAgUi,
+                  type: 'TOOL_CALL_RESULT',
+                  toolCallId: call.id,
+                  role: 'tool',
+                  content: `Denied: your account lacks permission for "${String(argsObj.action ?? call.name)}" (${actorCheck.reason})`,
+                  timestamp: Date.now(),
+                });
+                this.store.appendAuditEvent({
+                  orgId: this.orgId,
+                  channelId: channel.id,
+                  botId: bot.id,
+                  actorId: actor.id,
+                  initiatorKind,
+                  credentialKind,
+                  guardrailTriggered: assertion.externalInputGuardrail,
+                  capability: `${call.name}:${String(argsObj.action ?? '')}`,
+                  decision: 'denied',
+                  summary: redactOutput(
+                    `Denied bot self-admin action "${String(argsObj.action ?? '')}" because messaging user lacks permission (${actorCheck.reason})`,
+                  ),
+                });
+                explicitDenyMessage = `I cannot perform "${String(argsObj.action ?? call.name)}" because your account does not have permission (${actorCheck.reason}).`;
+                controller.abort();
+                return { allow: false, reason: actorCheck.reason };
+              }
+            }
+            return { allow: true };
+          },
+        },
+        callbacks: {
+          onTurnStart: (turn) => {
+            currentStepLabel = turn === 1 ? 'Thinking' : 'Writing response';
+            setRunStep(currentStepLabel);
+            this.emitAgUi({ ...baseAgUi, type: 'STEP_STARTED', stepName: currentStepLabel, timestamp: Date.now() });
+          },
+          onTurnEnd: () => {
+            this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: currentStepLabel, timestamp: Date.now() });
+          },
+          onTextDelta: (delta) => {
+            const safeDelta = redactOutput(delta);
+            if (!streamedLive) {
+              streamedLive = true;
+              this.emitAgUi({
+                ...baseAgUi,
+                type: 'TEXT_MESSAGE_START',
+                messageId: replyId,
+                role: 'assistant',
+                timestamp: Date.now(),
+              });
+            }
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TEXT_MESSAGE_CONTENT',
+              messageId: replyId,
+              delta: safeDelta,
+              timestamp: Date.now(),
+            });
+          },
+          onToolStart: (call) => {
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_START',
+              toolCallId: call.id,
+              toolCallName: call.name,
+              timestamp: Date.now(),
+            });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_ARGS',
+              toolCallId: call.id,
+              delta: redactOutput(call.arguments),
+              timestamp: Date.now(),
+            });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_END',
+              toolCallId: call.id,
+              timestamp: Date.now(),
+            });
+            setRunStep('Checking permissions');
+            this.emitAgUi({ ...baseAgUi, type: 'STEP_STARTED', stepName: 'Checking permissions', timestamp: Date.now() });
+          },
+          onPolicyChecked: (call, info) => {
             this.emitAgUi({
               ...baseAgUi,
               type: 'CUSTOM',
               name: 'grantbound.policy_check',
               value: {
-                capability: tc.name,
-                effect: 'deny',
-                requiresApproval: false,
+                capability: call.name,
+                effect: info.effect,
+                requiresApproval: info.requiresApproval,
                 guardrailTriggered: assertion.externalInputGuardrail,
-                reasonCode: decision.reasonCode,
+                ...(info.reasonCode ? { reasonCode: info.reasonCode } : {}),
               },
               timestamp: Date.now(),
             });
             this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Checking permissions', timestamp: Date.now() });
-            this.emitAgUi({
-              ...baseAgUi,
-              type: 'TOOL_CALL_RESULT',
-              toolCallId,
-              role: 'tool',
-              content: `Denied by policy (${decision.reasonCode})`,
-              timestamp: Date.now(),
-            });
-            this.store.appendAuditEvent({
-              orgId: this.orgId,
-              channelId: channel.id,
-              botId: bot.id,
-              actorId: actor.id,
-              initiatorKind,
-              credentialKind,
-              guardrailTriggered: assertion.externalInputGuardrail,
-              capability: tc.name,
-              decision: 'denied',
-              summary: `Denied by Grantbound policy (${decision.reasonCode})`,
-            });
-            finalReplyText = `Action "${tc.name}" was denied by Grantbound policy (${decision.reasonCode}).`;
-            haltedOrAwaitingApproval = true;
-            continue;
-          }
+            if (info.effect === 'allow' && !info.requiresApproval) {
+              setRunStep(`Running ${call.name.replace(/_/g, ' ')}`);
+              this.emitAgUi({
+                ...baseAgUi,
+                type: 'STEP_STARTED',
+                stepName: `Running ${call.name.replace(/_/g, ' ')}`,
+                timestamp: Date.now(),
+              });
+            }
+          },
+          onApprovalRequired: async (req) => {
+            const capName = req.capability.id;
+            const args = (req.input && typeof req.input === 'object' ? req.input : {}) as Record<string, unknown>;
+            const toolCallId = req.toolCallId ?? req.requestId;
 
-          const prepared = await this.kernel.gb.prepare({
-            subject: botSub,
-            capability: tc.name,
-            input: tc.arguments,
-            purpose: `${initiatorKind}_action`,
-            context: execContext,
-          });
-
-          const capConfirmation =
-            capResource && 'confirmation' in capResource ? String(capResource.confirmation) : 'none';
-          const capSideEffects =
-            capResource && 'sideEffects' in capResource && Array.isArray(capResource.sideEffects)
-              ? (capResource.sideEffects as string[])
-              : [];
-          const isMutatingAction =
-            capSideEffects.length > 0 ||
-            tc.name.includes('write') ||
-            tc.name.includes('delete') ||
-            tc.name.includes('send') ||
-            tc.name.includes('shell');
-          const needsConfirmation =
-            capConfirmation !== 'none' ||
-            (Boolean(channel.permissions?.requireApprovalForAllWrites) && isMutatingAction) ||
-            prepared.obligations.some((o) => o.type === 'require_confirmation' || o.type === 'human_review');
-
-          this.emitAgUi({
-            ...baseAgUi,
-            type: 'CUSTOM',
-            name: 'grantbound.policy_check',
-            value: {
-              capability: tc.name,
-              effect: 'allow',
-              requiresApproval: needsConfirmation,
-              guardrailTriggered: assertion.externalInputGuardrail,
-            },
-            timestamp: Date.now(),
-          });
-          this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: 'Checking permissions', timestamp: Date.now() });
-
-          if (needsConfirmation) {
-            haltedOrAwaitingApproval = true;
-            // If unattended routine/webhook/handoff + external-input guardrail armed -> halt & quarantine
             if (initiatorKind !== 'person' && assertion.externalInputGuardrail) {
               this.store.appendAuditEvent({
                 orgId: this.orgId,
@@ -2205,7 +2302,7 @@ export class WorkforceEngine {
                 initiatorKind,
                 credentialKind,
                 guardrailTriggered: true,
-                capability: tc.name,
+                capability: capName,
                 decision: 'denied',
                 summary: `Unattended ${initiatorKind} halted by Priority-50 External-Input Guardrail`,
               });
@@ -2217,56 +2314,120 @@ export class WorkforceEngine {
                 content: 'Halted unattended task due to external-input safety guardrail',
                 timestamp: Date.now(),
               });
-              finalReplyText = `Halted unattended ${initiatorKind}: Priority-50 External-Input Guardrail blocked "${tc.name}".`;
-            } else {
-              const reqId = prepared.request.requestId ?? `req_${randomUUID()}`;
-              const actionToken = this.kernel.mintActionToken(actor.id, reqId, prepared.inputHash);
-              const friendlyCap =
-                tc.name === 'workforce_create_bot'
-                  ? `Create coworker "${String(tc.arguments.name ?? 'New Coworker')}"`
-                  : tc.name === 'workforce_create_channel'
-                    ? `Create channel "${String(tc.arguments.name ?? 'New Channel')}"`
-                    : tc.name === 'workforce_create_routine'
-                      ? `Create automation "${String(tc.arguments.name ?? 'New Automation')}"`
-                      : tc.name === 'workforce_register_mcp'
-                        ? `Connect app "${String(tc.arguments.name ?? tc.arguments.id ?? 'MCP Server')}"`
-                        : tc.name === 'workforce_add_user'
-                          ? `Add team member "${String(tc.arguments.displayName ?? tc.arguments.email ?? 'User')}"`
-                          : tc.name === 'mail_send'
-                            ? 'Send an email'
-                            : tc.name === 'connector_invoke'
-                              ? `Update connected app (${String(tc.arguments.connectorId ?? 'app')})`
-                              : tc.name === 'computer_shell'
-                                ? 'Run a terminal command'
-                                : tc.name === 'workspace_delete'
-                                  ? 'Delete a file'
-                                  : tc.name === 'workspace_write'
-                                    ? 'Save a file'
-                                    : tc.name === 'bot_handoff'
-                                      ? `Hand off task to ${String(tc.arguments.toBotId ?? 'coworker')}`
-                                      : tc.name;
-              const approval: PendingApproval = {
-                requestId: reqId,
-                orgId: this.orgId,
-                channelId: channel.id,
-                runId,
-                botId: bot.id,
-                actorUserId: actor.id,
-                approverGroup:
-                  channel.permissions?.approverGroupId ?? (channel.kind !== 'direct' ? 'approvers' : undefined),
-                capability: tc.name,
-                input: tc.arguments,
-                inputHash: prepared.inputHash,
-                actionToken,
-                reason: assertion.externalInputGuardrail
-                  ? 'External content entered this conversation, so your approval is required before taking this action.'
-                  : 'Please review the details below and approve before this change is applied.',
-                guardrailTriggered: assertion.externalInputGuardrail,
-                status: 'pending',
-                createdAt: new Date().toISOString(),
+              haltedUnattendedMessage = `Halted unattended ${initiatorKind}: Priority-50 External-Input Guardrail blocked "${capName}".`;
+              return {
+                approved: false,
+                deferred: true,
+                reason: 'PRIORITY_50_UNATTENDED_HALT',
+                observation: haltedUnattendedMessage,
               };
-              pendingApprovals.push(approval);
-              this.store.savePendingApproval(approval);
+            }
+
+            const actionToken = this.kernel.mintActionToken(actor.id, req.requestId, req.inputHash);
+            const friendlyCap =
+              capName === 'workforce_create_bot'
+                ? `Create coworker "${String(args.name ?? 'New Coworker')}"`
+                : capName === 'workforce_create_channel'
+                  ? `Create channel "${String(args.name ?? 'New Channel')}"`
+                  : capName === 'workforce_create_routine'
+                    ? `Create automation "${String(args.name ?? 'New Automation')}"`
+                    : capName === 'workforce_register_mcp'
+                      ? `Connect app "${String(args.name ?? args.id ?? 'MCP Server')}"`
+                      : capName === 'workforce_add_user'
+                        ? `Add team member "${String(args.displayName ?? args.email ?? 'User')}"`
+                        : capName === 'mail_send'
+                          ? 'Send an email'
+                          : capName === 'connector_invoke'
+                            ? `Update connected app (${String(args.connectorId ?? 'app')})`
+                            : capName === 'computer_shell'
+                              ? 'Run a terminal command'
+                              : capName === 'workspace_delete'
+                                ? 'Delete a file'
+                                : capName === 'workspace_write'
+                                  ? 'Save a file'
+                                  : capName === 'workspace_edit'
+                                    ? 'Edit a file'
+                                    : capName === 'bot_handoff'
+                                      ? `Hand off task to ${String(args.toBotId ?? 'coworker')}`
+                                      : capName;
+
+            const approval: PendingApproval = {
+              requestId: req.requestId,
+              orgId: this.orgId,
+              channelId: channel.id,
+              runId,
+              botId: bot.id,
+              actorUserId: actor.id,
+              approverGroup:
+                channel.permissions?.approverGroupId ?? (channel.kind !== 'direct' ? 'approvers' : undefined),
+              capability: capName,
+              input: args,
+              inputHash: req.inputHash,
+              actionToken,
+              reason: assertion.externalInputGuardrail
+                ? 'External content entered this conversation, so your approval is required before taking this action.'
+                : 'Please review the details below and approve before this change is applied.',
+              guardrailTriggered: assertion.externalInputGuardrail,
+              status: 'pending',
+              createdAt: new Date().toISOString(),
+            };
+            pendingApprovals.push(approval);
+            deferredCallByRequestId.set(req.requestId, toolCallId);
+            this.store.savePendingApproval(approval);
+            this.store.appendAuditEvent({
+              orgId: this.orgId,
+              channelId: channel.id,
+              botId: bot.id,
+              actorId: actor.id,
+              initiatorKind,
+              credentialKind,
+              guardrailTriggered: assertion.externalInputGuardrail,
+              capability: capName,
+              decision: 'pending_approval',
+              summary: redactOutput(`${friendlyCap} — waiting for approval`),
+            });
+            const publicApproval = { ...approval, actionToken: '' };
+            this.realtime.publish(channel.id, 'approval_required', { approval: publicApproval });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'CUSTOM',
+              name: 'grantbound.approval_required',
+              value: { approval: publicApproval },
+              timestamp: Date.now(),
+            });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_RESULT',
+              toolCallId,
+              role: 'tool',
+              content: `Waiting for approval: ${friendlyCap}`,
+              timestamp: Date.now(),
+            });
+            approvalSummaries.push(`- ${friendlyCap}`);
+            return {
+              approved: false,
+              deferred: true,
+              observation: `Waiting for approval: ${friendlyCap}`,
+            };
+          },
+          onToolEnd: (call, receipt, observation) => {
+            const safeObs = redactOutput(observation);
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'STEP_FINISHED',
+              stepName: `Running ${call.name.replace(/_/g, ' ')}`,
+              timestamp: Date.now(),
+            });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'TOOL_CALL_RESULT',
+              toolCallId: call.id,
+              role: 'tool',
+              content: safeObs,
+              timestamp: Date.now(),
+            });
+
+            if (receipt.status === 'denied') {
               this.store.appendAuditEvent({
                 orgId: this.orgId,
                 channelId: channel.id,
@@ -2275,71 +2436,32 @@ export class WorkforceEngine {
                 initiatorKind,
                 credentialKind,
                 guardrailTriggered: assertion.externalInputGuardrail,
-                capability: tc.name,
-                decision: 'pending_approval',
-                summary: `${friendlyCap} — waiting for approval`,
+                capability: call.name,
+                decision: 'denied',
+                receiptId: receipt.id,
+                summary: redactOutput(`Denied by Grantbound policy (${receipt.decision.reasonCode})`),
               });
-              // Publish approval notification WITHOUT exposing raw actionToken to unintended channel subscribers.
-              const publicApproval = { ...approval, actionToken: '' };
-              this.realtime.publish(channel.id, 'approval_required', { approval: publicApproval });
-              this.emitAgUi({
-                ...baseAgUi,
-                type: 'CUSTOM',
-                name: 'grantbound.approval_required',
-                value: { approval: publicApproval },
-                timestamp: Date.now(),
-              });
-              this.emitAgUi({
-                ...baseAgUi,
-                type: 'TOOL_CALL_RESULT',
-                toolCallId,
-                role: 'tool',
-                content: `Waiting for approval: ${friendlyCap}`,
-                timestamp: Date.now(),
-              });
-              approvalSummaries.push(`- ${friendlyCap}`);
+              explicitDenyMessage = `Action "${call.name}" was denied by Grantbound policy (${receipt.decision.reasonCode}).`;
+              return;
             }
-          } else {
-            // Safe to execute directly through Grantbound
-            setRunStep(`Running ${tc.name.replace(/_/g, ' ')}`);
-            this.emitAgUi({
-              ...baseAgUi,
-              type: 'STEP_STARTED',
-              stepName: `Running ${tc.name.replace(/_/g, ' ')}`,
-              timestamp: Date.now(),
-            });
-            const receipt = await this.kernel.gb.execute({
-              ...prepared.request,
-              signal: controller.signal,
-            });
-            this.emitAgUi({
-              ...baseAgUi,
-              type: 'STEP_FINISHED',
-              stepName: `Running ${tc.name.replace(/_/g, ' ')}`,
-              timestamp: Date.now(),
-            });
-            const serializedResult = JSON.stringify(receipt.resultSummary ?? {});
-            this.emitAgUi({
-              ...baseAgUi,
-              type: 'TOOL_CALL_RESULT',
-              toolCallId,
-              role: 'tool',
-              content: serializedResult,
-              timestamp: Date.now(),
-            });
 
-            // Check if reading untrusted external content -> arm Priority-50 External-Input Guardrail (persisted!)
-            const capMeta = this.kernel.gb.getResource(tc.name)?.metadata;
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = JSON.parse(call.arguments) as Record<string, unknown>;
+            } catch {
+              // ignore
+            }
+            const capMeta = this.kernel.gb.getResource(call.name)?.metadata;
             const isUntrustedConnectorRead =
-              tc.name === 'connector_invoke' &&
-              this.isExternalReadConnectorTool(String(tc.arguments.connectorId ?? ''), String(tc.arguments.toolName ?? ''));
+              call.name === 'connector_invoke' &&
+              this.isExternalReadConnectorTool(String(parsedArgs.connectorId ?? ''), String(parsedArgs.toolName ?? ''));
             if (capMeta?.trust === 'untrusted' || isUntrustedConnectorRead) {
               const triggerUri =
-                tc.name === 'computer_navigate'
-                  ? String(tc.arguments.url ?? 'external://browser')
-                  : tc.name === 'connector_invoke'
-                    ? `connector://${String(tc.arguments.connectorId ?? 'unknown')}/${String(tc.arguments.toolName ?? 'unknown')}`
-                    : `external://${tc.name}/${String(tc.arguments.messageId ?? 'unknown')}`;
+                call.name === 'computer_navigate'
+                  ? String(parsedArgs.url ?? 'external://browser')
+                  : call.name === 'connector_invoke'
+                    ? `connector://${String(parsedArgs.connectorId ?? 'unknown')}/${String(parsedArgs.toolName ?? 'unknown')}`
+                    : `external://${call.name}/${String(parsedArgs.messageId ?? 'unknown')}`;
               this.armChannelGuardrail(channel.id, triggerUri);
               assertion = this.kernel.signRunAssertion({
                 ...assertion,
@@ -2362,44 +2484,50 @@ export class WorkforceEngine {
               initiatorKind,
               credentialKind,
               guardrailTriggered: assertion.externalInputGuardrail,
-              capability: tc.name,
+              capability: call.name,
               decision: 'allowed',
               receiptId: receipt.id,
               checkpointId,
-              summary: `Executed ${tc.name} (receipt ${receipt.id})`,
+              summary: redactOutput(`Executed ${call.name} (receipt ${receipt.id})`),
             });
 
-            if (tc.name.startsWith('computer_')) {
+            if (call.name.startsWith('computer_')) {
               this.realtime.publish(channel.id, 'computer_updated', { botId: bot.id, scopeKey: sandboxScope });
             }
+          },
+        },
+      });
 
-            stepToolResults.push({ toolCallId, toolName: tc.name, content: serializedResult });
-          }
-        }
-
-        if (approvalSummaries.length > 0) {
-          const summaryBlock = `**Ready for your approval below:**\n${approvalSummaries.join('\n')}`;
-          finalReplyText = turn.text ? `${turn.text}\n\n${summaryBlock}` : summaryBlock;
-        }
-
-        if (haltedOrAwaitingApproval || stepToolResults.length === 0) {
-          break;
-        }
-
-        // Append assistant tool-call turn + all tool results for the next multi-step reasoning pass
-        messages.push({
-          role: 'assistant',
-          content: turn.text ?? '',
-          toolCalls: batchCalls,
-        });
-        for (const tr of stepToolResults) {
-          messages.push({
-            role: 'tool',
-            toolName: tr.toolName,
-            toolCallId: tr.toolCallId,
-            content: tr.content,
+      // Persist run checkpoints for deferred approvals so resolveApproval() can resume multi-turn reasoning cleanly
+      if (pendingApprovals.length > 0 && loopResult.messages) {
+        for (const ap of pendingApprovals) {
+          const toolCallId = deferredCallByRequestId.get(ap.requestId) ?? ap.requestId;
+          this.store.saveRunCheckpoint({
+            requestId: ap.requestId,
+            runId,
+            orgId: this.orgId,
+            channelId: channel.id,
+            botId: bot.id,
+            actorUserId: actor.id,
+            toolCallId,
+            messages: loopResult.messages,
+            provenance: loopResult.provenance ?? [],
+            initiatorKind,
+            credentialKind,
           });
         }
+      }
+
+      let finalReplyText = redactOutput(loopResult.text || '');
+      if (explicitDenyMessage) {
+        finalReplyText = explicitDenyMessage;
+      } else if (controller.signal.aborted || this.killSwitch.isFrozen(this.orgId, bot.id)) {
+        finalReplyText = finalReplyText || `Execution stopped: "${bot.name}" was interrupted by the Kill Switch.`;
+      } else if (haltedUnattendedMessage) {
+        finalReplyText = haltedUnattendedMessage;
+      } else if (approvalSummaries.length > 0) {
+        const summaryBlock = `**Ready for your approval below:**\n${approvalSummaries.join('\n')}`;
+        finalReplyText = finalReplyText ? `${finalReplyText}\n\n${summaryBlock}` : summaryBlock;
       }
 
       setRunStep('Writing response');
@@ -2469,46 +2597,8 @@ export class WorkforceEngine {
   }
 
   explainCanUserApprove(user: WorkforceUser, ap: PendingApproval): { allowed: boolean; reason: string } {
-    if (!user.active || user.orgId !== ap.orgId) return { allowed: false, reason: 'USER_INACTIVE_OR_WRONG_ORG' };
-    const isPrivilegedApprover = this.kernel.isSecurityAdmin(user);
-    if (!isPrivilegedApprover && !this.kernel.canWriteWorkspace(user)) {
-      return { allowed: false, reason: 'READ_ONLY_ROLE_CANNOT_APPROVE' };
-    }
     const approvalChannel = this.store.getChannel(ap.channelId, this.orgId);
-    const channelApprovalPolicy = approvalChannel?.permissions?.approvalPolicy;
-    const isChannelMember = Boolean(approvalChannel?.memberUserIds.includes(user.id));
-
-    if (channelApprovalPolicy === 'admins_only') {
-      return isPrivilegedApprover
-        ? { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' }
-        : { allowed: false, reason: 'CHANNEL_ADMINS_ONLY' };
-    }
-    if (channelApprovalPolicy === 'actor_only') {
-      return user.id === ap.actorUserId
-        ? { allowed: true, reason: 'REQUESTING_ACTOR' }
-        : { allowed: false, reason: 'CHANNEL_ACTOR_ONLY' };
-    }
-    if (channelApprovalPolicy === 'group_only') {
-      const targetGroup = approvalChannel?.permissions?.approverGroupId ?? ap.approverGroup ?? 'approvers';
-      if (isPrivilegedApprover) return { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' };
-      if (isChannelMember && user.groups.includes(targetGroup)) {
-        return { allowed: true, reason: `APPROVER_GROUP:${targetGroup}` };
-      }
-      return { allowed: false, reason: `REQUIRES_GROUP:${targetGroup}` };
-    }
-    if (user.id === ap.actorUserId) {
-      return { allowed: true, reason: 'REQUESTING_ACTOR' };
-    }
-    if (isPrivilegedApprover) {
-      return { allowed: true, reason: 'ADMIN_OR_SECURITY_ADMIN' };
-    }
-    if (approvalChannel?.kind === 'group_multi_bot' && isChannelMember) {
-      return { allowed: true, reason: 'CHANNEL_MEMBER' };
-    }
-    if (ap.approverGroup && isChannelMember && user.groups.includes(ap.approverGroup)) {
-      return { allowed: true, reason: `APPROVER_GROUP:${ap.approverGroup}` };
-    }
-    return { allowed: false, reason: 'NOT_AUTHORIZED_APPROVER' };
+    return this.kernel.authorizeApprovalSync({ user, approval: ap, channel: approvalChannel });
   }
 
   canUserApprove(user: WorkforceUser, ap: PendingApproval): boolean {
@@ -2528,14 +2618,15 @@ export class WorkforceEngine {
     };
   }
 
-  // --- Approval Resolution (HMAC-SHA256 + Strictly Approver-Bound actionToken + Sync Race Lock) ---
+  // --- Approval Resolution (HMAC-SHA256 + Strictly Approver-Bound actionToken + Sync Race Lock + Run Resumption) ---
   async resolveApproval(input: {
     requestId: string;
     approverUserId: string;
     decision: 'approve' | 'deny';
     actionToken: string;
     inputHash: string;
-  }): Promise<{ status: 'approved' | 'denied'; receiptId?: string; result?: unknown }> {
+    resumeRun?: boolean;
+  }): Promise<{ status: 'approved' | 'denied'; receiptId?: string; result?: unknown; resumedReply?: ChannelMessage }> {
     // Synchronous in-flight mutex prevents concurrent double-approval TOCTOU race conditions
     if (this.resolvingApprovals.has(input.requestId)) {
       throw new Error(`APPROVAL_IN_PROGRESS: Approval ${input.requestId} is already being resolved.`);
@@ -2570,6 +2661,16 @@ export class WorkforceEngine {
         ap.resolvedByUserId = approver.id;
         ap.resolvedAt = new Date().toISOString();
         this.store.savePendingApproval(ap);
+        const deniedCp = this.store.getRunCheckpointByRequestId(ap.requestId, this.orgId);
+        if (deniedCp) {
+          const updatedMsgs = applyApprovedToolResultToCheckpoint(
+            deniedCp.messages as ChatMessage[],
+            deniedCp.toolCallId,
+            JSON.stringify({ denied: true, reason: `Denied by ${approver.displayName}` }),
+          );
+          this.store.updateRunCheckpointMessagesForRun(this.orgId, ap.runId, updatedMsgs);
+          this.store.deleteRunCheckpoint(ap.requestId, this.orgId);
+        }
         this.store.appendAuditEvent({
           orgId: this.orgId,
           channelId: ap.channelId,
@@ -2591,7 +2692,7 @@ export class WorkforceEngine {
       const requester = this.store.getUser(ap.actorUserId, this.orgId);
       if (!bot || !channel || !requester) throw new Error('APPROVAL_CONTEXT_MISSING');
 
-      // Re-verify live Kill Switch, requester bot access, and channel capability ceiling before execution!
+      // Re-verify live Kill Switch, requester bot access, and channel capability ceiling (with bundle expansion) before execution!
       if (bot.frozen || this.killSwitch.isFrozen(this.orgId, bot.id)) {
         throw new Error(`BOT_FROZEN: Coworker "${bot.name}" or workspace is currently frozen by the Kill Switch.`);
       }
@@ -2599,8 +2700,18 @@ export class WorkforceEngine {
         throw new Error(`BOT_ACCESS_REVOKED: Requester "${requester.id}" no longer has access to coworker "${bot.name}".`);
       }
       const channelCapCeiling = channel.permissions?.allowedCapabilities;
-      if (channelCapCeiling && channelCapCeiling.length > 0 && !channelCapCeiling.includes(ap.capability)) {
-        throw new Error(`CHANNEL_CAPABILITY_RESTRICTED: "${ap.capability}" is no longer permitted in "${channel.name}".`);
+      if (channelCapCeiling && channelCapCeiling.length > 0) {
+        const expandedCeiling = new Set<string>();
+        for (const c of channelCapCeiling) {
+          if (c === WORKFORCE_MANAGE_BUNDLE_ID) {
+            for (const adminCap of WORKFORCE_ADMIN_CAPABILITY_IDS) expandedCeiling.add(adminCap);
+          } else {
+            expandedCeiling.add(c);
+          }
+        }
+        if (!expandedCeiling.has(ap.capability)) {
+          throw new Error(`CHANNEL_CAPABILITY_RESTRICTED: "${ap.capability}" is no longer permitted in "${channel.name}".`);
+        }
       }
 
       const sandboxScope = channel.kind === 'direct' ? `user_${requester.id}` : `channel_${channel.id}`;
@@ -2618,6 +2729,7 @@ export class WorkforceEngine {
         channel: channel.id,
         botId: bot.id,
         actorUserId: requester.id,
+        initiatorKind: 'person' as const,
         sandboxScope,
         externalInputGuardrail: liveGuardrail,
       };
@@ -2631,6 +2743,7 @@ export class WorkforceEngine {
         context: execContext,
       });
       const receipt = await this.kernel.gb.execute({
+        requestId: freshPrepared.request.requestId,
         subject: this.kernel.botSubject(bot, requester),
         capability: ap.capability,
         input: ap.input,
@@ -2647,15 +2760,24 @@ export class WorkforceEngine {
         throw new Error(`EXECUTION_DENIED: ${receipt.decision.reasonCode}`);
       }
 
-      // If approved connector_invoke reads external data, arm Priority-50 guardrail on the channel
-      if (
+      // If approved action reads external/untrusted data, arm Priority-50 guardrail on the channel
+      const capMeta = this.kernel.gb.getResource(ap.capability)?.metadata;
+      const isUntrustedConnectorRead =
         ap.capability === 'connector_invoke' &&
-        this.isExternalReadConnectorTool(String(ap.input.connectorId ?? ''), String(ap.input.toolName ?? ''))
+        this.isExternalReadConnectorTool(String(ap.input.connectorId ?? ''), String(ap.input.toolName ?? ''));
+      if (
+        capMeta?.trust === 'untrusted' ||
+        ap.capability === 'computer_navigate' ||
+        ap.capability === 'external_inbox_read' ||
+        isUntrustedConnectorRead
       ) {
-        this.armChannelGuardrail(
-          channel.id,
-          `connector://${String(ap.input.connectorId ?? 'unknown')}/${String(ap.input.toolName ?? 'unknown')}`,
-        );
+        const triggerUri =
+          ap.capability === 'computer_navigate'
+            ? String(ap.input.url ?? 'external://browser')
+            : ap.capability === 'connector_invoke'
+              ? `connector://${String(ap.input.connectorId ?? 'unknown')}/${String(ap.input.toolName ?? 'unknown')}`
+              : `external://${ap.capability}/${String(ap.input.messageId ?? 'unknown')}`;
+        this.armChannelGuardrail(channel.id, triggerUri);
       }
 
       ap.status = 'approved';
@@ -2691,7 +2813,33 @@ export class WorkforceEngine {
       if (ap.capability.startsWith('computer_')) {
         this.realtime.publish(ap.channelId, 'computer_updated', { botId: bot.id, scopeKey: sandboxScope });
       }
-      return { status: 'approved', receiptId: receipt.id, result: receipt.resultSummary };
+
+      // Propagate approved result into sibling checkpoints and resume when all sibling approvals are resolved
+      let resumedReply: ChannelMessage | undefined;
+      const runCp = this.store.getRunCheckpointByRequestId(ap.requestId, this.orgId);
+      if (runCp) {
+        const updatedMsgs = applyApprovedToolResultToCheckpoint(
+          runCp.messages as ChatMessage[],
+          runCp.toolCallId,
+          JSON.stringify(receipt.resultSummary ?? { ok: true }),
+        );
+        this.store.updateRunCheckpointMessagesForRun(this.orgId, ap.runId, updatedMsgs);
+        this.store.deleteRunCheckpoint(ap.requestId, this.orgId);
+        if (input.resumeRun === true && this.store.countPendingApprovalsForRun(this.orgId, ap.runId) === 0) {
+          const resumed = await this.executeBotTurn({
+            channel,
+            bot,
+            actor: requester,
+            initiatorKind: 'person',
+            credentialKind: 'local_session',
+            resumeMessages: updatedMsgs,
+            resumeProvenance: runCp.provenance,
+          });
+          resumedReply = resumed.reply;
+        }
+      }
+
+      return { status: 'approved', receiptId: receipt.id, result: receipt.resultSummary, ...(resumedReply ? { resumedReply } : {}) };
     } finally {
       this.resolvingApprovals.delete(input.requestId);
     }
@@ -2859,6 +3007,55 @@ export class WorkforceEngine {
     mem.updatedAt = new Date().toISOString();
     this.store.saveMemory(mem);
     return mem;
+  }
+
+  deleteMemory(memoryId: string, actorUserId: string): boolean {
+    const mem = this.store.getMemory(memoryId, this.orgId);
+    if (!mem) return false;
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isOwner =
+      (mem.scope === 'personal' && mem.ownerUserId === actor.id) ||
+      (mem.scope === 'channel' &&
+        Boolean(mem.channelId && this.store.getChannel(mem.channelId, this.orgId)?.createdByUserId === actor.id));
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.memory_review',
+      isResourceOwner: isOwner,
+    });
+    if (!authz.allowed && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('MEMORY_DELETE_DENIED: Not authorized to delete this memory item.');
+    }
+    const deleted = this.store.deleteMemory(this.orgId, memoryId);
+    if (deleted) {
+      this.store.appendAuditEvent({
+        orgId: this.orgId,
+        channelId: mem.channelId,
+        botId: mem.botId,
+        actorId: actor.id,
+        initiatorKind: 'person',
+        credentialKind: 'local_session',
+        guardrailTriggered: false,
+        capability: 'memory.delete',
+        decision: 'allowed',
+        summary: `Deleted ${mem.scope} memory ${memoryId}`,
+      });
+    }
+    return deleted;
+  }
+
+  async reverseReceipt(receiptId: string, actorUserId: string) {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.checkpoint_revert',
+      isResourceOwner: true,
+    });
+    if (!authz.allowed && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('RECEIPT_REVERSE_DENIED: Actor is not authorized to reverse receipts.');
+    }
+    return this.kernel.reverseReceipt({ receiptId, actor });
   }
 
   // --- Hard Out-of-Band Kill Switch (Bot & Org) ---
@@ -3033,31 +3230,109 @@ export class WorkforceEngine {
   }
 
   // --- Encrypted Backup & Portable `.gb-bot.yaml` ---
-  createEncryptedBackup(masterKey: string): EncryptedBackupEnvelope {
+  private buildPortableBackupSnapshot(): WorkforceBackupSnapshot & {
+    grantboundDbBase64?: string;
+    portableVaultSecrets?: Array<{ name: string; allowTargets: string[]; plaintextValue: string }>;
+  } {
     const snap = this.store.exportSnapshot(this.orgId);
-    return encryptBackupPayload(snap, masterKey);
+    let grantboundDbBase64: string | undefined;
+    if (this.dataDir !== ':memory:') {
+      const gbDbPath = join(this.dataDir, 'grantbound.db');
+      if (existsSync(gbDbPath)) {
+        try {
+          grantboundDbBase64 = readFileSync(gbDbPath).toString('base64');
+        } catch {
+          // Best-effort inclusion of Grantbound kernel SQLite snapshot
+        }
+      }
+    }
+
+    const portableVaultSecrets: Array<{ name: string; allowTargets: string[]; plaintextValue: string }> = [];
+    for (const sec of snap.vaultSecrets ?? []) {
+      const target = sec.allowTargets[0];
+      if (!target) continue;
+      const probeTarget = target.endsWith(':*') ? `${target.slice(0, -1)}backup` : target;
+      try {
+        const plaintextValue = this.vault.resolveSecretForTarget(this.orgId, sec.name, probeTarget);
+        portableVaultSecrets.push({
+          name: sec.name,
+          allowTargets: [...sec.allowTargets],
+          plaintextValue,
+        });
+      } catch {
+        // Remote KMS-wrapped secrets or non-local keys remain in their KMS envelope
+      }
+    }
+
+    return {
+      ...snap,
+      ...(grantboundDbBase64 ? { grantboundDbBase64 } : {}),
+      ...(portableVaultSecrets.length > 0 ? { portableVaultSecrets } : {}),
+    };
+  }
+
+  private applyRestoredBackupSnapshot(
+    snap: WorkforceBackupSnapshot & {
+      grantboundDbBase64?: string;
+      portableVaultSecrets?: Array<{ name: string; allowTargets: string[]; plaintextValue: string }>;
+    },
+  ): { restoredBots: number; restoredChannels: number; rewrappedSecrets: number } {
+    this.store.importSnapshot(snap);
+    let rewrappedSecrets = 0;
+    if (Array.isArray(snap.portableVaultSecrets) && snap.portableVaultSecrets.length > 0) {
+      for (const s of snap.portableVaultSecrets) {
+        try {
+          this.vault.setSecret(this.orgId, s.name, s.plaintextValue, s.allowTargets);
+          const rewrapped = this.vault.getSecretRecord(this.orgId, s.name);
+          if (rewrapped) {
+            this.store.saveVaultSecret(rewrapped);
+            rewrappedSecrets += 1;
+          }
+        } catch {
+          // Remote KMS mode: keep existing envelope until async re-wrap
+        }
+      }
+    }
+    this.hydrateRuntimeState();
+    return {
+      restoredBots: snap.bots.length,
+      restoredChannels: snap.channels.length,
+      rewrappedSecrets,
+    };
+  }
+
+  createEncryptedBackup(masterKey: string): EncryptedBackupEnvelope {
+    return encryptBackupPayload(this.buildPortableBackupSnapshot(), masterKey);
   }
 
   async createEncryptedBackupAsync(masterKey: string): Promise<EncryptedBackupEnvelope> {
-    const snap = this.store.exportSnapshot(this.orgId);
-    return encryptBackupPayloadAsync(snap, masterKey);
+    return encryptBackupPayloadAsync(this.buildPortableBackupSnapshot(), masterKey);
   }
 
-  restoreEncryptedBackup(envelope: EncryptedBackupEnvelope, masterKey: string): { restoredBots: number; restoredChannels: number } {
-    const snap = decryptBackupPayload<WorkforceBackupSnapshot>(envelope, masterKey);
-    this.store.importSnapshot(snap);
-    this.hydrateRuntimeState();
-    return { restoredBots: snap.bots.length, restoredChannels: snap.channels.length };
+  restoreEncryptedBackup(
+    envelope: EncryptedBackupEnvelope,
+    masterKey: string,
+  ): { restoredBots: number; restoredChannels: number; rewrappedSecrets: number } {
+    const snap = decryptBackupPayload<
+      WorkforceBackupSnapshot & {
+        grantboundDbBase64?: string;
+        portableVaultSecrets?: Array<{ name: string; allowTargets: string[]; plaintextValue: string }>;
+      }
+    >(envelope, masterKey);
+    return this.applyRestoredBackupSnapshot(snap);
   }
 
   async restoreEncryptedBackupAsync(
     envelope: EncryptedBackupEnvelope,
     masterKey: string,
-  ): Promise<{ restoredBots: number; restoredChannels: number }> {
-    const snap = await decryptBackupPayloadAsync<WorkforceBackupSnapshot>(envelope, masterKey);
-    this.store.importSnapshot(snap);
-    this.hydrateRuntimeState();
-    return { restoredBots: snap.bots.length, restoredChannels: snap.channels.length };
+  ): Promise<{ restoredBots: number; restoredChannels: number; rewrappedSecrets: number }> {
+    const snap = await decryptBackupPayloadAsync<
+      WorkforceBackupSnapshot & {
+        grantboundDbBase64?: string;
+        portableVaultSecrets?: Array<{ name: string; allowTargets: string[]; plaintextValue: string }>;
+      }
+    >(envelope, masterKey);
+    return this.applyRestoredBackupSnapshot(snap);
   }
 
   exportBotYaml(botId: string): string {
@@ -3081,6 +3356,385 @@ export class WorkforceEngine {
       dailyBudgetUsd: bundle.spec.dailyBudgetUsd,
       dailyBudgetTokens: bundle.spec.dailyBudgetTokens,
     });
+  }
+
+  // --- Workspace File Upload & Lifecycle Cleanup / Searchable Archives (Default: 30 days) ---
+  getWorkspaceRetentionPolicy(): WorkspaceRetentionPolicy {
+    const saved = this.store.getKvState<Partial<WorkspaceRetentionPolicy>>(this.orgId, 'workspace_retention');
+    return {
+      enabled: saved?.enabled !== false,
+      inactiveDaysBeforeArchive:
+        typeof saved?.inactiveDaysBeforeArchive === 'number' &&
+        Number.isFinite(saved.inactiveDaysBeforeArchive) &&
+        saved.inactiveDaysBeforeArchive >= 1
+          ? Math.min(3650, Math.round(saved.inactiveDaysBeforeArchive))
+          : 30,
+      cleanupIntervalHours:
+        typeof saved?.cleanupIntervalHours === 'number' &&
+        Number.isFinite(saved.cleanupIntervalHours) &&
+        saved.cleanupIntervalHours >= 1
+          ? Math.min(720, Math.round(saved.cleanupIntervalHours))
+          : 24,
+      lastCleanupAt: saved?.lastCleanupAt,
+      lastArchivedCount: saved?.lastArchivedCount,
+      updatedAt: saved?.updatedAt,
+    };
+  }
+
+  updateWorkspaceRetentionPolicy(
+    actorUserId: string,
+    patch: Partial<Pick<WorkspaceRetentionPolicy, 'enabled' | 'inactiveDaysBeforeArchive' | 'cleanupIntervalHours'>>,
+  ): WorkspaceRetentionPolicy {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.isOrgAdmin(actor) && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('RETENTION_ADMIN_ONLY: Updating workspace retention policy requires Admin or Security Admin role.');
+    }
+    const current = this.getWorkspaceRetentionPolicy();
+    const nextDays =
+      patch.inactiveDaysBeforeArchive !== undefined
+        ? Math.round(Number(patch.inactiveDaysBeforeArchive))
+        : current.inactiveDaysBeforeArchive;
+    const nextHours =
+      patch.cleanupIntervalHours !== undefined
+        ? Math.round(Number(patch.cleanupIntervalHours))
+        : current.cleanupIntervalHours;
+    if (!Number.isFinite(nextDays) || nextDays < 1 || nextDays > 3650) {
+      throw new Error('VALIDATION_ERROR: inactiveDaysBeforeArchive must be between 1 and 3650 days.');
+    }
+    if (!Number.isFinite(nextHours) || nextHours < 1 || nextHours > 720) {
+      throw new Error('VALIDATION_ERROR: cleanupIntervalHours must be between 1 and 720 hours.');
+    }
+    const updated: WorkspaceRetentionPolicy = {
+      ...current,
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
+      inactiveDaysBeforeArchive: nextDays,
+      cleanupIntervalHours: nextHours,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.saveKvState(this.orgId, 'workspace_retention', updated);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'workspace.retention_updated',
+      decision: 'allowed',
+      summary: `Updated workspace retention policy: ${updated.enabled ? `archive after ${updated.inactiveDaysBeforeArchive}d (sweep every ${updated.cleanupIntervalHours}h)` : 'disabled'}`,
+    });
+    return updated;
+  }
+
+  private assertCanAccessWorkspaceScope(actor: WorkforceUser, botId: string, scopeKey: string, requireWrite = false): void {
+    if (requireWrite && !this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot modify coworker workspaces.');
+    }
+    if (this.kernel.isSecurityAdmin(actor)) return;
+    const bot = this.store.getBot(botId, this.orgId);
+    if (bot && !this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_ACCESS_DENIED: You do not have access to coworker "${botId}".`);
+    }
+    if (scopeKey === `user_${actor.id}`) return;
+    if (scopeKey.startsWith('channel_')) {
+      const ch = this.store.getChannel(scopeKey.slice('channel_'.length), this.orgId);
+      if (ch && ch.memberUserIds.includes(actor.id)) return;
+    }
+    throw new Error(`WORKSPACE_SCOPE_DENIED: You do not have access to workspace scope "${scopeKey}".`);
+  }
+
+  uploadWorkspaceFile(input: {
+    botId: string;
+    scopeKey: string;
+    path: string;
+    content: string;
+    actorUserId: string;
+  }): { path: string; checkpointId: string; botId: string; scopeKey: string } {
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
+    const bot = this.store.getBot(input.botId, this.orgId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${input.botId}`);
+    this.assertCanAccessWorkspaceScope(actor, bot.id, input.scopeKey, true);
+
+    const written = this.sandbox.writeFile(bot.id, input.scopeKey, input.path, input.content);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: bot.id,
+      channelId: input.scopeKey.startsWith('channel_') ? input.scopeKey.slice('channel_'.length) : undefined,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'workspace.upload',
+      decision: 'allowed',
+      checkpointId: written.checkpointId,
+      summary: `Uploaded "${written.path}" to workspace ${bot.name} (${input.scopeKey})`,
+    });
+    return { ...written, botId: bot.id, scopeKey: input.scopeKey };
+  }
+
+  listActiveWorkspaces(actorUserId?: string): Array<{
+    botId: string;
+    botName: string;
+    scopeKey: string;
+    fileCount: number;
+    totalBytes: number;
+    lastActivityAt: string;
+  }> {
+    const actor = actorUserId ? this.store.getUser(actorUserId, this.orgId) : undefined;
+    const isSec = !actor || this.kernel.isSecurityAdmin(actor) || this.kernel.canReadOrgAudit(actor);
+    const visibleChIds = actor
+      ? new Set(this.store.listChannelsForUser(this.orgId, actor.id).map((c) => c.id))
+      : undefined;
+    const botsById = new Map(this.store.listBots(this.orgId).map((b) => [b.id, b]));
+    const sharesByBot = this.store.listBotSharesByBotMap(this.orgId);
+
+    return this.sandbox
+      .listActiveWorkspaces()
+      .filter((w) => {
+        if (isSec || !actor) return true;
+        const bot = botsById.get(w.botId);
+        if (!bot || !this.store.canUserAccessBot(actor, bot, sharesByBot.get(bot.id) ?? [])) return false;
+        if (w.scopeKey === `user_${actor.id}`) return true;
+        if (w.scopeKey.startsWith('channel_')) {
+          return Boolean(visibleChIds?.has(w.scopeKey.slice('channel_'.length)));
+        }
+        return false;
+      })
+      .map((w) => ({
+        ...w,
+        botName: botsById.get(w.botId)?.name ?? w.botId,
+      }));
+  }
+
+  archiveWorkspace(
+    botId: string,
+    scopeKey: string,
+    actorUserId: string,
+    reason: 'manual' | 'retention_policy' = 'manual',
+  ): WorkspaceArchiveRecord {
+    const isSystemSweep = actorUserId === 'system_retention';
+    if (!isSystemSweep) {
+      const actor = this.store.getUser(actorUserId, this.orgId);
+      if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+      this.assertCanAccessWorkspaceScope(actor, botId, scopeKey, true);
+    }
+
+    // Stop any running computer for this scope before archiving active files
+    this.supervisor.stop(this.orgId, botId, scopeKey);
+
+    const archiveId = `arch_${randomUUID().slice(0, 12)}`;
+    const packed = this.sandbox.archiveWorkspaceToFile(botId, scopeKey, archiveId);
+    const bot = this.store.getBot(botId, this.orgId);
+    const nowIso = new Date().toISOString();
+    const record: WorkspaceArchiveRecord = {
+      id: archiveId,
+      orgId: this.orgId,
+      botId,
+      botName: bot?.name ?? botId,
+      scopeKey,
+      channelId: scopeKey.startsWith('channel_') ? scopeKey.slice('channel_'.length) : undefined,
+      ownerUserId: scopeKey.startsWith('user_') ? scopeKey.slice('user_'.length) : undefined,
+      fileCount: packed.fileCount,
+      totalBytes: packed.totalBytes,
+      compressedBytes: packed.compressedBytes,
+      files: packed.files,
+      archivePath: packed.archivePath,
+      lastActivityAt: packed.lastActivityAt,
+      archivedAt: nowIso,
+      archivedBy: actorUserId,
+      reason,
+    };
+    this.store.saveWorkspaceArchive(record, packed.searchText);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId,
+      channelId: record.channelId,
+      actorId: actorUserId,
+      initiatorKind: isSystemSweep ? 'routine' : 'person',
+      credentialKind: isSystemSweep ? 'system' : 'local_session',
+      guardrailTriggered: false,
+      capability: 'workspace.archived',
+      decision: 'allowed',
+      summary: `Archived workspace ${record.botName} (${scopeKey}) with ${record.fileCount} file(s) (${reason}) -> ${record.id}`,
+    });
+    this.realtime.publish('*', 'workspace_archived', {
+      archiveId: record.id,
+      botId,
+      scopeKey,
+      fileCount: record.fileCount,
+      reason,
+    });
+    return record;
+  }
+
+  runWorkspaceCleanup(options?: {
+    now?: Date;
+    actorUserId?: string;
+    force?: boolean;
+  }): {
+    checked: number;
+    archived: WorkspaceArchiveRecord[];
+    skippedActive: number;
+    policy: WorkspaceRetentionPolicy;
+  } {
+    const actorUserId = options?.actorUserId ?? 'system_retention';
+    if (actorUserId !== 'system_retention') {
+      const actor = this.store.getUser(actorUserId, this.orgId);
+      if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+      if (!this.kernel.isOrgAdmin(actor) && !this.kernel.isSecurityAdmin(actor)) {
+        throw new Error('RETENTION_ADMIN_ONLY: Running org-wide workspace cleanup requires Admin or Security Admin role.');
+      }
+    }
+
+    const policy = this.getWorkspaceRetentionPolicy();
+    const nowMs = (options?.now ?? new Date()).getTime();
+    const cutoffMs = nowMs - policy.inactiveDaysBeforeArchive * 86_400_000;
+    const activeWorkspaces = this.sandbox.listActiveWorkspaces();
+    const archived: WorkspaceArchiveRecord[] = [];
+    let skippedActive = 0;
+
+    if (policy.enabled || options?.force) {
+      const runningRunKeys = new Set(this.listActiveRuns().map((r) => `${r.botId}:${r.channelId}`));
+      for (const ws of activeWorkspaces) {
+        const lastMs = Date.parse(ws.lastActivityAt);
+        const chId = ws.scopeKey.startsWith('channel_') ? ws.scopeKey.slice('channel_'.length) : '';
+        const isRunningNow = Boolean(chId && runningRunKeys.has(`${ws.botId}:${chId}`));
+        if (!isRunningNow && Number.isFinite(lastMs) && lastMs <= cutoffMs) {
+          archived.push(this.archiveWorkspace(ws.botId, ws.scopeKey, actorUserId, 'retention_policy'));
+        } else {
+          skippedActive += 1;
+        }
+      }
+    } else {
+      skippedActive = activeWorkspaces.length;
+    }
+
+    const updatedPolicy: WorkspaceRetentionPolicy = {
+      ...policy,
+      lastCleanupAt: new Date(nowMs).toISOString(),
+      lastArchivedCount: archived.length,
+    };
+    this.store.saveKvState(this.orgId, 'workspace_retention', updatedPolicy);
+    return {
+      checked: activeWorkspaces.length,
+      archived,
+      skippedActive,
+      policy: updatedPolicy,
+    };
+  }
+
+  maybeRunScheduledWorkspaceCleanup(now = new Date()): { ran: boolean; archivedCount: number } {
+    const policy = this.getWorkspaceRetentionPolicy();
+    if (!policy.enabled) return { ran: false, archivedCount: 0 };
+    const intervalMs = policy.cleanupIntervalHours * 3600_000;
+    const lastMs = policy.lastCleanupAt ? Date.parse(policy.lastCleanupAt) : 0;
+    if (lastMs && now.getTime() - lastMs < intervalMs) {
+      return { ran: false, archivedCount: 0 };
+    }
+    const res = this.runWorkspaceCleanup({ now, actorUserId: 'system_retention' });
+    return { ran: true, archivedCount: res.archived.length };
+  }
+
+  searchWorkspaceArchives(
+    actorUserId: string | undefined,
+    filters?: { q?: string; botId?: string; scopeKey?: string; limit?: number },
+  ): WorkspaceArchiveRecord[] {
+    const all = this.store.searchWorkspaceArchives(this.orgId, filters);
+    if (!actorUserId) return all;
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (this.kernel.isSecurityAdmin(actor) || this.kernel.canReadOrgAudit(actor)) return all;
+    const visibleChIds = new Set(this.store.listChannelsForUser(this.orgId, actor.id).map((c) => c.id));
+    const sharesByBot = this.store.listBotSharesByBotMap(this.orgId);
+    const botsById = new Map(this.store.listBots(this.orgId).map((b) => [b.id, b]));
+    return all.filter((arch) => {
+      const bot = botsById.get(arch.botId);
+      if (bot && !this.store.canUserAccessBot(actor, bot, sharesByBot.get(bot.id) ?? [])) return false;
+      if (arch.scopeKey === `user_${actor.id}`) return true;
+      if (arch.channelId && visibleChIds.has(arch.channelId)) return true;
+      return false;
+    });
+  }
+
+  readArchivedWorkspaceFile(
+    archiveId: string,
+    relPath: string,
+    actorUserId: string,
+  ): { archiveId: string; path: string; content: string; sizeBytes: number } {
+    const arch = this.store.getWorkspaceArchive(archiveId, this.orgId);
+    if (!arch) throw new Error(`ARCHIVE_NOT_FOUND: ${archiveId}`);
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.isSecurityAdmin(actor) && !this.kernel.canReadOrgAudit(actor)) {
+      this.assertCanAccessWorkspaceScope(actor, arch.botId, arch.scopeKey, false);
+    }
+    const file = this.sandbox.readArchivedFile(arch.archivePath, relPath);
+    return { archiveId: arch.id, ...file };
+  }
+
+  restoreWorkspaceArchive(
+    archiveId: string,
+    actorUserId: string,
+    options?: { overwrite?: boolean },
+  ): { archive: WorkspaceArchiveRecord; restoredFiles: number; skippedFiles: number } {
+    const arch = this.store.getWorkspaceArchive(archiveId, this.orgId);
+    if (!arch) throw new Error(`ARCHIVE_NOT_FOUND: ${archiveId}`);
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    this.assertCanAccessWorkspaceScope(actor, arch.botId, arch.scopeKey, true);
+
+    const restored = this.sandbox.restoreArchiveFromFile(arch.archivePath, arch.botId, arch.scopeKey, {
+      overwrite: options?.overwrite !== false,
+    });
+    const restoredAt = new Date().toISOString();
+    this.store.markWorkspaceArchiveRestored(arch.id, this.orgId, restoredAt);
+    const updated = { ...arch, restoredAt };
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: arch.botId,
+      channelId: arch.channelId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'workspace.restored',
+      decision: 'allowed',
+      summary: `Restored workspace archive ${arch.id} (${restored.restoredFiles} file(s) recovered to ${arch.botName} / ${arch.scopeKey})`,
+    });
+    this.realtime.publish('*', 'workspace_restored', {
+      archiveId: arch.id,
+      botId: arch.botId,
+      scopeKey: arch.scopeKey,
+      restoredFiles: restored.restoredFiles,
+    });
+    return { archive: updated, ...restored };
+  }
+
+  deleteWorkspaceArchive(archiveId: string, actorUserId: string): boolean {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.isOrgAdmin(actor) && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('ARCHIVE_DELETE_DENIED: Deleting workspace archives requires Admin or Security Admin role.');
+    }
+    const arch = this.store.getWorkspaceArchive(archiveId, this.orgId);
+    if (!arch) return false;
+    this.sandbox.deleteArchiveFile(arch.archivePath);
+    const deleted = this.store.deleteWorkspaceArchive(arch.id, this.orgId);
+    if (deleted) {
+      this.store.appendAuditEvent({
+        orgId: this.orgId,
+        botId: arch.botId,
+        actorId: actor.id,
+        initiatorKind: 'person',
+        credentialKind: 'local_session',
+        guardrailTriggered: false,
+        capability: 'workspace.archive_deleted',
+        decision: 'allowed',
+        summary: `Permanently deleted workspace archive ${arch.id} (${arch.botName} / ${arch.scopeKey})`,
+      });
+    }
+    return deleted;
   }
 }
 

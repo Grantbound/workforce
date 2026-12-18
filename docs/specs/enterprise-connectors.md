@@ -89,7 +89,7 @@ flowchart LR
 ```
 
 ### Key Router Capabilities
-- **Data-Classification-Aware Routing**: Resources tagged `sensitivity: 'restricted'` in `@grantbound/core` can be hard-pinned to VPC-only (Bedrock/Vertex) or on-prem (vLLM) models, mathematically preventing restricted data from ever leaving the firewall.
+- **Data-Classification-Aware Routing**: Resources tagged `sensitivity: 'restricted'` in `@grantbound/core` can be hard-pinned to VPC-only (Bedrock/Vertex) or on-prem (vLLM, Ollama, MLX, or sovereign loopback `openai-compat`) models, mathematically preventing restricted data from ever leaving the firewall.
 - **Zero-Data-Retention (ZDR) Enforcement**: Admin toggle to block any provider endpoint without a verified ZDR contract/header.
 - **Per-Org / Per-Bot Budgets & Rate Limits**: Hard token and dollar caps per day/month on unattended routines to prevent runaway loops.
 - **Model Tiering**: Assign fast/cheap local models for tool-narrowing and routine classification, and frontier/VPC models for complex reasoning.

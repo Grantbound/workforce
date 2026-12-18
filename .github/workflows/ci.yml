@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workforce-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Typecheck, Build, Test & Deploy Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Typecheck all workspaces
+        run: npm run check
+
+      - name: Build all workspaces and Web UI
+        run: npm run build
+
+      - name: Run all package test suites
+        run: npm test
+
+      - name: Validate air-gap bundle script syntax
+        run: bash -n deploy/airgap/build-bundle.sh
+
+      - name: Lint and template Helm chart
+        run: |
+          if command -v helm >/dev/null 2>&1; then
+            helm lint deploy/helm/grantbound-workforce
+            helm template grantbound-workforce deploy/helm/grantbound-workforce > /dev/null
+          else
+            echo "helm CLI not installed on runner; skipping helm lint"
+          fi
+
+  postgres-schema:
+    name: PostgreSQL 16 + pgvector Schema Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: grantbound_workforce
+          POSTGRES_USER: grantbound
+          POSTGRES_PASSWORD: ci_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U grantbound -d grantbound_workforce"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Build control-plane package
+        run: npm run build
+
+      - name: Ensure psql client is available
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+
+      - name: Load WORKFORCE_POSTGRES_SCHEMA and verify idempotency
+        env:
+          DATABASE_URL: postgres://grantbound:ci_test_password@127.0.0.1:5432/grantbound_workforce
+        run: |
+          node -e "import('./packages/control-plane/dist/src/postgres-adapter.js').then((m) => { if (!m.WORKFORCE_POSTGRES_SCHEMA) process.exit(1); process.stdout.write(m.WORKFORCE_POSTGRES_SCHEMA); })" > /tmp/workforce_schema.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f /tmp/workforce_schema.sql
+          # Re-run to verify IF NOT EXISTS idempotency
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f /tmp/workforce_schema.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ws_%' ORDER BY table_name;"

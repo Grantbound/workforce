@@ -16,3 +16,5 @@ export * from './mcp.js';
 export * from './bridges.js';
 export * from './auth.js';
 export * from './bot-admin.js';
+export * from './s3-archiver.js';
+export * from './observability.js';

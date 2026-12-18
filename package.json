@@ -17,9 +17,9 @@
     "url": "git+https://github.com/Grantbound/workforce.git"
   },
   "scripts": {
-    "build": "npm run build -w @grantbound/workforce-model-router && npm run build -w @grantbound/workforce-computer-agent && npm run build -w @grantbound/workforce-computer-supervisor && npm run build -w @grantbound/workforce-identity && npm run build -w @grantbound/workforce-connectors && npm run build -w @grantbound/workforce-control-plane && npm run build -w @grantbound/workforce-web",
-    "check": "npm run build -w @grantbound/workforce-model-router && npm run build -w @grantbound/workforce-computer-agent && npm run build -w @grantbound/workforce-computer-supervisor && npm run build -w @grantbound/workforce-identity && npm run build -w @grantbound/workforce-connectors && npm run check -w @grantbound/workforce-control-plane && npm run check -w @grantbound/workforce-web",
-    "test": "npm run test -w @grantbound/workforce-control-plane",
+    "build": "npm run build -w @grantbound/workforce-model-router && npm run build -w @grantbound/workforce-bot-runtime && npm run build -w @grantbound/workforce-computer-agent && npm run build -w @grantbound/workforce-computer-supervisor && npm run build -w @grantbound/workforce-identity && npm run build -w @grantbound/workforce-connectors && npm run build -w @grantbound/workforce-control-plane && npm run build -w @grantbound/workforce-web",
+    "check": "npm run build -w @grantbound/workforce-model-router && npm run build -w @grantbound/workforce-bot-runtime && npm run build -w @grantbound/workforce-computer-agent && npm run build -w @grantbound/workforce-computer-supervisor && npm run build -w @grantbound/workforce-identity && npm run build -w @grantbound/workforce-connectors && npm run check -w @grantbound/workforce-control-plane && npm run check -w @grantbound/workforce-web",
+    "test": "npm run test -w @grantbound/workforce-model-router && npm run test -w @grantbound/workforce-bot-runtime && npm run test -w @grantbound/workforce-computer-agent && npm run test -w @grantbound/workforce-computer-supervisor && npm run test -w @grantbound/workforce-identity && npm run test -w @grantbound/workforce-connectors && npm run test -w @grantbound/workforce-control-plane",
     "start": "node packages/control-plane/dist/src/cli.js serve",
     "start:demo": "node packages/control-plane/dist/src/cli.js serve --demo",
     "update": "git pull origin main && npm install && npm run build",
@@ -27,6 +27,12 @@
     "cli": "node packages/control-plane/dist/src/cli.js",
     "mcp": "node packages/control-plane/dist/src/cli.js mcp serve",
     "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@grantbound/core": "file:./vendor/grantbound-core-0.5.0.tgz"
+  },
+  "overrides": {
+    "@grantbound/core": "$@grantbound/core"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.0"

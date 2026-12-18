@@ -1,4 +1,4 @@
-# Grantbound Workforce — Segmented Multi-Network Docker Compose
+# Grantbound Workforce — Segmented Multi-Network Docker Compose (v0.2.0)
 # Network isolation:
 # - `data` network (internal): PostgreSQL 16 + pgvector + MinIO + Control Plane ONLY (no bot sandboxes)
 # - `control` network (internal): Control Plane <-> Computer Supervisor ONLY
@@ -43,7 +43,7 @@ services:
       - data
 
   control-plane:
-    image: ${GRANTBOUND_IMAGE:-grantbound/workforce-control-plane:0.1.0}
+    image: ${GRANTBOUND_IMAGE:-grantbound/workforce-control-plane:0.2.0}
     build:
       context: ../..
       dockerfile: Dockerfile
@@ -62,11 +62,27 @@ services:
       HOST: "0.0.0.0"
       PORT: "4110"
       GRANTBOUND_DATA_DIR: /data
+      GRANTBOUND_TRUST_PROXY: ${GRANTBOUND_TRUST_PROXY:-false}
       GRANTBOUND_PUBLIC_URL: ${GRANTBOUND_PUBLIC_URL:-http://127.0.0.1:4110}
       GRANTBOUND_MASTER_KEY: ${GRANTBOUND_MASTER_KEY:?set GRANTBOUND_MASTER_KEY}
       GRANTBOUND_SCIM_TOKEN: ${GRANTBOUND_SCIM_TOKEN:-}
+      GRANTBOUND_SETUP_TOKEN: ${GRANTBOUND_SETUP_TOKEN:-}
+      GRANTBOUND_SANDBOX_RUNTIME_CLASS: ${GRANTBOUND_SANDBOX_RUNTIME_CLASS:-gvisor-docker}
+      GRANTBOUND_ALLOW_SIMULATED: ${GRANTBOUND_ALLOW_SIMULATED:-false}
+      GRANTBOUND_KMS_PROVIDER: ${GRANTBOUND_KMS_PROVIDER:-local-aes-gcm}
+      GRANTBOUND_KMS_KEY_ID: ${GRANTBOUND_KMS_KEY_ID:-}
+      VAULT_ADDR: ${VAULT_ADDR:-}
+      VAULT_TOKEN: ${VAULT_TOKEN:-}
+      GRANTBOUND_BYOM_ENDPOINT: ${GRANTBOUND_BYOM_ENDPOINT:-}
+      GRANTBOUND_BYOM_MODEL: ${GRANTBOUND_BYOM_MODEL:-}
+      GRANTBOUND_ZDR_REQUIRED: ${GRANTBOUND_ZDR_REQUIRED:-true}
       DATABASE_URL: postgres://grantbound:${POSTGRES_PASSWORD}@postgres:5432/grantbound_workforce
-      S3_ENDPOINT: http://minio:9000
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_BUCKET: ${S3_BUCKET:-grantbound-audit-worm}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_OBJECT_LOCK_MODE: ${S3_OBJECT_LOCK_MODE:-COMPLIANCE}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      GRANTBOUND_METRICS_ENABLED: ${GRANTBOUND_METRICS_ENABLED:-true}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

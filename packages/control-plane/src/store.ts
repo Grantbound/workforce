@@ -6,6 +6,7 @@ import type { SecretRecord } from '@grantbound/workforce-connectors';
 import type { ModelProviderKind } from '@grantbound/workforce-model-router';
 import type {
   AuditEvent,
+  ArchivedWorkspaceFile,
   BotProfile,
   BotShare,
   Channel,
@@ -24,6 +25,7 @@ import type {
   UserSessionInfo,
   WorkforceGroup,
   WorkforceUser,
+  WorkspaceArchiveRecord,
 } from './types.js';
 
 export interface PersistedRoutineRecord {
@@ -110,6 +112,22 @@ export class WorkforceStore {
       PRAGMA cache_size = -64000;
     `);
     this.migrate();
+  }
+
+  private botAccessEvaluator?: (params: {
+    user: WorkforceUser;
+    bot: BotProfile;
+    shares: readonly BotShare[];
+  }) => { allowed: boolean; reason: string };
+
+  setBotAccessEvaluator(
+    evaluator: (params: {
+      user: WorkforceUser;
+      bot: BotProfile;
+      shares: readonly BotShare[];
+    }) => { allowed: boolean; reason: string },
+  ): void {
+    this.botAccessEvaluator = evaluator;
   }
 
   private stmt(sql: string): StatementSync {
@@ -374,6 +392,62 @@ export class WorkforceStore {
         PRIMARY KEY (org_id, namespace)
       );
 
+      CREATE TABLE IF NOT EXISTS ws_run_checkpoints (
+        request_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        org_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        actor_user_id TEXT NOT NULL,
+        tool_call_id TEXT NOT NULL,
+        messages_json TEXT NOT NULL,
+        provenance_json TEXT NOT NULL DEFAULT '[]',
+        initiator_kind TEXT NOT NULL DEFAULT 'person',
+        credential_kind TEXT NOT NULL DEFAULT 'local_session',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_run_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        org_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_siem_dlq (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        next_retry_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ws_workspace_archives (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        bot_name TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        channel_id TEXT,
+        owner_user_id TEXT,
+        file_count INTEGER NOT NULL DEFAULT 0,
+        total_bytes INTEGER NOT NULL DEFAULT 0,
+        compressed_bytes INTEGER NOT NULL DEFAULT 0,
+        files_json TEXT NOT NULL DEFAULT '[]',
+        search_text TEXT NOT NULL DEFAULT '',
+        archive_path TEXT NOT NULL,
+        last_activity_at TEXT NOT NULL,
+        archived_at TEXT NOT NULL,
+        archived_by TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT 'retention_policy',
+        restored_at TEXT
+      );
+
       -- Secondary indexes for high-performance multi-user & audit queries
       CREATE INDEX IF NOT EXISTS idx_ws_users_org_email ON ws_users (org_id, lower(email));
       CREATE INDEX IF NOT EXISTS idx_ws_groups_org_slug ON ws_groups (org_id, slug);
@@ -388,6 +462,12 @@ export class WorkforceStore {
       CREATE INDEX IF NOT EXISTS idx_ws_memories_org_scope ON ws_memories (org_id, scope, status);
       CREATE INDEX IF NOT EXISTS idx_ws_memories_bot ON ws_memories (org_id, bot_id);
       CREATE INDEX IF NOT EXISTS idx_ws_checkpoints_org_created ON ws_checkpoints (org_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_run_checkpoints_run ON ws_run_checkpoints (org_id, run_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_run_events_channel_seq ON ws_run_events (org_id, channel_id, seq ASC);
+      CREATE INDEX IF NOT EXISTS idx_ws_run_events_run ON ws_run_events (org_id, run_id, seq ASC);
+      CREATE INDEX IF NOT EXISTS idx_ws_siem_dlq_retry ON ws_siem_dlq (org_id, next_retry_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_archived ON ws_workspace_archives (org_id, archived_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_bot ON ws_workspace_archives (org_id, bot_id);
       CREATE INDEX IF NOT EXISTS idx_ws_audit_org_seq ON ws_audit_events (org_id, seq DESC);
       CREATE INDEX IF NOT EXISTS idx_ws_audit_org_actor ON ws_audit_events (org_id, actor_id, seq DESC);
       CREATE INDEX IF NOT EXISTS idx_ws_audit_org_bot ON ws_audit_events (org_id, bot_id, seq DESC);
@@ -781,6 +861,10 @@ export class WorkforceStore {
   ): { allowed: boolean; reason: string } {
     if (user.orgId !== bot.orgId) return { allowed: false, reason: 'ORG_MISMATCH' };
     if (!user.active) return { allowed: false, reason: 'USER_INACTIVE' };
+    const shares = preloadedShares ?? this.listBotShares(bot.orgId, bot.id);
+    if (this.botAccessEvaluator) {
+      return this.botAccessEvaluator({ user, bot, shares });
+    }
     if (bot.ownerUserId === user.id) return { allowed: true, reason: 'OWNER' };
     if (user.roles.includes('owner') || user.roles.includes('admin')) {
       return { allowed: true, reason: 'ORG_ADMIN' };
@@ -788,7 +872,6 @@ export class WorkforceStore {
     if (user.roles.includes('security_admin')) {
       return { allowed: true, reason: 'SECURITY_ADMIN' };
     }
-    const shares = preloadedShares ?? this.listBotShares(bot.orgId, bot.id);
     for (const s of shares) {
       if (s.targetType === 'org' && s.targetId === user.orgId) {
         return { allowed: true, reason: 'SHARED_WITH_ORG' };
@@ -1070,15 +1153,27 @@ export class WorkforceStore {
     return rows.map((r) => this.mapMemory(r));
   }
 
+  deleteMemory(orgId: string, id: string): boolean {
+    const res = this.stmt('DELETE FROM ws_memories WHERE org_id = ? AND id = ?').run(orgId, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
   /**
-   * Enforces multiplayer memory partitioning + review status + TTL expiration:
+   * Enforces multiplayer memory partitioning + review status + TTL expiration + optional relevance ranking:
    * - Only `approved` memories that have not expired are recalled.
    * - In multiplayer group channels (`kind !== 'direct'`), `personal` memories are NEVER recalled.
    * - In direct 1:1 channels, only the active user's own `personal` memories (plus `org`) are recalled.
+   * - When `queryText` is provided, ranks matching memories by lexical BM25-like overlap + recency.
    */
-  recallMemoriesForChannel(channel: Channel, actorUserId: string, botId: string, now = new Date()): MemoryItem[] {
+  recallMemoriesForChannel(
+    channel: Channel,
+    actorUserId: string,
+    botId: string,
+    now = new Date(),
+    queryText?: string,
+  ): MemoryItem[] {
     const nowMs = now.getTime();
-    return this.listMemories(channel.orgId, { status: 'approved', botId }).filter((m) => {
+    const eligible = this.listMemories(channel.orgId, { status: 'approved', botId }).filter((m) => {
       if (m.expiresAt && new Date(m.expiresAt).getTime() <= nowMs) return false;
       if (m.scope === 'org') return true;
       if (m.scope === 'channel') return m.channelId === channel.id;
@@ -1087,6 +1182,227 @@ export class WorkforceStore {
       }
       return false;
     });
+    if (!queryText || !queryText.trim()) return eligible;
+    const terms = Array.from(
+      new Set(
+        queryText
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((t) => t.length >= 3),
+      ),
+    );
+    if (terms.length === 0) return eligible;
+    return [...eligible].sort((a, b) => {
+      const la = a.content.toLowerCase();
+      const lb = b.content.toLowerCase();
+      let sa = 0;
+      let sb = 0;
+      for (const term of terms) {
+        if (la.includes(term)) sa += 1;
+        if (lb.includes(term)) sb += 1;
+      }
+      if (sb !== sa) return sb - sa;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+  }
+
+  // --- Persisted Run Checkpoints (for Multi-Turn Approval Resumption) ---
+  saveRunCheckpoint(cp: {
+    requestId: string;
+    runId: string;
+    orgId: string;
+    channelId: string;
+    botId: string;
+    actorUserId: string;
+    toolCallId: string;
+    messages: unknown[];
+    provenance?: string[];
+    initiatorKind: string;
+    credentialKind: string;
+    createdAt?: string;
+  }): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_run_checkpoints
+       (request_id, run_id, org_id, channel_id, bot_id, actor_user_id, tool_call_id, messages_json, provenance_json, initiator_kind, credential_kind, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      cp.requestId,
+      cp.runId,
+      cp.orgId,
+      cp.channelId,
+      cp.botId,
+      cp.actorUserId,
+      cp.toolCallId,
+      JSON.stringify(cp.messages),
+      JSON.stringify(cp.provenance ?? []),
+      cp.initiatorKind,
+      cp.credentialKind,
+      cp.createdAt ?? new Date().toISOString(),
+    );
+  }
+
+  getRunCheckpointByRequestId(
+    requestId: string,
+    orgId: string,
+  ):
+    | {
+        requestId: string;
+        runId: string;
+        orgId: string;
+        channelId: string;
+        botId: string;
+        actorUserId: string;
+        toolCallId: string;
+        messages: unknown[];
+        provenance: string[];
+        initiatorKind: string;
+        credentialKind: string;
+        createdAt: string;
+      }
+    | undefined {
+    const r = this.stmt('SELECT * FROM ws_run_checkpoints WHERE request_id = ? AND org_id = ?').get(
+      requestId,
+      orgId,
+    ) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      requestId: String(r.request_id),
+      runId: String(r.run_id),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      botId: String(r.bot_id),
+      actorUserId: String(r.actor_user_id),
+      toolCallId: String(r.tool_call_id),
+      messages: JSON.parse(String(r.messages_json ?? '[]')) as unknown[],
+      provenance: JSON.parse(String(r.provenance_json ?? '[]')) as string[],
+      initiatorKind: String(r.initiator_kind ?? 'person'),
+      credentialKind: String(r.credential_kind ?? 'local_session'),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  updateRunCheckpointMessagesForRun(orgId: string, runId: string, messages: unknown[]): void {
+    this.stmt(
+      'UPDATE ws_run_checkpoints SET messages_json = ? WHERE org_id = ? AND run_id = ?',
+    ).run(JSON.stringify(messages), orgId, runId);
+  }
+
+  deleteRunCheckpoint(requestId: string, orgId: string): void {
+    this.stmt('DELETE FROM ws_run_checkpoints WHERE request_id = ? AND org_id = ?').run(requestId, orgId);
+  }
+
+  countPendingApprovalsForRun(orgId: string, runId: string): number {
+    const r = this.stmt(
+      "SELECT COUNT(*) AS cnt FROM ws_pending_approvals WHERE org_id = ? AND run_id = ? AND status = 'pending'",
+    ).get(orgId, runId) as { cnt?: number } | undefined;
+    return Number(r?.cnt ?? 0);
+  }
+
+  // --- Persisted AG-UI Run Events (Replayable Audit Stream) ---
+  appendRunEvent(event: {
+    orgId: string;
+    channelId: string;
+    runId: string;
+    eventType: string;
+    payload: unknown;
+    createdAt?: string;
+  }): number {
+    const info = this.stmt(
+      `INSERT INTO ws_run_events (org_id, channel_id, run_id, event_type, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      event.orgId,
+      event.channelId,
+      event.runId,
+      event.eventType,
+      JSON.stringify(event.payload ?? {}),
+      event.createdAt ?? new Date().toISOString(),
+    );
+    return Number(info.lastInsertRowid ?? 0);
+  }
+
+  listRunEvents(
+    orgId: string,
+    filter: { channelId?: string; runId?: string; afterSeq?: number; limit?: number },
+  ): Array<{ seq: number; orgId: string; channelId: string; runId: string; eventType: string; payload: unknown; createdAt: string }> {
+    const clauses = ['org_id = ?'];
+    const params: Array<string | number> = [orgId];
+    if (filter.channelId) {
+      clauses.push('channel_id = ?');
+      params.push(filter.channelId);
+    }
+    if (filter.runId) {
+      clauses.push('run_id = ?');
+      params.push(filter.runId);
+    }
+    if (typeof filter.afterSeq === 'number' && Number.isFinite(filter.afterSeq)) {
+      clauses.push('seq > ?');
+      params.push(filter.afterSeq);
+    }
+    const limit = Math.min(Math.max(1, filter.limit ?? 200), 1000);
+    const rows = this.stmt(
+      `SELECT * FROM ws_run_events WHERE ${clauses.join(' AND ')} ORDER BY seq ASC LIMIT ?`,
+    ).all(...params, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      seq: Number(r.seq),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      runId: String(r.run_id),
+      eventType: String(r.event_type),
+      payload: JSON.parse(String(r.payload_json ?? '{}')),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // --- Persisted SIEM Push Dead Letter Queue ---
+  enqueueSiemDlq(entry: {
+    id: string;
+    orgId: string;
+    payload: unknown;
+    attempts: number;
+    lastError?: string;
+    nextRetryAt: string;
+    createdAt?: string;
+  }): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_siem_dlq (id, org_id, payload_json, attempts, last_error, next_retry_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      entry.id,
+      entry.orgId,
+      JSON.stringify(entry.payload),
+      entry.attempts,
+      entry.lastError ?? null,
+      entry.nextRetryAt,
+      entry.createdAt ?? new Date().toISOString(),
+    );
+  }
+
+  listSiemDlq(
+    orgId: string,
+    dueBeforeIso?: string,
+    limit = 100,
+  ): Array<{ id: string; orgId: string; payload: unknown; attempts: number; lastError?: string; nextRetryAt: string; createdAt: string }> {
+    const rows = (
+      dueBeforeIso
+        ? this.stmt(
+            'SELECT * FROM ws_siem_dlq WHERE org_id = ? AND next_retry_at <= ? ORDER BY next_retry_at ASC LIMIT ?',
+          ).all(orgId, dueBeforeIso, limit)
+        : this.stmt('SELECT * FROM ws_siem_dlq WHERE org_id = ? ORDER BY created_at ASC LIMIT ?').all(orgId, limit)
+    ) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      payload: JSON.parse(String(r.payload_json ?? '{}')),
+      attempts: Number(r.attempts ?? 0),
+      lastError: r.last_error ? String(r.last_error) : undefined,
+      nextRetryAt: String(r.next_retry_at),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  deleteSiemDlq(orgId: string, id: string): void {
+    this.stmt('DELETE FROM ws_siem_dlq WHERE org_id = ? AND id = ?').run(orgId, id);
   }
 
   private mapMemory(r: Record<string, unknown>): MemoryItem {
@@ -1981,6 +2297,100 @@ export class WorkforceStore {
       appTokenSecretName: r.app_token_secret_name ? String(r.app_token_secret_name) : undefined,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
+    };
+  }
+
+  // --- Workspace Lifecycle Archives (Searchable & Recoverable) ---
+  saveWorkspaceArchive(record: WorkspaceArchiveRecord, searchText: string): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_workspace_archives
+       (id, org_id, bot_id, bot_name, scope_key, channel_id, owner_user_id, file_count, total_bytes, compressed_bytes, files_json, search_text, archive_path, last_activity_at, archived_at, archived_by, reason, restored_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      record.id,
+      record.orgId,
+      record.botId,
+      record.botName,
+      record.scopeKey,
+      record.channelId ?? null,
+      record.ownerUserId ?? null,
+      record.fileCount,
+      record.totalBytes,
+      record.compressedBytes,
+      JSON.stringify(record.files),
+      searchText,
+      record.archivePath,
+      record.lastActivityAt,
+      record.archivedAt,
+      record.archivedBy,
+      record.reason,
+      record.restoredAt ?? null,
+    );
+  }
+
+  getWorkspaceArchive(id: string, orgId: string): WorkspaceArchiveRecord | undefined {
+    const r = this.stmt('SELECT * FROM ws_workspace_archives WHERE id = ? AND org_id = ?').get(
+      id,
+      orgId,
+    ) as Record<string, unknown> | undefined;
+    return r ? this.mapWorkspaceArchive(r) : undefined;
+  }
+
+  searchWorkspaceArchives(
+    orgId: string,
+    filters?: { q?: string; botId?: string; scopeKey?: string; limit?: number },
+  ): WorkspaceArchiveRecord[] {
+    const where: string[] = ['org_id = ?'];
+    const params: Array<string | number> = [orgId];
+    if (filters?.botId) {
+      where.push('bot_id = ?');
+      params.push(filters.botId);
+    }
+    if (filters?.scopeKey) {
+      where.push('scope_key = ?');
+      params.push(filters.scopeKey);
+    }
+    if (filters?.q && filters.q.trim()) {
+      const needle = `%${filters.q.trim().toLowerCase()}%`;
+      where.push('(lower(search_text) LIKE ? OR lower(bot_name) LIKE ? OR lower(scope_key) LIKE ? OR lower(files_json) LIKE ?)');
+      params.push(needle, needle, needle, needle);
+    }
+    const limit = Math.max(1, Math.min(200, filters?.limit ?? 50));
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM ws_workspace_archives WHERE ${where.join(' AND ')} ORDER BY archived_at DESC LIMIT ?`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((r) => this.mapWorkspaceArchive(r));
+  }
+
+  markWorkspaceArchiveRestored(id: string, orgId: string, restoredAt: string): void {
+    this.stmt('UPDATE ws_workspace_archives SET restored_at = ? WHERE id = ? AND org_id = ?').run(restoredAt, id, orgId);
+  }
+
+  deleteWorkspaceArchive(id: string, orgId: string): boolean {
+    const res = this.stmt('DELETE FROM ws_workspace_archives WHERE id = ? AND org_id = ?').run(id, orgId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private mapWorkspaceArchive(r: Record<string, unknown>): WorkspaceArchiveRecord {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      botId: String(r.bot_id),
+      botName: String(r.bot_name),
+      scopeKey: String(r.scope_key),
+      channelId: r.channel_id ? String(r.channel_id) : undefined,
+      ownerUserId: r.owner_user_id ? String(r.owner_user_id) : undefined,
+      fileCount: Number(r.file_count ?? 0),
+      totalBytes: Number(r.total_bytes ?? 0),
+      compressedBytes: Number(r.compressed_bytes ?? 0),
+      files: JSON.parse(String(r.files_json ?? '[]')) as ArchivedWorkspaceFile[],
+      archivePath: String(r.archive_path),
+      lastActivityAt: String(r.last_activity_at),
+      archivedAt: String(r.archived_at),
+      archivedBy: String(r.archived_by),
+      reason: String(r.reason) === 'manual' ? 'manual' : 'retention_policy',
+      restoredAt: r.restored_at ? String(r.restored_at) : undefined,
     };
   }
 }
