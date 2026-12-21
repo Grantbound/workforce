@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import {
   GRANTBOUND_SQLITE_SCHEMA,
   SqliteGrantboundPersistence,
@@ -403,6 +404,171 @@ const GUARDRAIL_ESCALATED_CAPS = new Set([
 ]);
 
 /**
+ * Synchronously upgrades an existing 0.2.0/0.3.0/0.4.0 `@grantbound/core` SQLite database
+ * in place to the v0.5.0 schema before `GrantboundKernel` registers capabilities.
+ * Mirrors `@grantbound/core`'s `migrateSqliteGrantboundSchema` so existing `~/.grantbound-workforce`
+ * data directories upgrade seamlessly with zero receipt loss or startup SQL errors.
+ */
+export function migrateGrantboundSqliteSchemaSync(dbPath: string): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('pragma busy_timeout = 5000;');
+    db.exec(GRANTBOUND_SQLITE_SCHEMA);
+
+    const hasTable = (name: string): boolean => {
+      const row = db
+        .prepare("select name from sqlite_master where type = 'table' and name = ?")
+        .get(name) as { name?: string } | undefined;
+      return Boolean(row?.name);
+    };
+    const tableColumns = (name: string): Map<string, { name: string; notnull: number }> => {
+      const rows = db.prepare(`pragma table_info(${name})`).all() as Array<{ name: string; notnull: number }>;
+      const map = new Map<string, { name: string; notnull: number }>();
+      for (const r of rows) map.set(r.name, r);
+      return map;
+    };
+
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        create table if not exists gb_subjects (
+          id text primary key,
+          subject_type text not null,
+          authenticated integer not null default 1,
+          attributes text not null default '{}',
+          created_at text not null default (datetime('now'))
+        );
+        insert or ignore into gb_subjects (id, subject_type, authenticated, attributes)
+        values ('anonymous', 'service', 0, '{}');
+      `);
+
+      if (hasTable('gb_resources')) {
+        const resCols = tableColumns('gb_resources');
+        if (!resCols.has('description')) db.exec('alter table gb_resources add column description text');
+        if (!resCols.has('provenance_tags')) db.exec('alter table gb_resources add column provenance_tags text');
+      }
+
+      if (hasTable('gb_delegation_grants')) {
+        const delCols = tableColumns('gb_delegation_grants');
+        if (!delCols.has('parent_grant_id')) db.exec('alter table gb_delegation_grants add column parent_grant_id text');
+        if (!delCols.has('max_depth')) {
+          db.exec('alter table gb_delegation_grants add column max_depth integer not null default 0');
+        }
+        if (!delCols.has('from_subject_json')) {
+          db.exec('alter table gb_delegation_grants add column from_subject_json text');
+        }
+        if (!delCols.has('to_subject_json')) {
+          db.exec('alter table gb_delegation_grants add column to_subject_json text');
+        }
+        if (!delCols.has('obligations')) db.exec('alter table gb_delegation_grants add column obligations text');
+        db.exec(
+          'create index if not exists gb_grants_recipient_expiry on gb_delegation_grants(to_subject_id, expires_at)',
+        );
+      }
+
+      if (hasTable('gb_policies')) {
+        const polCols = tableColumns('gb_policies');
+        if (!polCols.has('system')) db.exec('alter table gb_policies add column system integer not null default 0');
+        if (!polCols.has('valid_during_starts_at')) {
+          db.exec('alter table gb_policies add column valid_during_starts_at text');
+        }
+        if (!polCols.has('valid_during_ends_at')) {
+          db.exec('alter table gb_policies add column valid_during_ends_at text');
+        }
+      }
+
+      if (hasTable('gb_receipts')) {
+        const cols = tableColumns('gb_receipts');
+        const inputHash = cols.get('input_hash');
+        const rebuild = Boolean(inputHash && Number(inputHash.notnull) === 1);
+        const col = (name: string, fallback = 'null') => (cols.has(name) ? name : fallback);
+        if (rebuild) {
+          db.exec(`
+            insert or ignore into gb_subjects (id, subject_type, authenticated, attributes)
+            select distinct actor_id,
+              case when actor_type = 'anonymous' then 'service' else actor_type end,
+              case when actor_type = 'anonymous' then 0 else 1 end,
+              '{}'
+            from gb_receipts;
+          `);
+          db.exec(`
+            create table gb_receipts__v5 (
+              id text primary key,
+              request_id text not null,
+              status text not null,
+              actor_id text not null references gb_subjects(id),
+              actor_type text not null,
+              on_behalf_of text,
+              delegation_chain text,
+              approved_by text,
+              provenance text,
+              capability_id text not null,
+              operation text,
+              resource_refs text,
+              input_hash text,
+              decision text not null,
+              result_summary text,
+              reversible_by text,
+              reversed_at text,
+              scrubbed integer not null default 0,
+              seq integer,
+              prev_hash text,
+              event_hash text,
+              signature text,
+              created_at text not null
+            );
+            insert into gb_receipts__v5 (
+              id, request_id, status, actor_id, actor_type,
+              on_behalf_of, delegation_chain, approved_by, provenance,
+              capability_id, operation, resource_refs, input_hash, decision, result_summary,
+              reversible_by, reversed_at, scrubbed, seq, prev_hash, event_hash, signature, created_at
+            )
+            select
+              id, request_id, status, actor_id, actor_type,
+              ${col('on_behalf_of')}, ${col('delegation_chain')}, ${col('approved_by')}, ${col('provenance')},
+              capability_id, ${col('operation')}, ${col('resource_refs')}, input_hash, decision, result_summary,
+              ${col('reversible_by')}, ${col('reversed_at')}, ${col('scrubbed', '0')}, ${col('seq')}, ${col('prev_hash')}, ${col('event_hash')}, ${col('signature')}, created_at
+            from gb_receipts;
+            drop table gb_receipts;
+            alter table gb_receipts__v5 rename to gb_receipts;
+          `);
+        } else {
+          if (!cols.has('operation')) db.exec('alter table gb_receipts add column operation text');
+          if (!cols.has('resource_refs')) db.exec('alter table gb_receipts add column resource_refs text');
+          if (!cols.has('on_behalf_of')) db.exec('alter table gb_receipts add column on_behalf_of text');
+          if (!cols.has('delegation_chain')) db.exec('alter table gb_receipts add column delegation_chain text');
+          if (!cols.has('approved_by')) db.exec('alter table gb_receipts add column approved_by text');
+          if (!cols.has('provenance')) db.exec('alter table gb_receipts add column provenance text');
+          if (!cols.has('reversible_by')) db.exec('alter table gb_receipts add column reversible_by text');
+          if (!cols.has('reversed_at')) db.exec('alter table gb_receipts add column reversed_at text');
+          if (!cols.has('scrubbed')) db.exec('alter table gb_receipts add column scrubbed integer not null default 0');
+          if (!cols.has('seq')) db.exec('alter table gb_receipts add column seq integer');
+          if (!cols.has('prev_hash')) db.exec('alter table gb_receipts add column prev_hash text');
+          if (!cols.has('event_hash')) db.exec('alter table gb_receipts add column event_hash text');
+          if (!cols.has('signature')) db.exec('alter table gb_receipts add column signature text');
+        }
+        db.exec(`
+          create index if not exists gb_receipts_actor_time on gb_receipts(actor_id, created_at desc);
+          create index if not exists gb_receipts_capability_time on gb_receipts(capability_id, created_at desc);
+          create index if not exists gb_receipts_request on gb_receipts(request_id);
+        `);
+      }
+
+      if (hasTable('gb_prepared_actions')) {
+        db.exec('create index if not exists gb_prepared_input_hash on gb_prepared_actions(input_hash)');
+      }
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/**
  * Grantbound Security Kernel for Grantbound Workforce.
  * Every capability discovery, policy evaluation, Priority-50 external-input guardrail check,
  * HMAC-bound prepare()/execute() confirmation, delegation grant, and receipt flows through `@grantbound/core`.
@@ -443,6 +609,9 @@ export class GrantboundKernel {
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
     this.assertionSigningKey = options.assertionSigningKey ?? randomBytes(32).toString('hex');
 
+    if (options.grantboundDbPath !== ':memory:') {
+      migrateGrantboundSqliteSchemaSync(options.grantboundDbPath);
+    }
     this.sqliteHandle = openNodeSqlite(options.grantboundDbPath === ':memory:' ? undefined : options.grantboundDbPath);
     this.sqliteHandle.exec(GRANTBOUND_SQLITE_SCHEMA);
     this.persistence = new SqliteGrantboundPersistence(this.sqliteHandle.client);
