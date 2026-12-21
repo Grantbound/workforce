@@ -119,6 +119,44 @@ export class KillSwitchController {
     };
   }
 
+  getRun(runId: string): ActiveRunHandle | undefined {
+    return this.activeRuns.get(runId);
+  }
+
+  attachGrant(runId: string, grantId: string): void {
+    const run = this.activeRuns.get(runId);
+    if (run && !run.grantIds.includes(grantId)) {
+      run.grantIds.push(grantId);
+    }
+  }
+
+  async stopRun(
+    runId: string,
+    revokeGrant: (grantId: string) => Promise<void>,
+  ): Promise<KillResult> {
+    const run = this.activeRuns.get(runId);
+    const abortedRunIds: string[] = [];
+    const revokedGrantIds: string[] = [];
+
+    if (run) {
+      run.controller.abort(new Error(`RUN_STOPPED:${runId}`));
+      abortedRunIds.push(runId);
+      for (const gid of run.grantIds) {
+        await revokeGrant(gid);
+        revokedGrantIds.push(gid);
+      }
+      this.activeRuns.delete(runId);
+    }
+
+    return {
+      scope: 'run',
+      targetId: runId,
+      abortedRunIds,
+      revokedGrantIds,
+      killedAt: new Date().toISOString(),
+    };
+  }
+
   listActiveRuns(): Array<Omit<ActiveRunHandle, 'controller'>> {
     return [...this.activeRuns.values()].map(({ controller: _c, ...rest }) => rest);
   }

@@ -56,6 +56,88 @@ export interface HandoffCapabilityHandlers {
     actorUserId: string;
     question: string;
     reason: string;
+    title?: string;
+    options?: Array<{ id: string; label: string; description?: string; recommended?: boolean }>;
+    allowFreeform?: boolean;
+    taskId?: string;
+    runId?: string;
+  }) => Record<string, unknown>;
+}
+
+export interface TaskCapabilityHandlers {
+  createTask: (input: {
+    channelId: string;
+    botId: string;
+    actorUserId: string;
+    title: string;
+    objective: string;
+    planSummary?: string;
+    requirePlanApproval?: boolean;
+    steps: Array<{
+      title: string;
+      description?: string;
+      assigneeType?: 'lead' | 'subagent';
+      assigneeLabel?: string;
+    }>;
+  }) => Record<string, unknown>;
+  updateTaskStep: (input: {
+    taskId: string;
+    stepId: string;
+    status: 'pending' | 'running' | 'needs_review' | 'completed' | 'failed' | 'stopped';
+    summary?: string;
+  }) => Record<string, unknown>;
+  runSubagents: (input: {
+    parentRunId: string;
+    channelId: string;
+    botId: string;
+    actorUserId: string;
+    initiatorKind: InitiatorKind;
+    credentialKind: CredentialKind;
+    externalInputGuardrail: boolean;
+    taskId?: string;
+    includeReviewer?: boolean;
+    subagents: Array<{
+      name: string;
+      objective: string;
+      role?: 'worker' | 'reviewer';
+      requestedCapabilities?: string[];
+      taskStepId?: string;
+    }>;
+  }) => Promise<Record<string, unknown>>;
+}
+
+export interface ArtifactCapabilityHandlers {
+  createArtifact: (input: {
+    channelId: string;
+    botId: string;
+    actorUserId: string;
+    taskId?: string;
+    title: string;
+    kind: string;
+    content: string;
+    summary?: string;
+    guardrailTriggered: boolean;
+  }) => Record<string, unknown>;
+  updateArtifact: (input: {
+    artifactId: string;
+    actorId: string;
+    content: string;
+    changeNote?: string;
+    title?: string;
+    summary?: string;
+  }) => Record<string, unknown>;
+  exportArtifact: (input: {
+    artifactId: string;
+    actorUserId: string;
+    format: string;
+  }) => Record<string, unknown>;
+  requestComputerHuman: (input: {
+    channelId: string;
+    botId: string;
+    scopeKey: string;
+    actorUserId: string;
+    reason: string;
+    url?: string;
   }) => Record<string, unknown>;
 }
 
@@ -188,6 +270,8 @@ export interface KernelOptions {
   handoffHandlers?: HandoffCapabilityHandlers;
   adminHandlers?: WorkforceAdminHandlers;
   memoryHandlers?: MemoryCapabilityHandlers;
+  taskHandlers?: TaskCapabilityHandlers;
+  artifactHandlers?: ArtifactCapabilityHandlers;
   allowSimulated?: boolean;
   tracer?: WorkforceTracer;
 }
@@ -233,11 +317,18 @@ export const CORE_CAPABILITY_IDS = [
   'mail_send',
   'computer_navigate',
   'computer_shell',
+  'computer_request_human',
   'connector_search_tools',
   'connector_invoke',
   'bot_handoff',
   'human_ask',
   'propose_memory',
+  'task_create',
+  'task_step_update',
+  'subagent_run',
+  'artifact_create',
+  'artifact_update',
+  'artifact_export',
 ] as const;
 
 export const SETUP_CAPABILITY_IDS = [
@@ -281,6 +372,7 @@ const GUARDRAIL_ESCALATED_CAPS = new Set([
   'computer_shell',
   'connector_invoke',
   'bot_handoff',
+  'subagent_run',
   'propose_memory',
   'workforce_admin_routine',
   'workforce_admin_high_risk',
@@ -305,6 +397,8 @@ export class GrantboundKernel {
   private readonly handoffHandlers?: HandoffCapabilityHandlers;
   readonly adminHandlers?: WorkforceAdminHandlers;
   private readonly memoryHandlers?: MemoryCapabilityHandlers;
+  private readonly taskHandlers?: TaskCapabilityHandlers;
+  private readonly artifactHandlers?: ArtifactCapabilityHandlers;
   private readonly allowSimulated: boolean;
   private readonly tracer?: WorkforceTracer;
 
@@ -317,6 +411,8 @@ export class GrantboundKernel {
     this.handoffHandlers = options.handoffHandlers;
     this.adminHandlers = options.adminHandlers;
     this.memoryHandlers = options.memoryHandlers;
+    this.taskHandlers = options.taskHandlers;
+    this.artifactHandlers = options.artifactHandlers;
     this.allowSimulated = options.allowSimulated ?? (process.env.GRANTBOUND_ALLOW_SIMULATED !== 'false');
     this.tracer = options.tracer;
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
@@ -893,16 +989,34 @@ export class GrantboundKernel {
         version: '1.0',
         schema: { type: 'object' },
         operation: 'execute',
-        description: 'Pause and ask a human member in the channel for clarification instead of guessing.',
+        description:
+          'Pause and ask a human member in the channel for clarification or a structured choice (Decision Card) instead of guessing.',
         inputSchema: {
           type: 'object',
           required: ['question'],
           properties: {
-            question: { type: 'string' },
-            reason: { type: 'string' },
+            title: { type: 'string', description: 'Short headline for the decision card.' },
+            question: { type: 'string', description: 'Clear question or decision prompt for the user.' },
+            reason: { type: 'string', description: 'Why this decision is needed before proceeding.' },
+            options: {
+              type: 'array',
+              description: 'Optional structured choices rendered as clickable buttons.',
+              items: {
+                type: 'object',
+                required: ['id', 'label'],
+                properties: {
+                  id: { type: 'string' },
+                  label: { type: 'string' },
+                  description: { type: 'string' },
+                  recommended: { type: 'boolean' },
+                },
+              },
+            },
+            allowFreeform: { type: 'boolean', description: 'Whether the user may also type a custom answer.' },
+            taskId: { type: 'string' },
           },
         },
-        outputSchema: { type: 'object', properties: { messageId: { type: 'string' } } },
+        outputSchema: { type: 'object', properties: { decisionId: { type: 'string' }, messageId: { type: 'string' } } },
         sensitivity: 'public',
         sideEffects: [],
         risk: 'low',
@@ -911,13 +1025,25 @@ export class GrantboundKernel {
         reversibility: 'reversible',
         handler: async (input, ctx) => {
           if (!this.handoffHandlers) throw new Error('HANDOFF_HANDLERS_UNAVAILABLE');
-          const args = input as { question: string; reason?: string };
+          const args = input as {
+            title?: string;
+            question: string;
+            reason?: string;
+            options?: Array<{ id: string; label: string; description?: string; recommended?: boolean }>;
+            allowFreeform?: boolean;
+            taskId?: string;
+          };
           return this.handoffHandlers.askHuman({
             channelId: String(ctx.channel ?? ''),
             botId: String(ctx.botId ?? ''),
             actorUserId: String(ctx.actorUserId ?? ''),
+            title: args.title ? String(args.title) : undefined,
             question: String(args.question ?? 'Please clarify how to proceed.'),
             reason: String(args.reason ?? 'Clarification requested'),
+            options: Array.isArray(args.options) ? args.options : undefined,
+            allowFreeform: args.allowFreeform !== false,
+            taskId: args.taskId ? String(args.taskId) : undefined,
+            runId: typeof ctx.runId === 'string' ? ctx.runId : undefined,
           });
         },
       }),
@@ -1280,6 +1406,325 @@ export class GrantboundKernel {
             scope: args.scope ?? 'personal',
             content: String(args.content ?? ''),
             runId: typeof ctx.runId === 'string' ? ctx.runId : undefined,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'task_create',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Create a tracked Task with an ordered checklist / Plan in the current thread (optionally awaiting human Plan Approval before spawning parallel subagents).',
+        inputSchema: {
+          type: 'object',
+          required: ['title', 'objective', 'steps'],
+          properties: {
+            title: { type: 'string' },
+            objective: { type: 'string' },
+            planSummary: { type: 'string' },
+            requirePlanApproval: { type: 'boolean' },
+            steps: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['title'],
+                properties: {
+                  title: { type: 'string' },
+                  description: { type: 'string' },
+                  assigneeType: { type: 'string', enum: ['lead', 'subagent'] },
+                  assigneeLabel: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+        outputSchema: { type: 'object', properties: { taskId: { type: 'string' }, status: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.taskHandlers) throw new Error('TASK_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            title: string;
+            objective: string;
+            planSummary?: string;
+            requirePlanApproval?: boolean;
+            steps?: Array<{
+              title: string;
+              description?: string;
+              assigneeType?: 'lead' | 'subagent';
+              assigneeLabel?: string;
+            }>;
+          };
+          return this.taskHandlers.createTask({
+            channelId: String(ctx.channel ?? ''),
+            botId: String(ctx.botId ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            title: String(args.title ?? 'Untitled Task'),
+            objective: String(args.objective ?? ''),
+            planSummary: args.planSummary ? String(args.planSummary) : undefined,
+            requirePlanApproval: args.requirePlanApproval === true,
+            steps: Array.isArray(args.steps) ? args.steps : [],
+          });
+        },
+      }),
+      defineCapability({
+        id: 'task_step_update',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Update the status and summary of a step inside an active tracked Task.',
+        inputSchema: {
+          type: 'object',
+          required: ['taskId', 'stepId', 'status'],
+          properties: {
+            taskId: { type: 'string' },
+            stepId: { type: 'string' },
+            status: { type: 'string', enum: ['pending', 'running', 'needs_review', 'completed', 'failed', 'stopped'] },
+            summary: { type: 'string' },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input) => {
+          if (!this.taskHandlers) throw new Error('TASK_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            taskId: string;
+            stepId: string;
+            status: 'pending' | 'running' | 'needs_review' | 'completed' | 'failed' | 'stopped';
+            summary?: string;
+          };
+          return this.taskHandlers.updateTaskStep(args);
+        },
+      }),
+      defineCapability({
+        id: 'subagent_run',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Spawn 1 to 4 bounded parallel subagent helpers in isolated workspaces with attenuated non-redelegable Grantbound grants (maxDepth=0) and optional Reviewer verification.',
+        inputSchema: {
+          type: 'object',
+          required: ['subagents'],
+          properties: {
+            taskId: { type: 'string' },
+            includeReviewer: { type: 'boolean' },
+            subagents: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['name', 'objective'],
+                properties: {
+                  name: { type: 'string' },
+                  objective: { type: 'string' },
+                  role: { type: 'string', enum: ['worker', 'reviewer'] },
+                  requestedCapabilities: { type: 'array', items: { type: 'string' } },
+                  taskStepId: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+        outputSchema: { type: 'object', properties: { runs: { type: 'array' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['delegation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.taskHandlers) throw new Error('TASK_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            taskId?: string;
+            includeReviewer?: boolean;
+            subagents?: Array<{
+              name: string;
+              objective: string;
+              role?: 'worker' | 'reviewer';
+              requestedCapabilities?: string[];
+              taskStepId?: string;
+            }>;
+          };
+          return this.taskHandlers.runSubagents({
+            parentRunId: typeof ctx.runId === 'string' ? ctx.runId : `run_${Date.now()}`,
+            channelId: String(ctx.channel ?? ''),
+            botId: String(ctx.botId ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            initiatorKind: (ctx.initiatorKind as InitiatorKind) ?? 'person',
+            credentialKind: (ctx.credentialKind as CredentialKind) ?? 'local_session',
+            externalInputGuardrail: Boolean(ctx.externalInputGuardrail),
+            taskId: args.taskId ? String(args.taskId) : undefined,
+            includeReviewer: args.includeReviewer === true,
+            subagents: Array.isArray(args.subagents) ? args.subagents : [],
+          });
+        },
+      }),
+      defineCapability({
+        id: 'artifact_create',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Publish a versioned first-class Artifact (document, slide_deck, spreadsheet, dashboard, html_app, diagram, or code_bundle) into the current channel.',
+        inputSchema: {
+          type: 'object',
+          required: ['title', 'kind', 'content'],
+          properties: {
+            title: { type: 'string', description: 'Human-readable artifact title.' },
+            kind: {
+              type: 'string',
+              enum: ['document', 'slide_deck', 'spreadsheet', 'dashboard', 'html_app', 'diagram', 'code_bundle'],
+            },
+            content: { type: 'string', description: 'Markdown, CSV, Mermaid, code, or self-contained HTML content.' },
+            summary: { type: 'string', description: 'Short 1-sentence summary of what the artifact contains.' },
+            taskId: { type: 'string', description: 'Optional linked task ID.' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { artifactId: { type: 'string' }, version: { type: 'number' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.artifactHandlers) throw new Error('ARTIFACT_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            title: string;
+            kind: string;
+            content: string;
+            summary?: string;
+            taskId?: string;
+          };
+          return this.artifactHandlers.createArtifact({
+            channelId: String(ctx.channel ?? ''),
+            botId: String(ctx.botId ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            taskId: args.taskId ? String(args.taskId) : undefined,
+            title: String(args.title ?? 'Untitled Artifact'),
+            kind: String(args.kind ?? 'document'),
+            content: String(args.content ?? ''),
+            summary: args.summary ? String(args.summary) : undefined,
+            guardrailTriggered: Boolean(ctx.externalInputGuardrail),
+          });
+        },
+      }),
+      defineCapability({
+        id: 'artifact_update',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Publish a new immutable version of an existing Artifact with a change note.',
+        inputSchema: {
+          type: 'object',
+          required: ['artifactId', 'content'],
+          properties: {
+            artifactId: { type: 'string' },
+            content: { type: 'string' },
+            changeNote: { type: 'string' },
+            title: { type: 'string' },
+            summary: { type: 'string' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { artifactId: { type: 'string' }, version: { type: 'number' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.artifactHandlers) throw new Error('ARTIFACT_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            artifactId: string;
+            content: string;
+            changeNote?: string;
+            title?: string;
+            summary?: string;
+          };
+          return this.artifactHandlers.updateArtifact({
+            artifactId: String(args.artifactId ?? ''),
+            actorId: String(ctx.botId ?? ctx.actorUserId ?? ''),
+            content: String(args.content ?? ''),
+            changeNote: args.changeNote ? String(args.changeNote) : undefined,
+            title: args.title ? String(args.title) : undefined,
+            summary: args.summary ? String(args.summary) : undefined,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'artifact_export',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Export a versioned Artifact into an air-gapped downloadable format (md, html, csv, xls, doc, json).',
+        inputSchema: {
+          type: 'object',
+          required: ['artifactId', 'format'],
+          properties: {
+            artifactId: { type: 'string' },
+            format: { type: 'string', enum: ['md', 'html', 'csv', 'xls', 'doc', 'json'] },
+          },
+        },
+        outputSchema: { type: 'object', properties: { filename: { type: 'string' }, contentType: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.artifactHandlers) throw new Error('ARTIFACT_HANDLERS_UNAVAILABLE');
+          const args = input as { artifactId: string; format: string };
+          return this.artifactHandlers.exportArtifact({
+            artifactId: String(args.artifactId ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            format: String(args.format ?? 'md'),
+          });
+        },
+      }),
+      defineCapability({
+        id: 'computer_request_human',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Proactively request a human to take over the isolated Computer screen (e.g. for interactive MFA, SSO login, CAPTCHA, or visual verification).',
+        inputSchema: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', description: 'Clear explanation of what the human needs to do on the screen.' },
+            url: { type: 'string', description: 'Optional current URL on the computer screen.' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { takeoverId: { type: 'string' }, status: { type: 'string' } } },
+        sensitivity: 'public',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.artifactHandlers) throw new Error('ARTIFACT_HANDLERS_UNAVAILABLE');
+          const args = input as { reason: string; url?: string };
+          return this.artifactHandlers.requestComputerHuman({
+            channelId: String(ctx.channel ?? ''),
+            botId: String(ctx.botId ?? ''),
+            scopeKey: String(ctx.sandboxScope ?? 'default'),
+            actorUserId: String(ctx.actorUserId ?? ''),
+            reason: String(args.reason ?? 'Human screen interaction required'),
+            url: args.url ? String(args.url) : undefined,
           });
         },
       }),

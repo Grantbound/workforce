@@ -46,6 +46,11 @@ import {
   RestoreModal,
   RoutineModal,
 } from './components/AdminPanels';
+import { WatchtowerView } from './components/WatchtowerView';
+import { TasksView } from './components/TasksView';
+import { ArtifactsView } from './components/ArtifactsView';
+import { VisibilityModal } from './components/VisibilityModal';
+import { NewTaskModal } from './components/NewTaskModal';
 
 export function App() {
   const pwa = usePwa();
@@ -59,6 +64,10 @@ export function App() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readThemePref());
   const [showComputerDefault, setShowComputerDefault] = useState<boolean>(() => readComputerDefaultPref());
   const [showComputerPane, setShowComputerPane] = useState<boolean>(() => readComputerDefaultPref());
+  const [showSubagentsPane, setShowSubagentsPane] = useState(false);
+  const [showArtifactsPane, setShowArtifactsPane] = useState(false);
+  const [selectedSubagentId, setSelectedSubagentId] = useState<string | undefined>(undefined);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | undefined>(undefined);
   const [mobilePane, setMobilePane] = useState<'chat' | 'computer'>('chat');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -87,6 +96,8 @@ export function App() {
   const [bridgeModal, setBridgeModal] = useState<
     { mode: 'create'; defaultBotId?: string } | { mode: 'edit'; bridge: MessagingBridgeSnapshot } | null
   >(null);
+  const [visibilityModal, setVisibilityModal] = useState<{ scope: 'global' | 'channel'; channelId?: string } | null>(null);
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
 
   const notify = useCallback((text: string) => {
     setToast(text);
@@ -129,7 +140,16 @@ export function App() {
     onNotify: notify,
   });
   hydrateActiveRunsRef.current = realtime.hydrateActiveRuns;
-  const { messagesByChannel, liveRunsByChannel, sendingChannels, sseConnected, refreshMessages, resetRealtimeState, sendMessage } = realtime;
+  const {
+    messagesByChannel,
+    channelCanReplyByChannel,
+    liveRunsByChannel,
+    sendingChannels,
+    sseConnected,
+    refreshMessages,
+    resetRealtimeState,
+    sendMessage,
+  } = realtime;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -145,7 +165,9 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (installModalOpen) setInstallModalOpen(false);
+      if (visibilityModal !== null) setVisibilityModal(null);
+      else if (newTaskOpen) setNewTaskOpen(false);
+      else if (installModalOpen) setInstallModalOpen(false);
       else if (createBotOpen) setCreateBotOpen(false);
       else if (importBotOpen) setImportBotOpen(false);
       else if (channelModal !== null) setChannelModal(null);
@@ -163,7 +185,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    installModalOpen, createBotOpen, importBotOpen, channelModal, editBotId, idpModal,
+    visibilityModal, newTaskOpen, installModalOpen, createBotOpen, importBotOpen, channelModal, editBotId, idpModal,
     backupOpen, restoreOpen, createUserOpen, addModelOpen, addMcpOpen,
     routineModal, bridgeModal, drawerOpen,
   ]);
@@ -496,6 +518,104 @@ export function App() {
   const unattendedBlocked = state.auditEvents.filter((e) => e.initiatorKind !== 'person' && e.decision === 'denied').length;
   const activeModel = state.modelEndpoints.find((e) => e.isDefault) ?? state.modelEndpoints[0];
 
+  const allTasks = state.tasks ?? [];
+  const allSubagents = state.subagentRuns ?? [];
+  const allDecisions = state.decisions ?? [];
+  const allArtifacts = state.artifacts ?? [];
+  const allTakeovers = state.takeoverRequests ?? [];
+  const activeChannelTask = activeChannelId ? allTasks.find((t) => t.channelId === activeChannelId) : undefined;
+  const channelSubagents = activeChannelId ? allSubagents.filter((s) => s.channelId === activeChannelId) : [];
+  const channelPendingDecisions = activeChannelId
+    ? allDecisions.filter((d) => d.channelId === activeChannelId && d.status === 'pending')
+    : [];
+  const channelArtifacts = activeChannelId ? allArtifacts.filter((a) => a.channelId === activeChannelId) : [];
+  const channelPendingTakeovers = activeChannelId
+    ? allTakeovers.filter((t) => t.channelId === activeChannelId && t.status === 'pending')
+    : [];
+  const isChannelReadOnly = Boolean(activeChannelId && channelCanReplyByChannel[activeChannelId] === false);
+  const watchtowerNeedsCount = state.watchtower?.counts.needsYou ?? pendingApprovals.length;
+  const openTasksCount = allTasks.filter(
+    (t) => t.status === 'awaiting_plan_approval' || t.status === 'running' || t.status === 'needs_input',
+  ).length;
+
+  const openThreadById = (chId: string, focusSubagentId?: string) => {
+    setActiveChannelId(chId);
+    setTab('workspace');
+    setMobilePane('chat');
+    setDrawerOpen(false);
+    setShowArtifactsPane(false);
+    if (focusSubagentId) {
+      setSelectedSubagentId(focusSubagentId);
+      setShowComputerPane(false);
+      setShowSubagentsPane(true);
+    }
+    void refreshMessages(chId);
+  };
+
+  const openComputerForThread = (chId: string) => {
+    setActiveChannelId(chId);
+    setTab('workspace');
+    setShowSubagentsPane(false);
+    setShowArtifactsPane(false);
+    setShowComputerPane(true);
+    setMobilePane('computer');
+    setDrawerOpen(false);
+    void refreshMessages(chId);
+  };
+
+  const openArtifactsLibrary = (artifactId?: string) => {
+    if (artifactId) setSelectedArtifactId(artifactId);
+    setTab('artifacts');
+    setDrawerOpen(false);
+  };
+
+  const handleResolveTakeover = async (takeoverId: string) => {
+    const { ok, data } = await workforceApi.resolveTakeover(takeoverId, true);
+    notify(
+      ok
+        ? 'Marked screen takeover complete and handed control back.'
+        : `Could not complete takeover: ${(data as { detail?: string }).detail ?? 'Permission denied'}`,
+    );
+    await Promise.all([refreshState(userId), activeChannelId ? refreshMessages(activeChannelId) : Promise.resolve()]);
+  };
+
+  const handleApproveTaskPlan = async (taskId: string) => {
+    const { ok, data } = await workforceApi.approveTaskPlan(taskId);
+    notify(ok ? 'Plan approved and started.' : `Could not approve plan: ${data.detail ?? 'Permission denied'}`);
+    await Promise.all([refreshState(userId), activeChannelId ? refreshMessages(activeChannelId) : Promise.resolve()]);
+  };
+
+  const handleStopTask = async (taskId: string) => {
+    const { ok, data } = await workforceApi.stopTask(taskId);
+    notify(ok ? 'Task stopped (coworker remains active).' : `Could not stop task: ${data.detail ?? 'Permission denied'}`);
+    await refreshState(userId);
+  };
+
+  const handleStopRun = async (runId: string) => {
+    const { ok, data } = await workforceApi.stopRun(runId);
+    notify(ok ? 'Stopped active run (coworker remains active).' : `Could not stop run: ${data.detail ?? 'Permission denied'}`);
+    await refreshState(userId);
+  };
+
+  const handleStopSubagent = async (subagentRunId: string) => {
+    const { ok, data } = await workforceApi.stopSubagent(subagentRunId);
+    notify(
+      ok
+        ? 'Stopped subagent and revoked its attenuated grants.'
+        : `Could not stop subagent: ${data.detail ?? 'Permission denied'}`,
+    );
+    await refreshState(userId);
+  };
+
+  const handleResolveDecision = async (
+    decisionId: string,
+    payload: { selectedOptionId?: string; freeformText?: string },
+  ) => {
+    const { ok, data } = await workforceApi.resolveDecision(decisionId, payload);
+    notify(ok ? 'Answer sent to coworker.' : `Could not submit decision: ${data.detail ?? 'Permission denied'}`);
+    await Promise.all([refreshState(userId), activeChannelId ? refreshMessages(activeChannelId) : Promise.resolve()]);
+  };
+
   const activeChatTitle = activeChannel
     ? activeChannel.kind === 'group_multi_bot'
       ? activeChannel.name
@@ -504,6 +624,9 @@ export function App() {
 
   const tabTitles: Record<NavTab, string> = {
     workspace: activeChatTitle,
+    watchtower: 'Watchtower',
+    tasks: 'Tasks',
+    artifacts: 'Artifacts',
     approvals: 'Approvals',
     apps: 'Apps & AI Models',
     automations: 'Automations',
@@ -536,6 +659,9 @@ export function App() {
         sendingChannels={sendingChannels}
         pendingApprovalsCount={pendingApprovals.length}
         pendingMemoriesCount={pendingMemories.length}
+        watchtowerNeedsCount={watchtowerNeedsCount}
+        openTasksCount={openTasksCount}
+        artifactsCount={allArtifacts.length}
         drawerOpen={drawerOpen}
         sseConnected={sseConnected}
         busy={busy}
@@ -551,7 +677,11 @@ export function App() {
           selectTab('settings');
         }}
         onLogout={() => void handleLogout()}
-        onSelectCoworker={(bot, allow) => void selectCoworker(bot, allow)}
+        onSelectCoworker={(bot, allow) => {
+          setShowSubagentsPane(false);
+          setShowArtifactsPane(false);
+          void selectCoworker(bot, allow);
+        }}
         onTogglePauseBot={(bot) =>
           void workforceApi.togglePauseBot(bot, userId).then(async ({ ok, data }) => {
             notify(ok ? (bot.frozen ? `Resumed ${bot.name}.` : `Paused ${bot.name}.`) : `Could not update coworker status: ${data.detail ?? 'Permission denied'}`);
@@ -561,11 +691,14 @@ export function App() {
         onOpenCreateBot={() => setCreateBotOpen(true)}
         onLaunchSetupArchitect={() => void launchSetupArchitect()}
         onSelectGroupChannel={(chId) => {
+          setShowSubagentsPane(false);
+          setShowArtifactsPane(false);
           setActiveChannelId(chId);
           setTab('workspace');
           setMobilePane('chat');
           setDrawerOpen(false);
         }}
+        onSelectTaskChannel={(chId) => openThreadById(chId)}
         onOpenEditChannel={(ch) => setChannelModal({ mode: 'edit', channel: ch })}
         onOpenCreateChannel={() => setChannelModal({ mode: 'create' })}
       />
@@ -616,6 +749,51 @@ export function App() {
           </div>
         )}
 
+        {tab === 'watchtower' && (
+          <WatchtowerView
+            watchtower={state.watchtower}
+            canWriteWorkspace={canWriteWorkspace}
+            resolvingId={resolvingId}
+            canApproveItem={canApproveItem}
+            onOpenVisibility={() => setVisibilityModal({ scope: 'global' })}
+            onOpenThread={(chId) => openThreadById(chId)}
+            onOpenComputer={(chId) => openComputerForThread(chId)}
+            onResolveApproval={(ap, decision) => void resolveApproval(ap, decision)}
+            onApproveTaskPlan={handleApproveTaskPlan}
+            onResolveDecision={handleResolveDecision}
+            onResolveTakeover={handleResolveTakeover}
+            onStopRun={handleStopRun}
+            onStopTask={handleStopTask}
+          />
+        )}
+
+        {tab === 'tasks' && (
+          <TasksView
+            tasks={allTasks}
+            subagentRuns={allSubagents}
+            botById={botById}
+            canWriteWorkspace={canWriteWorkspace}
+            onOpenNewTask={() => setNewTaskOpen(true)}
+            onOpenThread={(chId, saId) => openThreadById(chId, saId)}
+            onApprovePlan={handleApproveTaskPlan}
+            onStopTask={handleStopTask}
+          />
+        )}
+
+        {tab === 'artifacts' && (
+          <ArtifactsView
+            artifacts={allArtifacts}
+            channels={state.channels}
+            bots={state.bots}
+            activeChannelId={activeChannelId}
+            canWriteWorkspace={canWriteWorkspace}
+            initialArtifactId={selectedArtifactId}
+            onOpenThread={(chId) => openThreadById(chId)}
+            onRefreshState={() => refreshState(userId)}
+            onNotify={notify}
+          />
+        )}
+
         {tab === 'workspace' && (
           <ChatWorkspace
             activeChannel={activeChannel}
@@ -624,6 +802,12 @@ export function App() {
             activeChannelBots={activeChannelBots}
             activeChannelGuardrail={activeChannelGuardrail}
             activeChannelRun={activeChannelRun}
+            activeChannelTask={activeChannelTask}
+            channelSubagents={channelSubagents}
+            channelPendingDecisions={channelPendingDecisions}
+            channelArtifacts={channelArtifacts}
+            channelPendingTakeovers={channelPendingTakeovers}
+            checkpoints={state.checkpoints}
             activeComputer={activeComputer}
             messages={messages}
             channelPendingApprovals={channelPendingApprovals}
@@ -631,6 +815,11 @@ export function App() {
             userById={userById}
             userId={userId}
             showComputerPane={showComputerPane}
+            showSubagentsPane={showSubagentsPane}
+            showArtifactsPane={showArtifactsPane}
+            selectedSubagentId={selectedSubagentId}
+            selectedArtifactId={selectedArtifactId}
+            isChannelReadOnly={isChannelReadOnly}
             mobilePane={mobilePane}
             isChannelSending={isChannelSending}
             orgFrozen={state.orgFrozen}
@@ -645,6 +834,12 @@ export function App() {
             messageFeedEndRef={messageFeedEndRef}
             onSetMobilePane={setMobilePane}
             onSetShowComputerPane={setShowComputerPane}
+            onSetShowSubagentsPane={setShowSubagentsPane}
+            onSetShowArtifactsPane={setShowArtifactsPane}
+            onSelectSubagentId={setSelectedSubagentId}
+            onSelectArtifactId={setSelectedArtifactId}
+            onOpenArtifactsLibrary={openArtifactsLibrary}
+            onOpenChannelVisibility={(chId) => setVisibilityModal({ scope: 'channel', channelId: chId })}
             onOpenEditChannel={(ch) => setChannelModal({ mode: 'edit', channel: ch })}
             onOpenEditBot={(bot) => setEditBotId(bot.id)}
             onLaunchSetupArchitect={() => void launchSetupArchitect()}
@@ -654,6 +849,13 @@ export function App() {
             onSelectTab={selectTab}
             onSendMessage={sendMessage}
             onResolveApproval={(ap, decision) => void resolveApproval(ap, decision)}
+            onApproveTaskPlan={handleApproveTaskPlan}
+            onStopTask={handleStopTask}
+            onStopRun={handleStopRun}
+            onStopSubagent={handleStopSubagent}
+            onResolveDecision={handleResolveDecision}
+            onResolveTakeover={handleResolveTakeover}
+            onRevertCheckpoint={(cpId) => void revertCheckpoint(cpId)}
             onToggleTakeControl={(comp: ComputerSnapshot) =>
               void workforceApi.toggleTakeControl(comp, userId).then(async ({ ok, data }) => {
                 const taking = !comp.controlledByUserId;
@@ -1038,6 +1240,37 @@ export function App() {
           onSaved={() => refreshState(userId)}
           onCopyManifest={(provider, bid) => void copyBridgeManifest(provider, bid)}
           onNotify={notify}
+        />
+      )}
+
+      {visibilityModal !== null && (
+        <VisibilityModal
+          scope={visibilityModal.scope}
+          channelId={visibilityModal.channelId}
+          canWriteWorkspace={canWriteWorkspace}
+          onClose={() => setVisibilityModal(null)}
+          onSaved={(msg) => {
+            notify(msg);
+            void refreshState(userId);
+          }}
+        />
+      )}
+
+      {newTaskOpen && (
+        <NewTaskModal
+          bots={state.bots}
+          defaultBotId={activeDirectBot?.id ?? state.bots[0]?.id}
+          onClose={() => setNewTaskOpen(false)}
+          onCreate={async (payload) => {
+            const { ok, data } = await workforceApi.createTask(payload);
+            if (ok && data.channel) {
+              await refreshState(userId);
+              openThreadById(data.channel.id);
+              notify(`Created task "${data.task.title}".`);
+            } else {
+              notify(`Could not create task: ${data.detail ?? 'Permission denied'}`);
+            }
+          }}
         />
       )}
     </div>

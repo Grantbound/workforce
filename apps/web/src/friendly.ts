@@ -96,6 +96,12 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     category: 'Terminal',
     description: 'Execute a command inside the coworker computer.',
   },
+  computer_request_human: {
+    title: 'Request human screen takeover',
+    shortLabel: 'Request Screen Takeover',
+    category: 'Browser',
+    description: 'Pause and ask a human teammate to take over the computer screen (for MFA, SSO, or verification).',
+  },
   connector_search_tools: {
     title: 'Search connected app tools',
     shortLabel: 'Search App Tools',
@@ -125,6 +131,42 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     shortLabel: 'Save Knowledge',
     category: 'Memory',
     description: 'Propose a note or fact for human review before saving to long-term coworker memory.',
+  },
+  task_create: {
+    title: 'Create a tracked task & plan',
+    shortLabel: 'Create Task',
+    category: 'Tasks',
+    description: 'Draft a structured multi-step task plan for review and tracking.',
+  },
+  task_step_update: {
+    title: 'Update task step progress',
+    shortLabel: 'Update Task Step',
+    category: 'Tasks',
+    description: 'Mark checklist steps in progress or complete as work proceeds.',
+  },
+  subagent_run: {
+    title: 'Run parallel subagent helpers',
+    shortLabel: 'Parallel Subagents',
+    category: 'Tasks',
+    description: 'Spawn bounded parallel helpers with attenuated, non-redelegable Grantbound grants (max depth 0).',
+  },
+  artifact_create: {
+    title: 'Publish an artifact',
+    shortLabel: 'Create Artifact',
+    category: 'Artifacts',
+    description: 'Publish a versioned document, slide deck, spreadsheet, dashboard, or diagram.',
+  },
+  artifact_update: {
+    title: 'Update an artifact version',
+    shortLabel: 'Update Artifact',
+    category: 'Artifacts',
+    description: 'Publish a new immutable version of an existing artifact.',
+  },
+  artifact_export: {
+    title: 'Export an artifact',
+    shortLabel: 'Export Artifact',
+    category: 'Artifacts',
+    description: 'Export an artifact into an offline downloadable format (.md, .html, .csv, .xls, .doc, .json).',
   },
   workforce_manage: {
     title: 'Manage Grantbound Workforce',

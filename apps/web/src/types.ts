@@ -9,6 +9,18 @@ export interface User {
   active: boolean;
 }
 
+export type WatchtowerVisibility = 'none' | 'metadata' | 'read' | 'read_reply';
+
+export interface SubagentLimitsConfig {
+  enabled: boolean;
+  maxParallel: number;
+  maxDepth: 0;
+  maxTurnsPerSubagent: number;
+  allowReviewerLoop: boolean;
+  maxReviewerRevisions: number;
+  allowedCapabilities?: string[];
+}
+
 export interface Bot {
   id: string;
   name: string;
@@ -23,6 +35,8 @@ export interface Bot {
   frozen: boolean;
   dailyBudgetUsd: number;
   dailyBudgetTokens: number;
+  defaultWatchtowerVisibility?: WatchtowerVisibility;
+  subagentLimits?: SubagentLimitsConfig;
 }
 
 export interface BotShare {
@@ -52,6 +66,10 @@ export interface Channel {
   memberUserIds: string[];
   botIds: string[];
   permissions?: ChannelPermissions;
+  taskId?: string;
+  parentBotId?: string;
+  watchtowerVisibility?: WatchtowerVisibility;
+  archived?: boolean;
 }
 
 export type AuthorizedViewKind =
@@ -432,6 +450,278 @@ export interface WorkspaceArchiveRecord {
   restoredAt?: string;
 }
 
+export type TaskStatus =
+  | 'draft'
+  | 'awaiting_plan_approval'
+  | 'running'
+  | 'needs_input'
+  | 'completed'
+  | 'stopped'
+  | 'failed';
+
+export type TaskStepStatus = 'pending' | 'running' | 'needs_review' | 'completed' | 'failed' | 'stopped';
+
+export interface WorkforceTaskStep {
+  id: string;
+  taskId: string;
+  orderIndex: number;
+  title: string;
+  description?: string;
+  assigneeType: 'lead' | 'subagent';
+  assigneeLabel: string;
+  status: TaskStepStatus;
+  subagentRunId?: string;
+  workspacePath?: string;
+  summary?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export interface WorkforceTask {
+  id: string;
+  orgId: string;
+  title: string;
+  objective: string;
+  status: TaskStatus;
+  leadBotId: string;
+  channelId: string;
+  createdByUserId: string;
+  planSummary?: string;
+  planApprovedByUserId?: string;
+  planApprovedAt?: string;
+  guardrailTriggered: boolean;
+  estimatedUsd: number;
+  steps: WorkforceTaskStep[];
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface SubagentLogEntry {
+  at: string;
+  kind: 'info' | 'tool' | 'policy' | 'review' | 'error';
+  summary: string;
+}
+
+export interface SubagentRunRecord {
+  id: string;
+  orgId: string;
+  taskId?: string;
+  taskStepId?: string;
+  parentRunId: string;
+  parentBotId: string;
+  channelId: string;
+  actorUserId: string;
+  name: string;
+  role: 'worker' | 'reviewer';
+  objective: string;
+  status: 'running' | 'revising' | 'completed' | 'stopped' | 'failed';
+  workspacePath: string;
+  isolationMode: 'git_worktree' | 'isolated_dir';
+  allowedCapabilities: string[];
+  blockedCapabilities: string[];
+  grantIds: string[];
+  grantsRevoked: boolean;
+  guardrailTriggered: boolean;
+  revisionCount: number;
+  reviewVerdict?: 'PASS' | 'REVISE';
+  outputSummary?: string;
+  logs: SubagentLogEntry[];
+  startedAt: string;
+  completedAt?: string;
+}
+
+export interface HumanDecisionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface HumanDecision {
+  id: string;
+  orgId: string;
+  channelId: string;
+  taskId?: string;
+  runId?: string;
+  botId: string;
+  actorUserId: string;
+  title: string;
+  question: string;
+  reason?: string;
+  options: HumanDecisionOption[];
+  allowFreeform: boolean;
+  status: 'pending' | 'resolved' | 'dismissed';
+  selectedOptionId?: string;
+  freeformText?: string;
+  resolvedByUserId?: string;
+  resolvedAt?: string;
+  createdAt: string;
+}
+
+export interface VisibilityPrincipalEntry {
+  userId: string;
+  displayName: string;
+  email: string;
+  roleLabel: string;
+  reason: string;
+  access: WatchtowerVisibility | 'owner' | 'audit_log_only';
+  canReply: boolean;
+  canSeeMessages: boolean;
+  canSeeMetadata: boolean;
+}
+
+export interface VisibilityReport {
+  scope: 'global' | 'channel';
+  channelId?: string;
+  channelName?: string;
+  channelKind?: string;
+  level: WatchtowerVisibility;
+  inheritedFromGlobal?: boolean;
+  examplePreview: string;
+  people: VisibilityPrincipalEntry[];
+  botDefaults?: Array<{ botId: string; botName: string; visibility: WatchtowerVisibility }>;
+}
+
+export interface WatchtowerNeedsYouItem {
+  kind: 'approval' | 'decision' | 'plan_approval' | 'computer_takeover';
+  id: string;
+  channelId: string;
+  channelName: string;
+  botId: string;
+  botName: string;
+  botSlug: string;
+  title: string;
+  summary: string;
+  guardrailTriggered: boolean;
+  createdAt: string;
+  approval?: Approval;
+  decision?: HumanDecision;
+  task?: WorkforceTask;
+  takeover?: ComputerTakeoverRequest;
+}
+
+export type ArtifactKind =
+  | 'document'
+  | 'slide_deck'
+  | 'spreadsheet'
+  | 'dashboard'
+  | 'html_app'
+  | 'diagram'
+  | 'code_bundle';
+
+export interface ArtifactVersion {
+  id: string;
+  artifactId: string;
+  version: number;
+  content: string;
+  changeNote?: string;
+  createdById: string;
+  createdAt: string;
+}
+
+export interface ArtifactComment {
+  id: string;
+  artifactId: string;
+  orgId: string;
+  authorUserId: string;
+  authorName: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface WorkforceArtifact {
+  id: string;
+  orgId: string;
+  channelId: string;
+  taskId?: string;
+  botId: string;
+  createdByUserId: string;
+  title: string;
+  kind: ArtifactKind;
+  mimeType: string;
+  summary?: string;
+  currentVersion: number;
+  content: string;
+  guardrailTriggered: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ComputerTakeoverRequest {
+  id: string;
+  orgId: string;
+  channelId: string;
+  botId: string;
+  scopeKey: string;
+  actorUserId: string;
+  reason: string;
+  url?: string;
+  status: 'pending' | 'resolved' | 'dismissed';
+  resolvedByUserId?: string;
+  resolvedAt?: string;
+  createdAt: string;
+}
+
+export interface ComputerFileEntry {
+  path: string;
+  sizeBytes: number;
+  modifiedAt: string;
+}
+
+export interface WatchtowerRunningItem {
+  kind: 'run' | 'task';
+  id: string;
+  runId?: string;
+  taskId?: string;
+  channelId: string;
+  channelName: string;
+  botId: string;
+  botName: string;
+  botSlug: string;
+  actorUserId: string;
+  actorName: string;
+  title: string;
+  currentStep: string;
+  subagentsActive: number;
+  subagentsTotal: number;
+  guardrailTriggered: boolean;
+  startedAt: string;
+  canStop: boolean;
+}
+
+export interface WatchtowerOtherWorkItem {
+  id: string;
+  channelId: string;
+  channelName: string;
+  channelKind: string;
+  botId: string;
+  botName: string;
+  botSlug: string;
+  requesterUserId: string;
+  requesterName: string;
+  visibility: WatchtowerVisibility;
+  canOpenThread: boolean;
+  canReply: boolean;
+  status: 'running' | 'waiting' | 'idle' | 'completed';
+  summary?: string;
+  capabilitiesUsed: string[];
+  guardrailTriggered: boolean;
+  lastActivityAt: string;
+}
+
+export interface WatchtowerSnapshot {
+  needsYou: WatchtowerNeedsYouItem[];
+  runningNow: WatchtowerRunningItem[];
+  workingForOthers: WatchtowerOtherWorkItem[];
+  globalVisibility: WatchtowerVisibility;
+  counts: {
+    needsYou: number;
+    runningNow: number;
+    workingForOthers: number;
+  };
+}
+
 export interface WorkspaceState {
   orgId: string;
   orgFrozen?: boolean;
@@ -472,9 +762,24 @@ export interface WorkspaceState {
   bridges?: MessagingBridgeSnapshot[];
   workspaceRetention?: WorkspaceRetentionPolicy;
   workspaceArchives?: WorkspaceArchiveRecord[];
+  tasks?: WorkforceTask[];
+  subagentRuns?: SubagentRunRecord[];
+  decisions?: HumanDecision[];
+  watchtower?: WatchtowerSnapshot;
+  artifacts?: WorkforceArtifact[];
+  takeoverRequests?: ComputerTakeoverRequest[];
 }
 
-export type NavTab = 'workspace' | 'approvals' | 'apps' | 'automations' | 'activity' | 'settings';
+export type NavTab =
+  | 'workspace'
+  | 'watchtower'
+  | 'tasks'
+  | 'artifacts'
+  | 'approvals'
+  | 'apps'
+  | 'automations'
+  | 'activity'
+  | 'settings';
 export type SettingsSubTab = 'preferences' | 'team' | 'workspace';
 export type ThemeMode = 'system' | 'light' | 'dark';
 
@@ -489,10 +794,17 @@ export const ALL_COWORKER_CAPABILITIES = [
   'mail_send',
   'computer_navigate',
   'computer_shell',
+  'computer_request_human',
   'connector_search_tools',
   'connector_invoke',
   'bot_handoff',
   'human_ask',
+  'task_create',
+  'task_step_update',
+  'subagent_run',
+  'artifact_create',
+  'artifact_update',
+  'artifact_export',
 ];
 
 export const SETUP_COWORKER_CAPABILITIES = [
@@ -509,7 +821,17 @@ export const PREF_THEME_KEY = 'gb_theme_mode';
 export function readInitialTab(): NavTab {
   if (typeof window === 'undefined') return 'workspace';
   const q = new URLSearchParams(window.location.search).get('tab');
-  if (q === 'workspace' || q === 'approvals' || q === 'apps' || q === 'automations' || q === 'activity' || q === 'settings') {
+  if (
+    q === 'workspace' ||
+    q === 'watchtower' ||
+    q === 'tasks' ||
+    q === 'artifacts' ||
+    q === 'approvals' ||
+    q === 'apps' ||
+    q === 'automations' ||
+    q === 'activity' ||
+    q === 'settings'
+  ) {
     return q;
   }
   // Backward-compatible aliases for old tab links

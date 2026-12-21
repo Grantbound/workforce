@@ -31,6 +31,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
   } = opts;
 
   const [messagesByChannel, setMessagesByChannel] = useState<Record<string, Message[]>>({});
+  const [channelCanReplyByChannel, setChannelCanReplyByChannel] = useState<Record<string, boolean>>({});
   const [liveRunsByChannel, setLiveRunsByChannel] = useState<Record<string, LiveAgUiRun>>({});
   const [sendingChannels, setSendingChannels] = useState<Record<string, boolean>>({});
   const [sseConnected, setSseConnected] = useState(false);
@@ -53,7 +54,12 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
     if (!cid) return;
     try {
       const { ok, data } = await workforceApi.fetchChannelMessages(cid);
-      if (ok) setMessagesByChannel((prev) => ({ ...prev, [cid]: data.messages }));
+      if (ok) {
+        setMessagesByChannel((prev) => ({ ...prev, [cid]: data.messages }));
+        if (typeof data.canReply === 'boolean') {
+          setChannelCanReplyByChannel((prev) => ({ ...prev, [cid]: data.canReply as boolean }));
+        }
+      }
     } catch {
       // Offline
     }
@@ -61,6 +67,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
 
   const resetRealtimeState = useCallback(() => {
     setMessagesByChannel({});
+    setChannelCanReplyByChannel({});
     setLiveRunsByChannel({});
   }, []);
 
@@ -176,11 +183,21 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
       'guardrail_armed',
       'run_completed',
       'run_killed',
+      'run_stopped',
       'org_resumed',
       'computer_updated',
       'checkpoint_reverted',
       'memory_proposed',
       'group_updated',
+      'task_updated',
+      'subagent_updated',
+      'decision_required',
+      'decision_resolved',
+      'visibility_updated',
+      'artifact_created',
+      'artifact_updated',
+      'takeover_required',
+      'takeover_resolved',
     ]) {
       es.addEventListener(t, onWorkspaceEvent);
     }
@@ -285,6 +302,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
 
   return {
     messagesByChannel,
+    channelCanReplyByChannel,
     liveRunsByChannel,
     sendingChannels,
     sseConnected,
