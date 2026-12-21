@@ -14,6 +14,10 @@ import type { ArtifactKind, WorkforceArtifact } from './types.js';
 export const ARTIFACT_SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; base-uri 'none'";
 
+/** Meta-tag CSP omits `frame-ancestors` (enforced via HTTP header; disallowed in `<meta>` per CSP3 spec). */
+export const ARTIFACT_SANDBOX_META_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+
 export const VALID_ARTIFACT_KINDS = new Set<ArtifactKind>([
   'document',
   'slide_deck',
@@ -146,7 +150,7 @@ function renderBasicMarkdownToHtml(md: string): string {
  * suitable for `<iframe sandbox="allow-scripts">` preview.
  */
 export function renderArtifactHtml(artifact: WorkforceArtifact): string {
-  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(ARTIFACT_SANDBOX_CSP)}">`;
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(ARTIFACT_SANDBOX_META_CSP)}">`;
 
   if (artifact.kind === 'html_app' || artifact.kind === 'dashboard') {
     const cleaned = stripExternalMediaFromHtml(artifact.content);

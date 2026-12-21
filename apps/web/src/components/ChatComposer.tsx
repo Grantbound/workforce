@@ -121,6 +121,7 @@ function ChatComposerInner(props: Props) {
             <button
               key={sk.id}
               type="button"
+              role="option"
               className="w7-skill-picker-item"
               onClick={() => {
                 setDraft(`/${sk.slug} `);

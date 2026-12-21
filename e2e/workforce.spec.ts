@@ -20,14 +20,18 @@ async function getFreePort(): Promise<number> {
 }
 
 async function startWorkforceProcess(dataDir: string, port: number): Promise<ChildProcess> {
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GRANTBOUND_DATA_DIR: dataDir,
+    HOST: '127.0.0.1',
+    GRANTBOUND_DISABLE_BRIDGE_OUTBOUND: '1',
+  };
+  delete childEnv.GEMINI_API_KEY;
+  delete childEnv.OPENAI_API_KEY;
+  delete childEnv.ANTHROPIC_API_KEY;
   const child = spawn(process.execPath, [CLI_ENTRY, 'serve', '--port', String(port)], {
     cwd: process.cwd(),
-    env: {
-      ...process.env,
-      GRANTBOUND_DATA_DIR: dataDir,
-      HOST: '127.0.0.1',
-      GRANTBOUND_DISABLE_BRIDGE_OUTBOUND: '1',
-    },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -272,6 +276,9 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await expect(page.getByRole('heading', { name: 'Apps & AI Models' })).toBeVisible();
     const slackRow = page.locator('tr', { hasText: 'Slack' });
     await slackRow.getByRole('button', { name: 'Connect' }).click();
+    const connectSlackModal = page.getByRole('dialog', { name: 'Connect Slack Enterprise Grid' });
+    await expect(connectSlackModal).toBeVisible();
+    await connectSlackModal.getByRole('button', { name: 'Connect Slack Enterprise Grid' }).click();
     await expect(slackRow.getByText('Connected', { exact: true })).toBeVisible();
     await slackRow.locator('.bot-grant-chip', { hasText: 'Ops Helper' }).click();
 
@@ -283,9 +290,9 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await expect(page.locator('tr', { hasText: 'Linear' })).toBeVisible();
 
     // 2b. Messaging Channels: Add coworker to Slack (Events API) and Microsoft Teams
-    await page.getByRole('button', { name: '+ Add to Slack / Teams' }).click();
+    await page.getByRole('button', { name: '+ Add Messaging Bridge' }).click();
     const bridgeModal = page.locator('.modal-sheet');
-    await bridgeModal.getByPlaceholder('e.g. Ops Helper in #it-helpdesk').fill('Ops Helper in Slack');
+    await bridgeModal.getByPlaceholder('e.g. Ops Helper on Slack').fill('Ops Helper in Slack');
     await bridgeModal.locator('label', { hasText: 'Connection Mode' }).locator('select').selectOption('events_api');
     await bridgeModal.getByPlaceholder('xoxb-...').fill('xoxb-e2e-secret-token');
     await bridgeModal.getByPlaceholder('Used to verify incoming Slack webhook requests').fill('slack-e2e-signing-secret');
@@ -299,12 +306,12 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await slackBridgeRow.getByRole('button', { name: 'Enable' }).click();
     await expect(slackBridgeRow.getByText('Active')).toBeVisible();
 
-    await page.getByRole('button', { name: '+ Add to Slack / Teams' }).click();
+    await page.getByRole('button', { name: '+ Add Messaging Bridge' }).click();
     await bridgeModal.getByRole('button', { name: 'Microsoft Teams', exact: true }).click();
-    await bridgeModal.getByPlaceholder('e.g. Ops Helper in Teams').fill('Ops Helper in Teams');
+    await bridgeModal.getByPlaceholder('e.g. Ops Helper on Microsoft Teams').fill('Ops Helper in Teams');
     await bridgeModal.getByPlaceholder('00000000-0000-0000-0000-000000000000').fill('11111111-2222-3333-4444-555555555555');
     await bridgeModal.getByPlaceholder('Saved encrypted locally').fill('teams-e2e-client-secret');
-    await bridgeModal.getByRole('button', { name: 'Connect to Teams' }).click();
+    await bridgeModal.getByRole('button', { name: 'Connect to Microsoft Teams' }).click();
 
     const teamsBridgeRow = page.locator('tr', { hasText: 'Ops Helper in Teams' });
     await expect(teamsBridgeRow).toBeVisible();
@@ -444,6 +451,163 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await expect(page.locator('.sidebar')).toContainText('Alex Rivera');
     await expect(page.locator('.sidebar .coworker-item', { hasText: 'Ops Helper' })).toBeVisible();
     await expect(page.locator('.sidebar .channel-btn', { hasText: '#revenue-war-room' })).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('Waves 5-7 E2E: Watchtower, 4-level Visibility, Computer 2.0 Files, Sandboxed Artifacts, Skills /slash Picker, AG-UI SSRF, Browser Login Vault & Conditional Routines', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    let expectingBlockedHttp = false;
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        if (expectingBlockedHttp && msg.text().includes('status of 403')) return;
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Quick onboarding with one coworker
+    await page.goto(baseUrl);
+    await page.getByPlaceholder('e.g. Alex Rivera').fill('Alex Admin');
+    await page.getByPlaceholder('alex@company.com').fill('alex@acme.test');
+    await page.getByPlaceholder('Choose a login password').fill('admin-secret-123');
+    await page.getByRole('button', { name: /Next: Choose AI Model/i }).click();
+    await page.getByRole('button', { name: 'Skip for now' }).click();
+    await page.getByRole('button', { name: /Set Up Manually/i }).click();
+    await page.getByPlaceholder('e.g. Operations Assistant').fill('Deal Analyst');
+    await page.getByRole('button', { name: /Enter Workspace/i }).click();
+    await expect(page.getByRole('heading', { name: 'Deal Analyst' })).toBeVisible();
+
+    // 1. Wave 5: 4-Level Visibility Modal (named people + live example preview + Read only cannot reply)
+    await page.getByRole('button', { name: 'Visibility' }).click();
+    const visModal = page.getByRole('dialog', { name: 'Visibility settings' });
+    await expect(visModal).toBeVisible();
+    await expect(visModal.getByText('Private (Off)')).toBeVisible();
+    await expect(visModal.getByText('Status only')).toBeVisible();
+    await expect(visModal.getByText('Read only (cannot reply)')).toBeVisible();
+    await expect(visModal.getByText('Read & reply')).toBeVisible();
+    await expect(visModal.getByText('Example — What they see')).toBeVisible();
+    await expect(visModal.getByText('Alex Admin')).toBeVisible();
+    await visModal.getByRole('button', { name: /Read only \(cannot reply\)/i }).click();
+    await expect(visModal.getByText(/reply box is disabled/i)).toBeVisible();
+    await visModal.getByRole('button', { name: 'Save Visibility' }).click();
+    await expect(visModal).toHaveCount(0);
+
+    // Watchtower & Tasks views render cleanly
+    await page.locator('.nav-item', { hasText: 'Watchtower' }).click();
+    await expect(page.getByRole('heading', { name: 'Watchtower' })).toBeVisible();
+    await page.locator('.nav-item', { hasText: 'Tasks' }).click();
+    await expect(page.getByRole('heading', { name: 'Tasks' })).toBeVisible();
+
+    // 2. Wave 6: Computer 2.0 Files tab + interactive Takeover
+    await page.locator('.sidebar .coworker-select-btn', { hasText: 'Deal Analyst' }).click();
+    await page.locator('.composer-input').fill('write note Northstar Bio Q4 Pricing');
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(page.locator('.message-feed')).toContainText('Northstar Bio Q4 Pricing');
+
+    await page.getByRole('button', { name: 'Show Computer' }).click();
+    await expect(page.locator('.computer-pane')).toBeVisible();
+    await page.getByRole('button', { name: 'Files', exact: true }).click();
+    await expect(page.locator('.computer-pane')).toContainText('notes/latest.md');
+    await page.locator('.computer-pane').getByRole('button', { name: /notes\/latest\.md/i }).click();
+    await expect(page.locator('.computer-pane')).toContainText('Northstar Bio Q4 Pricing');
+    await page.getByRole('button', { name: 'Screen', exact: true }).click();
+    await page.getByRole('button', { name: 'Take Over Screen' }).click();
+    await expect(page.getByRole('button', { name: 'Hand Back Control' })).toBeVisible();
+    await page.getByRole('button', { name: 'Hand Back Control' }).click();
+    await page.getByRole('button', { name: 'Hide Computer', exact: true }).click();
+
+    // Create a First-Class Artifact via authenticated session API & verify Artifacts view + zero-exfil iframe
+    const createdArtifact = await page.evaluate(async () => {
+      const stateRes = await fetch('/api/v1/orgs/default/state');
+      const state = (await stateRes.json()) as { channels: Array<{ id: string }>; bots: Array<{ id: string }> };
+      const res = await fetch('/api/v1/orgs/default/artifacts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channelId: state.channels[0]!.id,
+          botId: state.bots[0]!.id,
+          title: 'Q4 Deal Desk Memo',
+          kind: 'document',
+          content: '# Q4 Deal Memo\n\nNorthstar Bio 24-month commitment approved at 12% discount.',
+        }),
+      });
+      return res.status;
+    });
+    expect(createdArtifact).toBe(201);
+
+    await page.locator('.nav-item', { hasText: 'Artifacts' }).click();
+    await expect(page.getByRole('heading', { name: 'Artifacts' })).toBeVisible();
+    await expect(page.getByText('Q4 Deal Desk Memo').first()).toBeVisible();
+    await expect(page.locator('iframe[sandbox="allow-scripts"]').first()).toBeVisible();
+
+    // 3. Wave 7: Skills Registry, External AG-UI SSRF Preflight, and Zero-Exposure Browser Login Vault
+    await page.locator('.nav-item', { hasText: 'Apps & AI Models' }).click();
+    await expect(page.getByRole('heading', { name: 'Skills Registry (SKILL.md)' })).toBeVisible();
+
+    // 3a. Create a Skill
+    await page.getByRole('button', { name: '+ New Skill' }).click();
+    const skillModal = page.getByRole('dialog', { name: 'New Skill' });
+    await skillModal.getByPlaceholder('e.g. Deal Risk Checklist').fill('Deal Risk Checklist');
+    await skillModal.getByPlaceholder('deal-risk').fill('deal-risk');
+    await skillModal.getByPlaceholder('What this skill guides the coworker to do').fill('Audit multi-year discount terms');
+    await skillModal.locator('textarea').fill('1. Check ARR floor\n2. Flag liability caps');
+    await skillModal.getByRole('button', { name: 'Save Skill' }).click();
+    await expect(page.locator('tr', { hasText: '/deal-risk' })).toBeVisible();
+
+    // 3b. External AG-UI SSRF preflight blocks cloud IMDS in live UI
+    await page.getByRole('button', { name: '+ Register External Agent' }).click();
+    const remoteModal = page.getByRole('dialog', { name: 'Register External AG-UI Agent' });
+    await remoteModal.getByPlaceholder('https://agents.internal.acme.com/agui').fill('http://169.254.169.254/latest/meta-data/');
+    expectingBlockedHttp = true;
+    await remoteModal.getByRole('button', { name: 'Test SSRF' }).click();
+    await expect(remoteModal.getByText(/Blocked:.*REMOTE_AGUI_SSRF_BLOCKED/i)).toBeVisible();
+    expectingBlockedHttp = false;
+    await remoteModal.getByRole('button', { name: 'Cancel' }).click();
+
+    // 3c. Zero-Exposure Browser Login Vault stores password encrypted & never renders plaintext in DOM
+    const SECRET_PWD = 'E2E-ZeroExposure-Pwd-7741!';
+    await page.getByRole('button', { name: '+ Add Website Login' }).click();
+    const loginModal = page.getByRole('dialog', { name: 'Add Website Login' });
+    await loginModal.getByPlaceholder('e.g. Acme Billing Portal').fill('Acme Billing Portal');
+    await loginModal.getByPlaceholder('billing.acme.internal').fill('billing.acme.internal');
+    await loginModal.getByPlaceholder('ops@acme.com').fill('finance@acme.test');
+    await loginModal.locator('input[type="password"]').fill(SECRET_PWD);
+    await loginModal.getByRole('button', { name: 'Store in KMS Vault' }).click();
+    const loginRow = page.locator('tr', { hasText: 'Acme Billing Portal' });
+    await expect(loginRow).toBeVisible();
+    await expect(loginRow.getByText('KMS Encrypted')).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(SECRET_PWD);
+
+    // 3d. Chat Composer `/skill` slash-command picker inserts `/deal-risk `
+    await page.locator('.sidebar .coworker-select-btn', { hasText: 'Deal Analyst' }).click();
+    const composer = page.locator('.composer-input');
+    await composer.fill('/');
+    const skillPicker = page.getByRole('listbox', { name: 'Skills' });
+    await expect(skillPicker).toBeVisible();
+    await skillPicker.getByRole('option', { name: /\/deal-risk/i }).click();
+    await expect(composer).toHaveValue('/deal-risk ');
+    await composer.fill('/deal-risk write note Reviewed terms');
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(page.locator('.message-feed')).toContainText('Reviewed terms');
+
+    // 3e. Conditional Routine (`Only if` + Notify Only mode)
+    await page.locator('.nav-item', { hasText: 'Automations' }).click();
+    await page.getByRole('button', { name: '+ New Automation' }).click();
+    const routineModal = page.locator('.modal-sheet');
+    await routineModal.getByPlaceholder('e.g. Morning Pipeline Summary').fill('Critical Alert Watch');
+    await routineModal.locator('label', { hasText: 'Execution Mode' }).locator('select').selectOption('notify_only');
+    await routineModal.getByPlaceholder('e.g. severity or *').fill('severity');
+    await routineModal.getByPlaceholder('e.g. critical').fill('critical');
+    await routineModal.getByPlaceholder('e.g. Summarize open deals and flag any blockers').fill('Summarize critical alerts');
+    await routineModal.getByRole('button', { name: 'Create Automation' }).click();
+    const condRow = page.locator('tr', { hasText: 'Critical Alert Watch' });
+    await expect(condRow).toBeVisible();
+    await expect(condRow).toContainText(/Notify Only|Only if/i);
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
