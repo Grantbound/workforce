@@ -38,6 +38,12 @@ import {
   type EncryptedBackupEnvelope,
 } from './backup.js';
 import { chunkTextForAgUi, type ActiveRunState, type AgUiEvent } from './agui.js';
+import {
+  defaultMimeForArtifactKind,
+  exportArtifact,
+  normalizeArtifactKind,
+  type ArtifactExportFormat,
+} from './artifacts.js';
 import { createWorkforceAdminHandlers } from './bot-admin.js';
 import { MessagingBridgeManager } from './bridges.js';
 import { projectAuthorizedView } from './generative-ui.js';
@@ -54,27 +60,55 @@ import { logStructured, WorkforceTracer } from './observability.js';
 import type { PostgresWorkforceStore } from './postgres-adapter.js';
 import { WebPushService, type PushSubscriptionRecord, type VapidKeyPair } from './push.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
+import { invokeRemoteAguiAgent, validateRemoteAguiUrl } from './remote-agui.js';
 import { RoutineScheduler } from './routines.js';
 import { S3WormArchiver, type S3ArchiveResult } from './s3-archiver.js';
 import { BotWorkspaceSandbox } from './sandbox.js';
 import { SiemPushForwarder } from './siem.js';
 import { WorkforceStore, type PersistedModelEndpoint, type WorkforceBackupSnapshot } from './store.js';
+import { runParallelSubagents, SubagentRegistry } from './subagents.js';
+import {
+  buildVisibilityReport,
+  buildWatchtowerSnapshot,
+  DEFAULT_SUBAGENT_LIMITS,
+  evaluateChannelVisibilityAccess,
+  normalizeSubagentLimits,
+  normalizeVisibility,
+} from './watchtower.js';
 import type {
+  ArtifactComment,
+  ArtifactKind,
+  ArtifactVersion,
   BotProfile,
   BotShare,
+  BrowserLoginEntry,
   Channel,
   ChannelGuardrailState,
   ChannelMessage,
   ChannelPermissions,
+  ComputerTakeoverRequest,
   CredentialKind,
   EffectivePermissionReport,
+  HumanDecision,
+  HumanDecisionOption,
   InitiatorKind,
   MemoryItem,
   MemoryScope,
   PendingApproval,
+  RemoteAguiConfig,
   SignedRunAssertion,
+  SkillScope,
+  SubagentLimitsConfig,
+  SubagentRunRecord,
+  VisibilityReport,
+  WatchtowerSnapshot,
+  WatchtowerVisibility,
+  WorkforceArtifact,
   WorkforceGroup,
   WorkforceRole,
+  WorkforceSkill,
+  WorkforceTask,
+  WorkforceTaskStep,
   WorkforceUser,
   WorkspaceArchiveRecord,
   WorkspaceRetentionPolicy,
@@ -196,6 +230,7 @@ export class WorkforceEngine {
   readonly kernel: GrantboundKernel;
   readonly modelRouter: ModelRouter;
   readonly killSwitch: KillSwitchController;
+  readonly subagents = new SubagentRegistry();
   readonly realtime: RealtimeBus;
   readonly routines: RoutineScheduler;
   readonly bridges: MessagingBridgeManager;
@@ -444,21 +479,152 @@ export class WorkforceEngine {
           };
         },
         askHuman: (input) => {
-          const bot = this.store.getBot(input.botId, this.orgId);
-          const reasonSuffix = input.reason ? `\n\n_Reason: ${input.reason}_` : '';
-          const msg: ChannelMessage = {
-            id: `msg_${randomUUID()}`,
-            orgId: this.orgId,
+          const created = this.createHumanDecision({
             channelId: input.channelId,
-            authorId: input.botId,
-            authorType: 'bot',
-            authorName: bot?.name ?? 'Coworker',
-            content: `**Question for you:** ${input.question}${reasonSuffix}`,
-            createdAt: new Date().toISOString(),
+            botId: input.botId,
+            actorUserId: input.actorUserId,
+            title: input.title ?? 'Decision needed',
+            question: input.question,
+            reason: input.reason,
+            options: input.options,
+            allowFreeform: input.allowFreeform,
+            taskId: input.taskId,
+            runId: input.runId,
+          });
+          return {
+            decisionId: created.decision.id,
+            messageId: created.message.id,
+            question: input.question,
+            reason: input.reason,
           };
-          this.store.appendMessage(msg);
-          this.realtime.publish(input.channelId, 'message_created', { message: msg });
-          return { messageId: msg.id, question: input.question, reason: input.reason };
+        },
+      },
+      taskHandlers: {
+        createTask: (input) => {
+          const created = this.createTask({
+            title: input.title,
+            objective: input.objective,
+            leadBotId: input.botId,
+            createdByUserId: input.actorUserId,
+            channelId: input.channelId,
+            planSummary: input.planSummary,
+            requirePlanApproval: input.requirePlanApproval,
+            steps: input.steps,
+          });
+          return {
+            taskId: created.task.id,
+            channelId: created.channel.id,
+            status: created.task.status,
+            stepIds: created.task.steps.map((s) => s.id),
+          };
+        },
+        updateTaskStep: (input) => {
+          const updated = this.updateTaskStep(input);
+          return { taskId: updated.id, status: updated.status };
+        },
+        runSubagents: async (input) => {
+          const res = await this.runSubagentsForChannel(input);
+          return {
+            runs: res.runs.map((r) => ({
+              id: r.id,
+              name: r.name,
+              role: r.role,
+              status: r.status,
+              reviewVerdict: r.reviewVerdict,
+              outputSummary: r.outputSummary,
+              grantsRevoked: r.grantsRevoked,
+            })),
+            guardrailTriggered: res.guardrailTriggered,
+            reviewerVerdict: res.reviewerVerdict,
+          };
+        },
+      },
+      artifactHandlers: {
+        createArtifact: (input) => {
+          const artifact = this.createArtifact({
+            channelId: input.channelId,
+            taskId: input.taskId,
+            botId: input.botId,
+            createdByUserId: input.actorUserId,
+            title: input.title,
+            kind: normalizeArtifactKind(input.kind),
+            content: input.content,
+            summary: input.summary,
+            guardrailTriggered: input.guardrailTriggered,
+            fromBotCapability: true,
+          });
+          return {
+            artifactId: artifact.id,
+            version: artifact.currentVersion,
+            title: artifact.title,
+            kind: artifact.kind,
+          };
+        },
+        updateArtifact: (input) => {
+          const updated = this.updateArtifact({
+            artifactId: input.artifactId,
+            actorId: input.actorId,
+            fromBotCapability: true,
+            content: input.content,
+            changeNote: input.changeNote,
+            title: input.title,
+            summary: input.summary,
+          });
+          return {
+            artifactId: updated.id,
+            version: updated.currentVersion,
+            title: updated.title,
+          };
+        },
+        exportArtifact: (input) => {
+          const fmt = (['md', 'html', 'csv', 'xls', 'doc', 'json'].includes(input.format)
+            ? input.format
+            : 'md') as ArtifactExportFormat;
+          const exported = this.exportArtifactForUser(input.artifactId, input.actorUserId, fmt);
+          return {
+            filename: exported.filename,
+            contentType: exported.contentType,
+            bytes: Buffer.byteLength(exported.body, 'utf8'),
+          };
+        },
+        requestComputerHuman: (input) => {
+          const req = this.requestComputerHumanTakeover({
+            channelId: input.channelId,
+            botId: input.botId,
+            scopeKey: input.scopeKey,
+            actorUserId: input.actorUserId,
+            reason: input.reason,
+            url: input.url,
+          });
+          return {
+            takeoverId: req.takeover.id,
+            status: req.takeover.status,
+            messageId: req.message.id,
+          };
+        },
+      },
+      ecosystemHandlers: {
+        proposeSkill: (input) => {
+          const skill = this.createSkill({
+            slug: input.slug,
+            name: input.name,
+            description: input.description,
+            instructions: input.instructions,
+            scope: input.scope,
+            botId: input.botId,
+            ownerUserId: input.actorUserId,
+            proposedByBot: true,
+          });
+          return { skillId: skill.id, slug: skill.slug, status: skill.status };
+        },
+        fillBrowserLogin: async (input) => {
+          return this.fillBrowserLogin({
+            loginId: input.loginId,
+            botId: input.botId,
+            scopeKey: input.scopeKey,
+            actorUserId: input.actorUserId,
+            fromCapability: true,
+          });
         },
       },
       setupHandlers: {
@@ -577,7 +743,7 @@ export class WorkforceEngine {
     }
   }
 
-  private getVaultDlpSecrets(): Array<{ name: string; value: string }> {
+  getVaultDlpSecrets(): Array<{ name: string; value: string }> {
     const out: Array<{ name: string; value: string }> = [];
     for (const meta of this.vault.listMetadata(this.orgId)) {
       if (meta.provider !== 'local-aes256') continue;
@@ -1455,6 +1621,8 @@ export class WorkforceEngine {
     dailyBudgetUsd?: number;
     dailyBudgetTokens?: number;
     modelEndpointId?: string;
+    runtimeKind?: 'native' | 'remote_agui';
+    remoteAguiConfig?: RemoteAguiConfig;
   }): BotProfile {
     const owner = this.store.getUser(input.ownerUserId, this.orgId);
     const ownerIsAdmin = owner ? this.kernel.isOrgAdmin(owner) : false;
@@ -1472,10 +1640,19 @@ export class WorkforceEngine {
       'mail_send',
       'computer_navigate',
       'computer_shell',
+      'computer_request_human',
       'connector_search_tools',
       'connector_invoke',
       'bot_handoff',
       'human_ask',
+      'task_create',
+      'task_step_update',
+      'subagent_run',
+      'artifact_create',
+      'artifact_update',
+      'artifact_export',
+      'skill_propose',
+      'vault_browser_fill',
     ];
     // Enforce privileged provisioning policy through @grantbound/core (`cp.bot.provision_privileged`)
     const ownerCanProvisionPrivileged = owner ? this.kernel.canProvisionPrivilegedBot(owner) : false;
@@ -1496,6 +1673,25 @@ export class WorkforceEngine {
       }
     }
 
+    const runtimeKind = input.runtimeKind === 'remote_agui' ? 'remote_agui' : 'native';
+    let remoteAguiConfig: RemoteAguiConfig | undefined;
+    if (runtimeKind === 'remote_agui') {
+      if (!input.remoteAguiConfig?.endpointUrl?.trim()) {
+        throw new Error('REMOTE_AGUI_ENDPOINT_REQUIRED: endpointUrl is required for remote_agui coworkers.');
+      }
+      const pre = validateRemoteAguiUrl(input.remoteAguiConfig.endpointUrl, {
+        allowPrivateLoopback: input.remoteAguiConfig.allowPrivateLoopback === true,
+      });
+      if (!pre.allowed) throw new Error(pre.reason ?? 'REMOTE_AGUI_SSRF_BLOCKED');
+      remoteAguiConfig = {
+        endpointUrl: pre.normalizedUrl!,
+        authSecretId: input.remoteAguiConfig.authSecretId?.trim() || undefined,
+        frameworkLabel: input.remoteAguiConfig.frameworkLabel?.trim() || 'External AG-UI',
+        timeoutMs: input.remoteAguiConfig.timeoutMs,
+        allowPrivateLoopback: input.remoteAguiConfig.allowPrivateLoopback === true,
+      };
+    }
+
     const bot: BotProfile = {
       id: input.id ?? `bot_${randomUUID()}`,
       orgId: this.orgId,
@@ -1511,6 +1707,9 @@ export class WorkforceEngine {
       dailyBudgetUsd: input.dailyBudgetUsd ?? 5.0,
       dailyBudgetTokens: input.dailyBudgetTokens ?? 500_000,
       frozen: false,
+      subagentLimits: { ...DEFAULT_SUBAGENT_LIMITS },
+      runtimeKind,
+      remoteAguiConfig,
       createdAt: new Date().toISOString(),
     };
     this.store.saveBot(bot);
@@ -1531,6 +1730,8 @@ export class WorkforceEngine {
       allowedCapabilities?: string[];
       dailyBudgetUsd?: number;
       dailyBudgetTokens?: number;
+      runtimeKind?: 'native' | 'remote_agui';
+      remoteAguiConfig?: RemoteAguiConfig | null;
     },
   ): BotProfile {
     const bot = this.store.getBot(botId, this.orgId);
@@ -1572,6 +1773,23 @@ export class WorkforceEngine {
       }
     }
 
+    const nextRuntimeKind = patch.runtimeKind ?? bot.runtimeKind ?? 'native';
+    let nextRemoteConfig = patch.remoteAguiConfig === null ? undefined : patch.remoteAguiConfig ?? bot.remoteAguiConfig;
+    if (nextRuntimeKind === 'remote_agui') {
+      if (!nextRemoteConfig?.endpointUrl?.trim()) {
+        throw new Error('REMOTE_AGUI_ENDPOINT_REQUIRED: endpointUrl is required for remote_agui coworkers.');
+      }
+      const pre = validateRemoteAguiUrl(nextRemoteConfig.endpointUrl, {
+        allowPrivateLoopback: nextRemoteConfig.allowPrivateLoopback === true,
+      });
+      if (!pre.allowed) throw new Error(pre.reason ?? 'REMOTE_AGUI_SSRF_BLOCKED');
+      nextRemoteConfig = {
+        ...nextRemoteConfig,
+        endpointUrl: pre.normalizedUrl!,
+        frameworkLabel: nextRemoteConfig.frameworkLabel?.trim() || 'External AG-UI',
+      };
+    }
+
     const nextName = patch.name?.trim() ? patch.name.trim() : bot.name;
     const updated: BotProfile = {
       ...bot,
@@ -1601,6 +1819,8 @@ export class WorkforceEngine {
         patch.dailyBudgetTokens !== undefined && Number.isFinite(patch.dailyBudgetTokens) && patch.dailyBudgetTokens > 0
           ? patch.dailyBudgetTokens
           : bot.dailyBudgetTokens,
+      runtimeKind: nextRuntimeKind,
+      remoteAguiConfig: nextRemoteConfig,
     };
 
     this.store.saveBot(updated);
@@ -1954,12 +2174,18 @@ export class WorkforceEngine {
     if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${input.channelId}`);
     const actor = this.store.getUser(input.actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
-    if (!channel.memberUserIds.includes(actor.id)) {
-      throw new Error(`CHANNEL_ACCESS_DENIED: User "${actor.id}" is not a member of channel "${channel.id}".`);
-    }
     // Unconditionally enforce write-role check so read-only roles (Viewer/Auditor) cannot bypass via routine/handoff/webhook
     if (!this.kernel.canWriteWorkspace(actor)) {
       throw new Error('READ_ONLY_ROLE_DENIED: Viewer and Auditor roles have read-only access and cannot send commands to coworkers.');
+    }
+    const visAccess = this.evaluateChannelAccess(actor, channel);
+    if (!visAccess.canRead) {
+      throw new Error(`CHANNEL_ACCESS_DENIED: User "${actor.id}" is not a member of channel "${channel.id}".`);
+    }
+    if (!visAccess.canReply) {
+      throw new Error(
+        `READ_ONLY_VISIBILITY_DENIED: This conversation is shared with you as Read Only (cannot reply).`,
+      );
     }
 
     const initiatorKind = input.initiatorKind ?? 'person';
@@ -2307,9 +2533,25 @@ export class WorkforceEngine {
         (bot.egressPolicy === 'deny_all' ? 'restricted' : 'confidential');
 
       let initialChatMessages: ChatMessage[];
+      let matchedSkill: WorkforceSkill | undefined;
       if (params.resumeMessages && params.resumeMessages.length > 0) {
         initialChatMessages = params.resumeMessages;
       } else {
+        matchedSkill = lastHumanMsg ? this.resolveActiveSkillForMessage(lastHumanMsg, actor.id, bot.id) : undefined;
+        if (matchedSkill) {
+          this.store.appendAuditEvent({
+            orgId: this.orgId,
+            channelId: channel.id,
+            botId: bot.id,
+            actorId: actor.id,
+            initiatorKind,
+            credentialKind,
+            guardrailTriggered: assertion.externalInputGuardrail,
+            capability: 'skill.invoke',
+            decision: 'allowed',
+            summary: `Applied skill /${matchedSkill.slug} (${matchedSkill.name})`,
+          });
+        }
         const permissionsContext = this.buildRuntimePermissionsContext({
           bot,
           actor,
@@ -2323,6 +2565,9 @@ export class WorkforceEngine {
 
         const systemParts = [
           `You are ${bot.name}. ${bot.rolePrompt}`,
+          matchedSkill
+            ? `Active Skill (/${matchedSkill.slug} — ${matchedSkill.name}):\n${matchedSkill.instructions}`
+            : '',
           permissionsContext,
           memories.length > 0 ? `Approved memories:\n${memories.map((m) => `- [${m.scope}] ${m.content}`).join('\n')}` : '',
         ].filter(Boolean);
@@ -2366,7 +2611,198 @@ export class WorkforceEngine {
         (capId.startsWith('workforce_admin_') && channelCapCeiling.includes(WORKFORCE_MANAGE_BUNDLE_ID));
 
       let currentStepLabel = 'Thinking';
-      const loopResult = await runWorkforceBotTurn({
+      const loopResult: { text: string; messages?: ChatMessage[]; provenance?: string[] } =
+        bot.runtimeKind === 'remote_agui' && bot.remoteAguiConfig
+          ? await (async () => {
+              const cfg = bot.remoteAguiConfig!;
+              let bearerToken: string | undefined;
+              if (cfg.authSecretId) {
+                try {
+                  bearerToken = this.vault.resolveSecretForTarget(
+                    this.orgId,
+                    cfg.authSecretId,
+                    `remote_agui:${bot.id}`,
+                  );
+                } catch {
+                  bearerToken = undefined;
+                }
+              }
+              const remoteRes = await invokeRemoteAguiAgent({
+                config: cfg,
+                threadId: channel.id,
+                runId,
+                botName: bot.name,
+                messages: [
+                  { role: 'system', content: `You are ${bot.name}. ${bot.rolePrompt}` },
+                  ...history.map((m) => ({
+                    role: m.authorType === 'human' ? ('user' as const) : ('assistant' as const),
+                    content: `[${m.authorName}]: ${m.content}`,
+                  })),
+                ],
+                availableTools: effectiveTools.tools.map((t) => ({ name: t.name, description: t.description })),
+                bearerToken,
+                externalInputGuardrail: assertion.externalInputGuardrail,
+                onTextDelta: (delta) => {
+                  const safeDelta = redactOutput(delta);
+                  if (!streamedLive) {
+                    streamedLive = true;
+                    this.emitAgUi({
+                      ...baseAgUi,
+                      type: 'TEXT_MESSAGE_START',
+                      messageId: replyId,
+                      role: 'assistant',
+                      timestamp: Date.now(),
+                    });
+                  }
+                  this.emitAgUi({
+                    ...baseAgUi,
+                    type: 'TEXT_MESSAGE_CONTENT',
+                    messageId: replyId,
+                    delta: safeDelta,
+                    timestamp: Date.now(),
+                  });
+                },
+                executeProxiedTool: async (toolName, args) => {
+                  if (!effectiveCapSet.has(toolName) || !isAllowedByChannelCeiling(toolName)) {
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'denied',
+                      summary: `Remote AG-UI Tool Proxy denied "${toolName}" (not in allowed capabilities / channel ceiling)`,
+                    });
+                    return { decision: 'denied', summary: `Capability "${toolName}" is not granted to ${bot.name}.` };
+                  }
+                  const execCtx = { ...this.kernel.buildExecutionContext(assertion, sandboxScope), runId };
+                  let prep: Awaited<ReturnType<typeof this.kernel.gb.prepare>>;
+                  try {
+                    prep = await this.kernel.gb.prepare({
+                      subject: botSub,
+                      capability: toolName,
+                      input: args,
+                      purpose: `${initiatorKind}_action`,
+                      context: execCtx,
+                    });
+                  } catch (err) {
+                    const reason = err instanceof Error ? err.message : String(err);
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'denied',
+                      summary: `Remote AG-UI Tool Proxy denied "${toolName}" (${reason})`,
+                    });
+                    return { decision: 'denied', summary: `Denied by Grantbound policy (${reason})` };
+                  }
+                  if (prep.requiresConfirmation) {
+                    if (initiatorKind !== 'person' && assertion.externalInputGuardrail) {
+                      haltedUnattendedMessage = `Halted unattended remote AG-UI action "${toolName}" under Priority-50 external-input guardrail.`;
+                      return { decision: 'denied', summary: haltedUnattendedMessage };
+                    }
+                    const reqId = prep.request.requestId ?? `req_${randomUUID()}`;
+                    const actionToken = this.kernel.mintActionToken(actor.id, reqId, prep.inputHash);
+                    const ap: PendingApproval = {
+                      requestId: reqId,
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      runId,
+                      botId: bot.id,
+                      actorUserId: actor.id,
+                      approverGroup:
+                        channel.permissions?.approverGroupId ?? (channel.kind !== 'direct' ? 'approvers' : undefined),
+                      capability: toolName,
+                      input: args,
+                      inputHash: prep.inputHash,
+                      actionToken,
+                      reason: `Remote AG-UI coworker (${cfg.frameworkLabel ?? 'external'}) requested "${toolName}"`,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      status: 'pending',
+                      createdAt: new Date().toISOString(),
+                    };
+                    ap.authorizedView = projectAuthorizedView({
+                      id: `view_${ap.requestId}`,
+                      capability: toolName,
+                      input: args,
+                      approval: ap,
+                    });
+                    this.store.savePendingApproval(ap);
+                    pendingApprovals.push(ap);
+                    approvalSummaries.push(`- **${toolName}** (awaiting your approval)`);
+                    this.realtime.publish(channel.id, 'approval_required', { approval: ap, capability: toolName });
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'pending_approval',
+                      summary: `Remote AG-UI Tool Proxy queued approval for "${toolName}"`,
+                    });
+                    return { decision: 'approval_required', summary: `Queued for human approval (${ap.requestId}).` };
+                  }
+                  const receipt = await this.kernel.gb.execute({
+                    requestId: prep.request.requestId,
+                    subject: botSub,
+                    capability: toolName,
+                    input: args,
+                    purpose: `${initiatorKind}_action`,
+                    context: execCtx,
+                  });
+                  if (receipt.status === 'denied') {
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'denied',
+                      receiptId: receipt.id,
+                      summary: `Remote AG-UI Tool Proxy denied "${toolName}" (${receipt.decision.reasonCode})`,
+                    });
+                    return {
+                      decision: 'denied',
+                      summary: `Denied by Grantbound policy (${receipt.decision.reasonCode})`,
+                    };
+                  }
+                  this.store.appendAuditEvent({
+                    orgId: this.orgId,
+                    channelId: channel.id,
+                    botId: bot.id,
+                    actorId: actor.id,
+                    initiatorKind,
+                    credentialKind,
+                    guardrailTriggered: assertion.externalInputGuardrail,
+                    capability: toolName,
+                    decision: 'allowed',
+                    receiptId: receipt.id,
+                    summary: redactOutput(`Remote AG-UI Tool Proxy executed "${toolName}" (receipt ${receipt.id})`),
+                  });
+                  return {
+                    decision: 'allowed',
+                    summary: `Executed via Grantbound (receipt ${receipt.id})`,
+                    output: receipt.resultSummary,
+                  };
+                },
+              });
+              return { text: remoteRes.text };
+            })()
+          : await runWorkforceBotTurn({
         grantbound: this.kernel.gb,
         botSubject: botSub,
         sandboxRoot,
@@ -4082,5 +4518,1669 @@ export class WorkforceEngine {
     }
     return deleted;
   }
+
+  // =========================================================================
+  // Wave 5: Watchtower, 4-Level Visibility, Tasks, Subagents, Decisions & Stop
+  // =========================================================================
+
+  evaluateChannelAccess(
+    user: WorkforceUser,
+    channel: Channel,
+  ): {
+    canRead: boolean;
+    canReply: boolean;
+    access: 'member' | 'read' | 'read_reply' | 'none';
+    effectiveVisibility: WatchtowerVisibility;
+  } {
+    return evaluateChannelVisibilityAccess({
+      store: this.store,
+      kernel: this.kernel,
+      orgId: this.orgId,
+      user,
+      channel,
+    });
+  }
+
+  getWatchtowerSnapshot(actorUserId: string): WatchtowerSnapshot {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    return buildWatchtowerSnapshot({
+      store: this.store,
+      kernel: this.kernel,
+      orgId: this.orgId,
+      actor,
+      activeRuns: this.listActiveRuns(),
+      presentApprovalForUser: (u, ap) => this.presentApprovalForUser(u, ap),
+    });
+  }
+
+  getGlobalVisibilityReport(actorUserId: string): VisibilityReport {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    return buildVisibilityReport({
+      store: this.store,
+      kernel: this.kernel,
+      orgId: this.orgId,
+      actor,
+    });
+  }
+
+  updateGlobalVisibility(actorUserId: string, visibility: WatchtowerVisibility): VisibilityReport {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot modify Watchtower visibility.');
+    }
+    const level = normalizeVisibility(visibility, 'none');
+    this.store.setUserWatchtowerVisibility(this.orgId, actor.id, level);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'visibility.global_update',
+      decision: 'allowed',
+      summary: `${actor.displayName} set default Watchtower visibility to "${level}"`,
+    });
+    this.realtime.publish('*', 'visibility_updated', { scope: 'global', userId: actor.id, level });
+    return this.getGlobalVisibilityReport(actor.id);
+  }
+
+  getChannelVisibilityReport(channelId: string, actorUserId: string): VisibilityReport {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const ch = this.store.getChannel(channelId, this.orgId);
+    if (!ch) throw new Error(`CHANNEL_NOT_FOUND: ${channelId}`);
+    const access = this.evaluateChannelAccess(actor, ch);
+    if (!access.canRead && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error(`CHANNEL_ACCESS_DENIED: You do not have access to channel "${channelId}".`);
+    }
+    return buildVisibilityReport({
+      store: this.store,
+      kernel: this.kernel,
+      orgId: this.orgId,
+      actor,
+      channel: ch,
+    });
+  }
+
+  updateChannelVisibility(
+    channelId: string,
+    actorUserId: string,
+    visibility: WatchtowerVisibility | null,
+  ): VisibilityReport {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot modify thread visibility.');
+    }
+    const ch = this.store.getChannel(channelId, this.orgId);
+    if (!ch) throw new Error(`CHANNEL_NOT_FOUND: ${channelId}`);
+    const isOwnerOrMember = ch.createdByUserId === actor.id || ch.memberUserIds.includes(actor.id);
+    if (!isOwnerOrMember && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('VISIBILITY_UPDATE_DENIED: Only the thread owner or an admin can change visibility.');
+    }
+    const nextLevel = visibility === null ? undefined : normalizeVisibility(visibility, 'none');
+    const updated: Channel = { ...ch, watchtowerVisibility: nextLevel };
+    this.store.saveChannel(updated);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: ch.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'visibility.channel_update',
+      decision: 'allowed',
+      summary: `${actor.displayName} set visibility for "${ch.name}" to "${nextLevel ?? 'inherit'}"`,
+    });
+    this.realtime.publish(ch.id, 'visibility_updated', { scope: 'channel', channelId: ch.id, level: nextLevel ?? 'inherit' });
+    return this.getChannelVisibilityReport(ch.id, actor.id);
+  }
+
+  updateBotVisibility(botId: string, actorUserId: string, visibility: WatchtowerVisibility | null): BotProfile {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const bot = this.store.getBot(botId, this.orgId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.bot_manage',
+      isResourceOwner: bot.ownerUserId === actor.id,
+    });
+    if (!authz.allowed) {
+      throw new Error('BOT_UPDATE_DENIED: Only the coworker owner or an admin can update default visibility.');
+    }
+    const updated: BotProfile = {
+      ...bot,
+      defaultWatchtowerVisibility: visibility === null ? undefined : normalizeVisibility(visibility, 'none'),
+    };
+    this.store.saveBot(updated);
+    this.realtime.publish('*', 'visibility_updated', {
+      scope: 'bot',
+      botId: bot.id,
+      level: updated.defaultWatchtowerVisibility ?? 'inherit',
+    });
+    return updated;
+  }
+
+  updateBotSubagentLimits(
+    botId: string,
+    actorUserId: string,
+    limitsPatch: Partial<SubagentLimitsConfig>,
+  ): BotProfile {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const bot = this.store.getBot(botId, this.orgId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+    const authz = this.kernel.authorizeControlPlaneActionSync({
+      actor,
+      resourceId: 'cp.owner.bot_manage',
+      isResourceOwner: bot.ownerUserId === actor.id,
+    });
+    if (!authz.allowed) {
+      throw new Error('BOT_UPDATE_DENIED: Only the coworker owner or an admin can edit subagent limits.');
+    }
+    const nextLimits = normalizeSubagentLimits({
+      ...(bot.subagentLimits ?? DEFAULT_SUBAGENT_LIMITS),
+      ...limitsPatch,
+    });
+    const updated: BotProfile = { ...bot, subagentLimits: nextLimits };
+    this.store.saveBot(updated);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: bot.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'bot.subagent_limits_update',
+      decision: 'allowed',
+      summary: `${actor.displayName} updated subagent limits for ${bot.name} (enabled=${nextLimits.enabled}, maxParallel=${nextLimits.maxParallel}, maxDepth=0)`,
+    });
+    return updated;
+  }
+
+  // --- Tasks & Plan Approval ---
+
+  createTask(input: {
+    title: string;
+    objective: string;
+    leadBotId: string;
+    createdByUserId: string;
+    channelId?: string;
+    createDedicatedThread?: boolean;
+    planSummary?: string;
+    requirePlanApproval?: boolean;
+    steps?: Array<{
+      title: string;
+      description?: string;
+      assigneeType?: 'lead' | 'subagent';
+      assigneeLabel?: string;
+    }>;
+  }): { task: WorkforceTask; channel: Channel } {
+    const actor = this.store.getUser(input.createdByUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.createdByUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot create tasks.');
+    }
+    const bot = this.store.getBot(input.leadBotId, this.orgId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${input.leadBotId}`);
+    if (!this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_ACCESS_DENIED: User "${actor.id}" does not have access to coworker "${bot.name}".`);
+    }
+
+    const now = new Date().toISOString();
+    const taskId = `task_${randomUUID().slice(0, 12)}`;
+    let channel: Channel;
+
+    if (input.channelId && !input.createDedicatedThread) {
+      const existingCh = this.store.getChannel(input.channelId, this.orgId);
+      if (!existingCh) throw new Error(`CHANNEL_NOT_FOUND: ${input.channelId}`);
+      if (!existingCh.memberUserIds.includes(actor.id)) {
+        throw new Error(`CHANNEL_ACCESS_DENIED: You are not a member of channel "${input.channelId}".`);
+      }
+      channel = { ...existingCh, taskId };
+      this.store.saveChannel(channel);
+    } else {
+      // Dedicated Task thread nested under the Lead Coworker (inherits user's global Watchtower visibility by default)
+      channel = {
+        id: `ch_${randomUUID()}`,
+        orgId: this.orgId,
+        name: input.title.trim() || `${bot.name} Task`,
+        description: input.objective.trim().slice(0, 160),
+        kind: 'direct',
+        createdByUserId: actor.id,
+        memberUserIds: [actor.id],
+        botIds: [bot.id],
+        taskId,
+        parentBotId: bot.id,
+        createdAt: now,
+      };
+      this.store.saveChannel(channel);
+    }
+
+    const rawSteps =
+      input.steps && input.steps.length > 0
+        ? input.steps
+        : [
+            {
+              title: `Analyze requirements & inspect workspace`,
+              assigneeType: 'lead' as const,
+              assigneeLabel: bot.name,
+            },
+            {
+              title: `Execute workstream in isolated helper`,
+              assigneeType: 'subagent' as const,
+              assigneeLabel: 'Research / Build Helper',
+            },
+            {
+              title: `Review output & post final summary`,
+              assigneeType: 'subagent' as const,
+              assigneeLabel: 'Reviewer',
+            },
+          ];
+
+    const steps: WorkforceTaskStep[] = rawSteps.map((s, idx) => ({
+      id: `step_${randomUUID().slice(0, 10)}`,
+      taskId,
+      orderIndex: idx,
+      title: String(s.title).trim() || `Step ${idx + 1}`,
+      description: s.description ? String(s.description).trim() : undefined,
+      assigneeType: s.assigneeType === 'subagent' ? 'subagent' : 'lead',
+      assigneeLabel: s.assigneeLabel?.trim() || (s.assigneeType === 'subagent' ? `Subagent ${idx + 1}` : bot.name),
+      status: 'pending',
+    }));
+
+    const requirePlanApproval = input.requirePlanApproval !== false;
+    const task: WorkforceTask = {
+      id: taskId,
+      orgId: this.orgId,
+      title: input.title.trim() || 'Untitled Task',
+      objective: input.objective.trim(),
+      status: requirePlanApproval ? 'awaiting_plan_approval' : 'running',
+      leadBotId: bot.id,
+      channelId: channel.id,
+      createdByUserId: actor.id,
+      planSummary:
+        input.planSummary?.trim() ||
+        `Lead coworker ${bot.name} prepared a ${steps.length}-step plan for "${input.title.trim()}".`,
+      guardrailTriggered: Boolean(this.store.getChannelGuardrail(channel.id, this.orgId)?.armed),
+      estimatedUsd: 0,
+      steps,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.saveTask(task);
+
+    // Post clean kickoff message into the task thread so Chat and Tasks stay 100% unified
+    const planLines = steps.map((s, i) => `${i + 1}. **${s.title}** (${s.assigneeLabel})`).join('\n');
+    const msg: ChannelMessage = {
+      id: `msg_${randomUUID()}`,
+      orgId: this.orgId,
+      channelId: channel.id,
+      authorId: bot.id,
+      authorType: 'bot',
+      authorName: bot.name,
+      content: requirePlanApproval
+        ? `I drafted a plan for **${task.title}**:\n\n${planLines}\n\nReview and click **Approve Plan & Start** when you are ready for me to begin.`
+        : `Started task **${task.title}**:\n\n${planLines}`,
+      createdAt: now,
+    };
+    this.store.appendMessage(msg);
+    this.realtime.publish(channel.id, 'message_created', { message: msg });
+    this.realtime.publish(channel.id, 'task_updated', { task });
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: channel.id,
+      botId: bot.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: task.guardrailTriggered,
+      capability: 'task_create',
+      decision: 'allowed',
+      summary: `Created task "${task.title}" (lead: ${bot.name}, ${steps.length} steps, status: ${task.status})`,
+    });
+    return { task, channel };
+  }
+
+  updateTaskStep(input: {
+    taskId: string;
+    stepId: string;
+    status: WorkforceTaskStep['status'];
+    summary?: string;
+    subagentRunId?: string;
+    workspacePath?: string;
+  }): WorkforceTask {
+    const task = this.store.getTask(input.taskId, this.orgId);
+    if (!task) throw new Error(`TASK_NOT_FOUND: ${input.taskId}`);
+    const now = new Date().toISOString();
+    const nextSteps = task.steps.map((s) => {
+      if (s.id !== input.stepId) return s;
+      return {
+        ...s,
+        status: input.status,
+        summary: input.summary !== undefined ? input.summary : s.summary,
+        subagentRunId: input.subagentRunId ?? s.subagentRunId,
+        workspacePath: input.workspacePath ?? s.workspacePath,
+        startedAt: input.status === 'running' && !s.startedAt ? now : s.startedAt,
+        completedAt:
+          input.status === 'completed' || input.status === 'failed' || input.status === 'stopped' ? now : s.completedAt,
+      };
+    });
+    const allDone = nextSteps.length > 0 && nextSteps.every((s) => s.status === 'completed');
+    const updated: WorkforceTask = {
+      ...task,
+      steps: nextSteps,
+      status: allDone ? 'completed' : task.status,
+      updatedAt: now,
+      completedAt: allDone ? now : task.completedAt,
+    };
+    this.store.saveTask(updated);
+    this.realtime.publish(updated.channelId, 'task_updated', { task: updated });
+    return updated;
+  }
+
+  async approveTaskPlan(
+    taskId: string,
+    actorUserId: string,
+    options?: { runNow?: boolean; includeReviewer?: boolean },
+  ): Promise<{ task: WorkforceTask; subagentRuns: SubagentRunRecord[] }> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot approve task plans.');
+    }
+    const task = this.store.getTask(taskId, this.orgId);
+    if (!task) throw new Error(`TASK_NOT_FOUND: ${taskId}`);
+    const channel = this.store.getChannel(task.channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${task.channelId}`);
+    const access = this.evaluateChannelAccess(actor, channel);
+    if (!access.canReply && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('TASK_APPROVE_DENIED: You do not have permission to approve this task plan.');
+    }
+    const bot = this.store.getBot(task.leadBotId, this.orgId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${task.leadBotId}`);
+    if (bot.frozen || this.killSwitch.isFrozen(this.orgId, bot.id)) {
+      throw new Error(`BOT_FROZEN: Coworker "${bot.name}" is currently paused.`);
+    }
+
+    const now = new Date().toISOString();
+    let updated: WorkforceTask = {
+      ...task,
+      status: 'running',
+      planApprovedByUserId: actor.id,
+      planApprovedAt: now,
+      updatedAt: now,
+      steps: task.steps.map((s) =>
+        s.status === 'pending' && s.assigneeType === 'lead' ? { ...s, status: 'completed', startedAt: now, completedAt: now } : s,
+      ),
+    };
+    this.store.saveTask(updated);
+    this.realtime.publish(channel.id, 'task_updated', { task: updated });
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: channel.id,
+      botId: bot.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: updated.guardrailTriggered,
+      capability: 'task.approve_plan',
+      decision: 'approved',
+      summary: `${actor.displayName} approved plan for "${task.title}"`,
+    });
+
+    if (options?.runNow === false) {
+      return { task: updated, subagentRuns: [] };
+    }
+
+    // Execute any subagent-assigned steps in parallel via attenuated Grantbound subagents!
+    const subagentSteps = updated.steps.filter((s) => s.assigneeType === 'subagent' && s.status !== 'completed');
+    const workerSteps = subagentSteps.filter((s) => !/reviewer/i.test(s.assigneeLabel));
+    const hasReviewerStep = subagentSteps.some((s) => /reviewer/i.test(s.assigneeLabel));
+
+    let subagentRuns: SubagentRunRecord[] = [];
+    if (workerSteps.length > 0 && (bot.subagentLimits?.enabled ?? true)) {
+      const parentRunId = `run_task_${randomUUID().slice(0, 10)}`;
+      const runResult = await this.runSubagentsForChannel({
+        parentRunId,
+        channelId: channel.id,
+        botId: bot.id,
+        actorUserId: actor.id,
+        initiatorKind: 'person',
+        credentialKind: 'local_session',
+        externalInputGuardrail: updated.guardrailTriggered || Boolean(this.store.getChannelGuardrail(channel.id, this.orgId)?.armed),
+        taskId: updated.id,
+        includeReviewer: options?.includeReviewer ?? hasReviewerStep,
+        subagents: workerSteps.map((s) => ({
+          name: s.assigneeLabel,
+          objective: `${task.title} — ${s.title}${s.description ? `: ${s.description}` : ''}`,
+          role: 'worker' as const,
+          taskStepId: s.id,
+        })),
+      });
+      subagentRuns = runResult.runs;
+
+      // Sync step statuses & linked subagentRunIds back to the Task
+      const runByStepId = new Map(subagentRuns.filter((r) => r.taskStepId).map((r) => [r.taskStepId!, r]));
+      const reviewerRun = [...subagentRuns].reverse().find((r) => r.role === 'reviewer');
+      const finishedAt = new Date().toISOString();
+      const nextSteps = updated.steps.map((s) => {
+        const match = runByStepId.get(s.id);
+        if (match) {
+          return {
+            ...s,
+            status:
+              match.status === 'completed'
+                ? ('completed' as const)
+                : match.status === 'stopped'
+                  ? ('stopped' as const)
+                  : ('failed' as const),
+            subagentRunId: match.id,
+            workspacePath: match.workspacePath,
+            summary: match.outputSummary?.slice(0, 240),
+            startedAt: match.startedAt,
+            completedAt: match.completedAt ?? finishedAt,
+          };
+        }
+        if (/reviewer/i.test(s.assigneeLabel) && reviewerRun) {
+          return {
+            ...s,
+            status: reviewerRun.status === 'completed' ? ('completed' as const) : ('failed' as const),
+            subagentRunId: reviewerRun.id,
+            workspacePath: reviewerRun.workspacePath,
+            summary: `Verdict: ${reviewerRun.reviewVerdict ?? 'PASS'}`,
+            startedAt: reviewerRun.startedAt,
+            completedAt: reviewerRun.completedAt ?? finishedAt,
+          };
+        }
+        return s;
+      });
+      const anyStopped = nextSteps.some((s) => s.status === 'stopped');
+      const allCompleted = nextSteps.every((s) => s.status === 'completed');
+      updated = {
+        ...updated,
+        steps: nextSteps,
+        guardrailTriggered: updated.guardrailTriggered || runResult.guardrailTriggered,
+        status: anyStopped ? 'stopped' : allCompleted ? 'completed' : 'running',
+        updatedAt: finishedAt,
+        completedAt: allCompleted ? finishedAt : undefined,
+      };
+      this.store.saveTask(updated);
+      this.realtime.publish(channel.id, 'task_updated', { task: updated });
+
+      const summaryLines = subagentRuns
+        .map((r) => `- **${r.name}** (${r.status}${r.reviewVerdict ? ` · ${r.reviewVerdict}` : ''}): ${(r.outputSummary ?? '').slice(0, 180)}`)
+        .join('\n');
+      const doneMsg: ChannelMessage = {
+        id: `msg_${randomUUID()}`,
+        orgId: this.orgId,
+        channelId: channel.id,
+        authorId: bot.id,
+        authorType: 'bot',
+        authorName: bot.name,
+        content: `Plan execution update for **${updated.title}**:\n\n${summaryLines}`,
+        createdAt: finishedAt,
+      };
+      this.store.appendMessage(doneMsg);
+      this.realtime.publish(channel.id, 'message_created', { message: doneMsg });
+    } else {
+      // No subagent steps — mark lead steps complete cleanly
+      const finishedAt = new Date().toISOString();
+      updated = {
+        ...updated,
+        status: 'completed',
+        updatedAt: finishedAt,
+        completedAt: finishedAt,
+        steps: updated.steps.map((s) => ({ ...s, status: 'completed', completedAt: finishedAt })),
+      };
+      this.store.saveTask(updated);
+      this.realtime.publish(channel.id, 'task_updated', { task: updated });
+    }
+
+    return { task: updated, subagentRuns };
+  }
+
+  async stopTask(taskId: string, actorUserId: string): Promise<{ task: WorkforceTask; stoppedSubagents: string[]; stoppedRuns: string[] }> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot stop tasks.');
+    }
+    const task = this.store.getTask(taskId, this.orgId);
+    if (!task) throw new Error(`TASK_NOT_FOUND: ${taskId}`);
+    if (task.createdByUserId !== actor.id && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('TASK_STOP_DENIED: Only the task creator or a security admin can stop this task.');
+    }
+
+    const stoppedSubagents = await this.subagents.stopAllForChannel(task.channelId, (gid) => this.kernel.revokeGrant(gid));
+    const stoppedRuns: string[] = [];
+    for (const r of this.listActiveRuns()) {
+      if (r.channelId === task.channelId) {
+        const res = await this.stopRun(r.runId, actor.id);
+        stoppedRuns.push(...res.abortedRunIds);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updated: WorkforceTask = {
+      ...task,
+      status: 'stopped',
+      updatedAt: now,
+      steps: task.steps.map((s) =>
+        s.status === 'running' || s.status === 'pending' ? { ...s, status: 'stopped', completedAt: now } : s,
+      ),
+    };
+    this.store.saveTask(updated);
+    this.realtime.publish(task.channelId, 'task_updated', { task: updated });
+    return { task: updated, stoppedSubagents, stoppedRuns };
+  }
+
+  // --- Parallel Subagents ---
+
+  async runSubagentsForChannel(input: {
+    parentRunId: string;
+    channelId: string;
+    botId: string;
+    actorUserId: string;
+    initiatorKind: InitiatorKind;
+    credentialKind: CredentialKind;
+    externalInputGuardrail: boolean;
+    taskId?: string;
+    includeReviewer?: boolean;
+    subagents: Array<{
+      name: string;
+      objective: string;
+      role?: 'worker' | 'reviewer';
+      requestedCapabilities?: string[];
+      taskStepId?: string;
+    }>;
+  }): Promise<{ runs: SubagentRunRecord[]; guardrailTriggered: boolean; reviewerVerdict?: 'PASS' | 'REVISE' }> {
+    const bot = this.store.getBot(input.botId, this.orgId);
+    const channel = this.store.getChannel(input.channelId, this.orgId);
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!bot || !channel || !actor) throw new Error('SUBAGENT_CONTEXT_MISSING');
+    const parentHandle = this.killSwitch.getRun(input.parentRunId);
+    return runParallelSubagents(this, {
+      parentRunId: input.parentRunId,
+      parentBot: bot,
+      channel,
+      actor,
+      initiatorKind: input.initiatorKind,
+      credentialKind: input.credentialKind,
+      externalInputGuardrail: input.externalInputGuardrail,
+      taskId: input.taskId,
+      includeReviewer: input.includeReviewer,
+      specs: input.subagents,
+      parentSignal: parentHandle?.controller.signal,
+    });
+  }
+
+  async stopSubagent(
+    subagentRunId: string,
+    actorUserId: string,
+  ): Promise<{ stopped: boolean; subagent?: SubagentRunRecord; revokedGrantIds: string[] }> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot stop subagents.');
+    }
+    const existing = this.store.getSubagentRun(subagentRunId, this.orgId);
+    if (!existing) throw new Error(`SUBAGENT_NOT_FOUND: ${subagentRunId}`);
+    if (existing.actorUserId !== actor.id && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('SUBAGENT_STOP_DENIED: Only the requester or a security admin can stop this subagent.');
+    }
+
+    const res = await this.subagents.stopOne(subagentRunId, (gid) => this.kernel.revokeGrant(gid));
+    // Also revoke any persisted grantIds if the handle wasn't live anymore
+    const revokedGrantIds = [...res.revokedGrantIds];
+    if (!existing.grantsRevoked) {
+      for (const gid of existing.grantIds) {
+        if (!revokedGrantIds.includes(gid)) {
+          try {
+            await this.kernel.revokeGrant(gid);
+            revokedGrantIds.push(gid);
+          } catch {
+            // already revoked
+          }
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const updated: SubagentRunRecord = {
+      ...existing,
+      status: 'stopped',
+      grantsRevoked: true,
+      outputSummary: existing.outputSummary ?? `Stopped by ${actor.displayName}`,
+      logs: [
+        ...existing.logs,
+        { at: now, kind: 'info', summary: `Stopped individually by ${actor.displayName}; grants revoked.` },
+      ],
+      completedAt: existing.completedAt ?? now,
+    };
+    this.store.saveSubagentRun(updated);
+    if (updated.taskId && updated.taskStepId) {
+      try {
+        this.updateTaskStep({
+          taskId: updated.taskId,
+          stepId: updated.taskStepId,
+          status: 'stopped',
+          summary: `Stopped by ${actor.displayName}`,
+        });
+      } catch {
+        // ignore
+      }
+    }
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: updated.channelId,
+      botId: updated.parentBotId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: updated.guardrailTriggered,
+      capability: 'subagent.stop',
+      decision: 'killed',
+      summary: `${actor.displayName} stopped subagent "${updated.name}" (${revokedGrantIds.length} grants revoked; sibling subagents unaffected)`,
+    });
+    this.realtime.publish(updated.channelId, 'subagent_updated', { subagent: updated, taskId: updated.taskId });
+    return { stopped: true, subagent: updated, revokedGrantIds };
+  }
+
+  // --- Single-Run Stop (aborts one active turn without freezing the coworker) ---
+
+  async stopRun(runId: string, actorUserId: string): Promise<KillResult> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot stop runs.');
+    }
+    const active = this.activeRuns.get(runId);
+    if (active && active.actorUserId !== actor.id && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('RUN_STOP_DENIED: Only the requester or a security admin can stop this run.');
+    }
+    const result = await this.killSwitch.stopRun(runId, (gid) => this.kernel.revokeGrant(gid));
+    if (active) {
+      this.activeRuns.delete(runId);
+      this.store.appendAuditEvent({
+        orgId: this.orgId,
+        channelId: active.channelId,
+        botId: active.botId,
+        actorId: actor.id,
+        initiatorKind: 'person',
+        credentialKind: 'local_session',
+        guardrailTriggered: false,
+        capability: 'run.stop',
+        decision: 'killed',
+        summary: `${actor.displayName} stopped active run ${runId} (coworker ${active.botName} remains active)`,
+      });
+      this.realtime.publish(active.channelId, 'run_stopped', { runId, botId: active.botId, actorUserId: actor.id });
+    }
+    return result;
+  }
+
+  // --- Structured Human Decision Cards ---
+
+  createHumanDecision(input: {
+    channelId: string;
+    botId: string;
+    actorUserId: string;
+    title: string;
+    question: string;
+    reason?: string;
+    options?: HumanDecisionOption[];
+    allowFreeform?: boolean;
+    taskId?: string;
+    runId?: string;
+  }): { decision: HumanDecision; message: ChannelMessage } {
+    const bot = this.store.getBot(input.botId, this.orgId);
+    const now = new Date().toISOString();
+    const decision: HumanDecision = {
+      id: `dec_${randomUUID().slice(0, 12)}`,
+      orgId: this.orgId,
+      channelId: input.channelId,
+      taskId: input.taskId,
+      runId: input.runId,
+      botId: input.botId,
+      actorUserId: input.actorUserId,
+      title: input.title.trim() || 'Decision needed',
+      question: input.question.trim(),
+      reason: input.reason?.trim() || undefined,
+      options: (input.options ?? []).map((o, idx) => ({
+        id: String(o.id || `opt_${idx + 1}`),
+        label: String(o.label),
+        description: o.description ? String(o.description) : undefined,
+        recommended: Boolean(o.recommended),
+      })),
+      allowFreeform: input.allowFreeform !== false,
+      status: 'pending',
+      createdAt: now,
+    };
+    this.store.saveHumanDecision(decision);
+
+    const reasonSuffix = decision.reason ? `\n\n_Reason: ${decision.reason}_` : '';
+    const msg: ChannelMessage = {
+      id: `msg_${randomUUID()}`,
+      orgId: this.orgId,
+      channelId: input.channelId,
+      authorId: input.botId,
+      authorType: 'bot',
+      authorName: bot?.name ?? 'Coworker',
+      content: `**Question for you:** ${decision.question}${reasonSuffix}`,
+      createdAt: now,
+    };
+    this.store.appendMessage(msg);
+    this.realtime.publish(input.channelId, 'message_created', { message: msg });
+    this.realtime.publish(input.channelId, 'decision_required', { decision });
+    return { decision, message: msg };
+  }
+
+  async resolveHumanDecision(
+    decisionId: string,
+    actorUserId: string,
+    input: { selectedOptionId?: string; freeformText?: string; resumeTurn?: boolean },
+  ): Promise<{ decision: HumanDecision; reply?: ChannelMessage }> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot resolve decisions.');
+    }
+    const existing = this.store.getHumanDecision(decisionId, this.orgId);
+    if (!existing) throw new Error(`DECISION_NOT_FOUND: ${decisionId}`);
+    if (existing.status !== 'pending') {
+      throw new Error(`DECISION_ALREADY_RESOLVED: ${existing.status}`);
+    }
+    const channel = this.store.getChannel(existing.channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${existing.channelId}`);
+    const access = this.evaluateChannelAccess(actor, channel);
+    if (!access.canReply && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('DECISION_RESOLVE_DENIED: You do not have permission to answer in this channel.');
+    }
+
+    const chosenOpt = input.selectedOptionId
+      ? existing.options.find((o) => o.id === input.selectedOptionId)
+      : undefined;
+    const answerText = chosenOpt
+      ? `${chosenOpt.label}${input.freeformText?.trim() ? ` — ${input.freeformText.trim()}` : ''}`
+      : input.freeformText?.trim() || '';
+    if (!answerText) {
+      throw new Error('DECISION_ANSWER_REQUIRED: Choose an option or provide a custom response.');
+    }
+
+    const now = new Date().toISOString();
+    const resolved: HumanDecision = {
+      ...existing,
+      status: 'resolved',
+      selectedOptionId: chosenOpt?.id ?? input.selectedOptionId,
+      freeformText: input.freeformText?.trim() || undefined,
+      resolvedByUserId: actor.id,
+      resolvedAt: now,
+    };
+    this.store.saveHumanDecision(resolved);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: existing.channelId,
+      botId: existing.botId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: Boolean(this.store.getChannelGuardrail(existing.channelId, this.orgId)?.armed),
+      capability: 'decision.resolve',
+      decision: 'approved',
+      summary: `${actor.displayName} answered "${existing.title}": ${answerText}`,
+    });
+    this.realtime.publish(existing.channelId, 'decision_resolved', { decision: resolved });
+
+    if (input.resumeTurn !== false) {
+      const sendRes = await this.sendMessage({
+        channelId: existing.channelId,
+        actorUserId: actor.id,
+        content: `Decision for "${existing.title}": ${answerText}`,
+        targetBotId: existing.botId,
+        initiatorKind: 'person',
+      });
+      return { decision: resolved, reply: sendRes.botReplies[0] };
+    }
+
+    return { decision: resolved };
+  }
+
+  // =========================================================================
+  // Wave 6: First-Class Artifacts, Proactive Takeover, Computer 2.0 Input & Files
+  // =========================================================================
+
+  createArtifact(input: {
+    channelId: string;
+    taskId?: string;
+    botId?: string;
+    createdByUserId: string;
+    title: string;
+    kind: ArtifactKind;
+    content: string;
+    summary?: string;
+    guardrailTriggered?: boolean;
+    fromBotCapability?: boolean;
+  }): WorkforceArtifact {
+    const channel = this.store.getChannel(input.channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${input.channelId}`);
+
+    if (!input.fromBotCapability) {
+      const actor = this.store.getUser(input.createdByUserId, this.orgId);
+      if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.createdByUserId}`);
+      if (!this.kernel.canWriteWorkspace(actor)) {
+        throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot create artifacts.');
+      }
+      const access = this.evaluateChannelAccess(actor, channel);
+      if (!access.canReply) {
+        throw new Error('ARTIFACT_ACCESS_DENIED: You do not have permission to publish artifacts in this channel.');
+      }
+    }
+
+    const kind = normalizeArtifactKind(input.kind);
+    const now = new Date().toISOString();
+    const id = `art_${randomUUID().slice(0, 12)}`;
+    const botId = input.botId || channel.botIds[0] || '';
+    const guardrailTriggered =
+      input.guardrailTriggered ?? Boolean(this.store.getChannelGuardrail(channel.id, this.orgId)?.armed);
+
+    const artifact: WorkforceArtifact = {
+      id,
+      orgId: this.orgId,
+      channelId: channel.id,
+      taskId: input.taskId,
+      botId,
+      createdByUserId: input.createdByUserId,
+      title: input.title.trim() || 'Untitled Artifact',
+      kind,
+      mimeType: defaultMimeForArtifactKind(kind),
+      summary: input.summary?.trim() || undefined,
+      currentVersion: 1,
+      content: input.content,
+      guardrailTriggered,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const v1: ArtifactVersion = {
+      id: `artv_${randomUUID().slice(0, 12)}`,
+      artifactId: id,
+      version: 1,
+      content: input.content,
+      changeNote: 'Initial version',
+      createdById: input.fromBotCapability ? botId || input.createdByUserId : input.createdByUserId,
+      createdAt: now,
+    };
+    this.store.saveArtifact(artifact, v1);
+
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: channel.id,
+      botId: botId || undefined,
+      actorId: input.createdByUserId,
+      initiatorKind: input.fromBotCapability ? 'handoff' : 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered,
+      capability: 'artifact.create',
+      decision: 'allowed',
+      summary: `Published ${kind} artifact "${artifact.title}" (v1)`,
+    });
+
+    this.realtime.publish(channel.id, 'artifact_created', { artifact });
+    return artifact;
+  }
+
+  updateArtifact(input: {
+    artifactId: string;
+    actorId: string;
+    content: string;
+    changeNote?: string;
+    title?: string;
+    summary?: string;
+    fromBotCapability?: boolean;
+  }): WorkforceArtifact {
+    const existing = this.store.getArtifact(input.artifactId, this.orgId);
+    if (!existing) throw new Error(`ARTIFACT_NOT_FOUND: ${input.artifactId}`);
+    const channel = this.store.getChannel(existing.channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${existing.channelId}`);
+
+    if (!input.fromBotCapability) {
+      const actor = this.store.getUser(input.actorId, this.orgId);
+      if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorId}`);
+      if (!this.kernel.canWriteWorkspace(actor)) {
+        throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot edit artifacts.');
+      }
+      const access = this.evaluateChannelAccess(actor, channel);
+      if (!access.canReply) {
+        throw new Error('ARTIFACT_ACCESS_DENIED: You do not have permission to edit artifacts in this channel.');
+      }
+    }
+
+    const now = new Date().toISOString();
+    const nextVersion = existing.currentVersion + 1;
+    const updated: WorkforceArtifact = {
+      ...existing,
+      title: input.title?.trim() || existing.title,
+      summary: input.summary !== undefined ? input.summary.trim() || undefined : existing.summary,
+      content: input.content,
+      currentVersion: nextVersion,
+      updatedAt: now,
+    };
+    const versionRec: ArtifactVersion = {
+      id: `artv_${randomUUID().slice(0, 12)}`,
+      artifactId: updated.id,
+      version: nextVersion,
+      content: input.content,
+      changeNote: input.changeNote?.trim() || `Updated to v${nextVersion}`,
+      createdById: input.actorId,
+      createdAt: now,
+    };
+    this.store.saveArtifact(updated, versionRec);
+
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: updated.channelId,
+      botId: updated.botId || undefined,
+      actorId: input.actorId,
+      initiatorKind: input.fromBotCapability ? 'handoff' : 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: updated.guardrailTriggered,
+      capability: 'artifact.update',
+      decision: 'allowed',
+      summary: `Updated artifact "${updated.title}" to v${nextVersion}`,
+    });
+
+    this.realtime.publish(updated.channelId, 'artifact_updated', { artifact: updated, version: versionRec });
+    return updated;
+  }
+
+  getArtifactForUser(
+    artifactId: string,
+    actorUserId: string,
+  ): { artifact: WorkforceArtifact; versions: ArtifactVersion[]; comments: ArtifactComment[] } {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const artifact = this.store.getArtifact(artifactId, this.orgId);
+    if (!artifact) throw new Error(`ARTIFACT_NOT_FOUND: ${artifactId}`);
+    const channel = this.store.getChannel(artifact.channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${artifact.channelId}`);
+    const access = this.evaluateChannelAccess(actor, channel);
+    if (!access.canRead) {
+      throw new Error('ARTIFACT_ACCESS_DENIED: You do not have permission to view this artifact.');
+    }
+    return {
+      artifact,
+      versions: this.store.listArtifactVersions(artifact.id),
+      comments: this.store.listArtifactComments(artifact.id),
+    };
+  }
+
+  listArtifactsForUser(
+    actorUserId: string,
+    filter?: { channelId?: string; kind?: string; limit?: number },
+  ): WorkforceArtifact[] {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const raw = this.store.listArtifacts(this.orgId, filter);
+    return raw.filter((art) => {
+      const ch = this.store.getChannel(art.channelId, this.orgId);
+      if (!ch) return false;
+      return this.evaluateChannelAccess(actor, ch).canRead;
+    });
+  }
+
+  addArtifactComment(artifactId: string, actorUserId: string, content: string): ArtifactComment {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot comment on artifacts.');
+    }
+    const artifact = this.store.getArtifact(artifactId, this.orgId);
+    if (!artifact) throw new Error(`ARTIFACT_NOT_FOUND: ${artifactId}`);
+    const channel = this.store.getChannel(artifact.channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${artifact.channelId}`);
+    const access = this.evaluateChannelAccess(actor, channel);
+    if (!access.canReply) {
+      throw new Error('ARTIFACT_ACCESS_DENIED: You do not have permission to comment on this artifact.');
+    }
+    const trimmed = content.trim();
+    if (!trimmed) throw new Error('COMMENT_EMPTY');
+
+    const comment: ArtifactComment = {
+      id: `artc_${randomUUID().slice(0, 12)}`,
+      artifactId: artifact.id,
+      orgId: this.orgId,
+      authorUserId: actor.id,
+      authorName: actor.displayName,
+      content: trimmed,
+      createdAt: new Date().toISOString(),
+    };
+    this.store.saveArtifactComment(comment);
+    this.realtime.publish(artifact.channelId, 'artifact_updated', { artifact, comment });
+    return comment;
+  }
+
+  exportArtifactForUser(
+    artifactId: string,
+    actorUserId: string,
+    format: ArtifactExportFormat,
+  ): { filename: string; contentType: string; body: string } {
+    const { artifact } = this.getArtifactForUser(artifactId, actorUserId);
+    const exported = exportArtifact(artifact, format);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: artifact.channelId,
+      botId: artifact.botId || undefined,
+      actorId: actorUserId,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: artifact.guardrailTriggered,
+      capability: 'artifact.export',
+      decision: 'allowed',
+      summary: `Exported artifact "${artifact.title}" as ${format} (${exported.filename})`,
+    });
+    return exported;
+  }
+
+  requestComputerHumanTakeover(input: {
+    channelId: string;
+    botId: string;
+    scopeKey: string;
+    actorUserId: string;
+    reason: string;
+    url?: string;
+  }): { takeover: ComputerTakeoverRequest; message: ChannelMessage } {
+    const bot = this.store.getBot(input.botId, this.orgId);
+    const now = new Date().toISOString();
+    const takeover: ComputerTakeoverRequest = {
+      id: `tko_${randomUUID().slice(0, 12)}`,
+      orgId: this.orgId,
+      channelId: input.channelId,
+      botId: input.botId,
+      scopeKey: input.scopeKey,
+      actorUserId: input.actorUserId,
+      reason: input.reason.trim() || 'Human screen interaction required',
+      url: input.url?.trim() || undefined,
+      status: 'pending',
+      createdAt: now,
+    };
+    this.store.saveComputerTakeoverRequest(takeover);
+
+    const urlLine = takeover.url ? `\n\n_Screen URL: ${takeover.url}_` : '';
+    const message: ChannelMessage = {
+      id: `msg_${randomUUID()}`,
+      orgId: this.orgId,
+      channelId: input.channelId,
+      authorId: input.botId,
+      authorType: 'bot',
+      authorName: bot?.name ?? 'Coworker',
+      content: `**Computer needs you:** ${takeover.reason}${urlLine}`,
+      createdAt: now,
+    };
+    this.store.appendMessage(message);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: input.channelId,
+      botId: input.botId,
+      actorId: input.actorUserId,
+      initiatorKind: 'handoff',
+      credentialKind: 'local_session',
+      guardrailTriggered: Boolean(this.store.getChannelGuardrail(input.channelId, this.orgId)?.armed),
+      capability: 'computer.takeover_requested',
+      decision: 'allowed',
+      summary: `${bot?.name ?? input.botId} requested human screen takeover: ${takeover.reason}`,
+    });
+    this.realtime.publish(input.channelId, 'message_created', { message });
+    this.realtime.publish(input.channelId, 'takeover_required', { takeover });
+    return { takeover, message };
+  }
+
+  listComputerTakeoverRequestsForUser(
+    actorUserId: string,
+    status?: ComputerTakeoverRequest['status'],
+  ): ComputerTakeoverRequest[] {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    return this.store.listComputerTakeoverRequests(this.orgId, { status }).filter((req) => {
+      const ch = this.store.getChannel(req.channelId, this.orgId);
+      if (!ch) return false;
+      return this.evaluateChannelAccess(actor, ch).canRead;
+    });
+  }
+
+  resolveComputerTakeoverRequest(
+    takeoverId: string,
+    actorUserId: string,
+    opts?: { releaseControl?: boolean },
+  ): ComputerTakeoverRequest {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot resolve takeover requests.');
+    }
+    const existing = this.store.getComputerTakeoverRequest(takeoverId, this.orgId);
+    if (!existing) throw new Error(`TAKEOVER_NOT_FOUND: ${takeoverId}`);
+    const ch = this.store.getChannel(existing.channelId, this.orgId);
+    if (!ch) throw new Error(`CHANNEL_NOT_FOUND: ${existing.channelId}`);
+    const access = this.evaluateChannelAccess(actor, ch);
+    if (!access.canReply) {
+      throw new Error('TAKEOVER_RESOLVE_DENIED: You do not have permission to resolve this takeover request.');
+    }
+
+    if (opts?.releaseControl !== false) {
+      const snap = this.supervisor
+        .listSnapshots(this.orgId)
+        .find((s) => s.botId === existing.botId && s.scopeKey === existing.scopeKey);
+      if (snap?.controlledByUserId === actor.id) {
+        try {
+          this.releaseComputerControl(existing.botId, existing.scopeKey, actor.id);
+        } catch {
+          // Non-fatal if already released
+        }
+      }
+    }
+
+    const resolved: ComputerTakeoverRequest = {
+      ...existing,
+      status: 'resolved',
+      resolvedByUserId: actor.id,
+      resolvedAt: new Date().toISOString(),
+    };
+    this.store.saveComputerTakeoverRequest(resolved);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: existing.channelId,
+      botId: existing.botId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'computer.takeover_resolved',
+      decision: 'approved',
+      summary: `${actor.displayName} completed human screen takeover for ${existing.botId}`,
+    });
+    this.realtime.publish(existing.channelId, 'takeover_resolved', { takeover: resolved });
+    return resolved;
+  }
+
+  async interactiveComputerInput(params: {
+    actorUserId: string;
+    botId: string;
+    scopeKey: string;
+    inputKind: 'pointer_click' | 'key_press' | 'type_text' | 'scroll';
+    x?: number;
+    y?: number;
+    key?: string;
+    text?: string;
+    deltaY?: number;
+  }): Promise<Record<string, unknown>> {
+    const actor = this.store.getUser(params.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${params.actorUserId}`);
+    const bot = this.store.getBot(params.botId, this.orgId);
+    if (!bot || !this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_NOT_ACCESSIBLE: ${params.botId}`);
+    }
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED');
+    }
+
+    const sandboxRoot = this.sandbox.sandboxRoot(bot.id, params.scopeKey);
+    const record = this.supervisor.ensure({
+      orgId: this.orgId,
+      botId: bot.id,
+      scopeKey: params.scopeKey,
+      egressPolicy: {
+        mode: bot.egressPolicy,
+        allowlistHosts: bot.egressAllowlist ?? [],
+      },
+      sandboxDir: sandboxRoot,
+    });
+    if (record.controlledByUserId !== actor.id) {
+      throw new Error('COMPUTER_TAKEOVER_REQUIRED: Click "Take Over Screen" before sending interactive input.');
+    }
+
+    const entry = this.supervisor.getRuntime(this.orgId, bot.id, params.scopeKey);
+    if (!entry) throw new Error(`COMPUTER_NOT_PROVISIONED:${bot.id}:${params.scopeKey}`);
+    const token = this.supervisor.tokenFor(this.orgId, bot.id, params.scopeKey);
+
+    let detail = '';
+    let result: Record<string, unknown> = { ok: true };
+    if (params.inputKind === 'pointer_click') {
+      const x = Math.round(Number(params.x ?? 0));
+      const y = Math.round(Number(params.y ?? 0));
+      detail = `pointer_click(${x}, ${y})`;
+      result = (await entry.runtime.clickAsync(token, `@xy(${x},${y})`)) as unknown as Record<string, unknown>;
+    } else if (params.inputKind === 'type_text') {
+      const text = String(params.text ?? '');
+      if (!text) throw new Error('TEXT_REQUIRED');
+      detail = `type_text(${text.length} chars)`;
+      result = (await entry.runtime.typeAsync(token, ':focus', text)) as unknown as Record<string, unknown>;
+    } else if (params.inputKind === 'key_press') {
+      const key = String(params.key ?? 'Enter').slice(0, 32);
+      detail = `key_press(${key})`;
+      result = (await entry.runtime.clickAsync(token, `@key(${key})`)) as unknown as Record<string, unknown>;
+    } else if (params.inputKind === 'scroll') {
+      const dy = Math.round(Number(params.deltaY ?? 240));
+      detail = `scroll(dy=${dy})`;
+      result = (await entry.runtime.clickAsync(token, `@scroll(${dy})`)) as unknown as Record<string, unknown>;
+    } else {
+      throw new Error(`UNSUPPORTED_INPUT_KIND: ${String(params.inputKind)}`);
+    }
+
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: bot.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: `computer_input_${params.inputKind}`,
+      decision: 'allowed',
+      summary: `Human takeover ${detail} on ${bot.name} (${params.scopeKey})`,
+    });
+    const snapshot = this.supervisor
+      .listSnapshots(this.orgId)
+      .find((s) => s.botId === bot.id && s.scopeKey === params.scopeKey);
+    if (snapshot) {
+      this.realtime.publish('*', 'computer_updated', { computer: snapshot });
+    }
+    return { ...result, inputKind: params.inputKind, detail, snapshot };
+  }
+
+  listComputerFiles(
+    botId: string,
+    scopeKey: string,
+    actorUserId: string,
+    relDir = '',
+  ): Array<{ path: string; sizeBytes: number; modifiedAt: string }> {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const bot = this.store.getBot(botId, this.orgId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+    this.assertCanAccessWorkspaceScope(actor, bot.id, scopeKey, false);
+    return this.sandbox.listFiles(bot.id, scopeKey, relDir);
+  }
+
+  readComputerFile(
+    botId: string,
+    scopeKey: string,
+    relPath: string,
+    actorUserId: string,
+  ): { path: string; content: string; sizeBytes: number } {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const bot = this.store.getBot(botId, this.orgId);
+    if (!bot) throw new Error(`BOT_NOT_FOUND: ${botId}`);
+    this.assertCanAccessWorkspaceScope(actor, bot.id, scopeKey, false);
+    const content = this.sandbox.readFile(bot.id, scopeKey, relPath);
+    return { path: relPath, content, sizeBytes: Buffer.byteLength(content, 'utf8') };
+  }
+
+  // =========================================================================
+  // Wave 7: Skills Registry, Zero-Exposure Browser Login Vault & Remote AG-UI
+  // =========================================================================
+
+  private normalizeSkillSlug(raw: string): string {
+    const slug = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^\/+/, '')
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    if (!slug) throw new Error('SKILL_SLUG_REQUIRED');
+    return slug;
+  }
+
+  createSkill(input: {
+    slug: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    scope?: SkillScope;
+    botId?: string;
+    ownerUserId: string;
+    proposedByBot?: boolean;
+  }): WorkforceSkill {
+    const actor = this.store.getUser(input.ownerUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.ownerUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot create skills.');
+    }
+    const scope: SkillScope = input.scope === 'org' || input.scope === 'bot' ? input.scope : 'personal';
+    if (scope === 'org' && !input.proposedByBot && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_ORG_ADMIN_ONLY: Only workspace admins may publish org-wide active skills.');
+    }
+    const slug = this.normalizeSkillSlug(input.slug || input.name);
+    const existing = this.store.getSkillBySlug(this.orgId, slug);
+    if (existing) {
+      throw new Error(`SKILL_SLUG_EXISTS: A skill with slug "/${slug}" already exists.`);
+    }
+    const now = new Date().toISOString();
+    const skill: WorkforceSkill = {
+      id: `skl_${randomUUID().slice(0, 12)}`,
+      orgId: this.orgId,
+      slug,
+      name: input.name.trim() || slug,
+      description: input.description?.trim() || '',
+      scope,
+      ownerUserId: actor.id,
+      botId: scope === 'bot' ? input.botId : undefined,
+      instructions: input.instructions.trim(),
+      status: input.proposedByBot ? 'pending_review' : 'active',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.saveSkill(skill);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: skill.botId,
+      actorId: actor.id,
+      initiatorKind: input.proposedByBot ? 'handoff' : 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'skill.create',
+      decision: 'allowed',
+      summary: `${input.proposedByBot ? 'Proposed' : 'Published'} skill /${skill.slug} (${skill.scope}, ${skill.status})`,
+    });
+    this.realtime.publish('*', 'skill_updated', { skill });
+    return skill;
+  }
+
+  updateSkill(
+    skillId: string,
+    actorUserId: string,
+    patch: { name?: string; description?: string; instructions?: string; status?: WorkforceSkill['status'] },
+  ): WorkforceSkill {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot edit skills.');
+    }
+    const existing = this.store.getSkill(skillId, this.orgId);
+    if (!existing) throw new Error(`SKILL_NOT_FOUND: ${skillId}`);
+    if (existing.ownerUserId !== actor.id && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_UPDATE_DENIED: Only the skill owner or an admin can edit this skill.');
+    }
+    const updated: WorkforceSkill = {
+      ...existing,
+      name: patch.name?.trim() || existing.name,
+      description: patch.description !== undefined ? patch.description.trim() : existing.description,
+      instructions: patch.instructions !== undefined ? patch.instructions.trim() : existing.instructions,
+      status: patch.status ?? existing.status,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.saveSkill(updated);
+    this.realtime.publish('*', 'skill_updated', { skill: updated });
+    return updated;
+  }
+
+  approveSkill(skillId: string, actorUserId: string): WorkforceSkill {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot approve skills.');
+    }
+    const existing = this.store.getSkill(skillId, this.orgId);
+    if (!existing) throw new Error(`SKILL_NOT_FOUND: ${skillId}`);
+    if (existing.scope === 'org' && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_ORG_ADMIN_ONLY: Only workspace admins may approve org-wide skills.');
+    }
+    if (existing.scope !== 'org' && existing.ownerUserId !== actor.id && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_APPROVE_DENIED: Only the skill owner or an admin can approve this skill.');
+    }
+    const approved: WorkforceSkill = {
+      ...existing,
+      status: 'active',
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.saveSkill(approved);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: approved.botId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'skill.approve',
+      decision: 'approved',
+      summary: `Approved skill /${approved.slug} (${approved.scope})`,
+    });
+    this.realtime.publish('*', 'skill_updated', { skill: approved });
+    return approved;
+  }
+
+  deleteSkill(skillId: string, actorUserId: string): boolean {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot delete skills.');
+    }
+    const existing = this.store.getSkill(skillId, this.orgId);
+    if (!existing) return false;
+    if (existing.ownerUserId !== actor.id && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_DELETE_DENIED: Only the skill owner or an admin can delete this skill.');
+    }
+    const ok = this.store.deleteSkill(this.orgId, skillId);
+    if (ok) this.realtime.publish('*', 'skill_updated', { deletedId: skillId });
+    return ok;
+  }
+
+  listSkillsForUser(actorUserId: string, botId?: string): WorkforceSkill[] {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isAdmin = this.kernel.isOrgAdmin(actor);
+    return this.store.listSkills(this.orgId).filter((s) => {
+      if (botId && s.scope === 'bot' && s.botId && s.botId !== botId) return false;
+      if (s.scope === 'org') return true;
+      if (s.scope === 'bot') {
+        if (isAdmin || s.ownerUserId === actor.id) return true;
+        const b = s.botId ? this.store.getBot(s.botId, this.orgId) : undefined;
+        return Boolean(b && this.store.canUserAccessBot(actor, b));
+      }
+      return s.ownerUserId === actor.id || isAdmin;
+    });
+  }
+
+  resolveActiveSkillForMessage(message: string, actorUserId: string, botId: string): WorkforceSkill | undefined {
+    const m = message.trim().match(/^\/([a-z0-9_-]{1,48})(?:\s|$)/i);
+    if (!m) return undefined;
+    const slug = m[1]!.toLowerCase();
+    const visible = this.listSkillsForUser(actorUserId, botId);
+    return visible.find((s) => s.slug === slug && s.status === 'active');
+  }
+
+  async createBrowserLogin(input: {
+    actorUserId: string;
+    label: string;
+    hostname: string;
+    username: string;
+    password: string;
+    botId?: string;
+    usernameSelector?: string;
+    passwordSelector?: string;
+    submitSelector?: string;
+  }): Promise<BrowserLoginEntry> {
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot store browser logins.');
+    }
+    const rawHost = input.hostname.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] ?? '';
+    const hostname = rawHost.split(':')[0] ?? '';
+    if (!hostname || hostname.includes(' ') || !hostname.includes('.')) {
+      throw new Error('BROWSER_LOGIN_INVALID_HOST: Provide a valid website hostname (e.g. billing.acme.internal).');
+    }
+    if (!input.username.trim() || !input.password) {
+      throw new Error('BROWSER_LOGIN_CREDENTIALS_REQUIRED: username and password are required.');
+    }
+    const id = `blg_${randomUUID().slice(0, 12)}`;
+    const secretRef = `browser_login_pwd_${id}`;
+    await this.setVaultSecretAsync({
+      name: secretRef,
+      plaintext: input.password,
+      allowTargets: [`browser_login:${id}`],
+    });
+    const entry: BrowserLoginEntry = {
+      id,
+      orgId: this.orgId,
+      ownerUserId: actor.id,
+      botId: input.botId?.trim() || undefined,
+      label: input.label.trim() || `${hostname} (${input.username.trim()})`,
+      hostname,
+      username: input.username.trim(),
+      secretRef,
+      usernameSelector: input.usernameSelector?.trim() || 'input[type="email"], input[name="username"]',
+      passwordSelector: input.passwordSelector?.trim() || 'input[type="password"]',
+      submitSelector: input.submitSelector?.trim() || undefined,
+      createdAt: new Date().toISOString(),
+    };
+    this.store.saveBrowserLogin(entry);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: entry.botId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'browser_login.create',
+      decision: 'allowed',
+      summary: `Stored zero-exposure browser login "${entry.label}" for ${entry.hostname} in KMS vault`,
+    });
+    this.realtime.publish('*', 'browser_login_updated', { login: entry });
+    return entry;
+  }
+
+  listBrowserLoginsForUser(actorUserId: string): BrowserLoginEntry[] {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isSecurityAdmin = this.kernel.isSecurityAdmin(actor);
+    return this.store.listBrowserLogins(this.orgId).filter((e) => e.ownerUserId === actor.id || isSecurityAdmin);
+  }
+
+  deleteBrowserLogin(loginId: string, actorUserId: string): boolean {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot delete browser logins.');
+    }
+    const existing = this.store.getBrowserLogin(loginId, this.orgId);
+    if (!existing) return false;
+    if (existing.ownerUserId !== actor.id && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('BROWSER_LOGIN_DELETE_DENIED: Only the login owner or a security admin can delete this entry.');
+    }
+    const ok = this.store.deleteBrowserLogin(this.orgId, loginId);
+    if (ok) this.realtime.publish('*', 'browser_login_updated', { deletedId: loginId });
+    return ok;
+  }
+
+  async fillBrowserLogin(input: {
+    loginId: string;
+    botId: string;
+    scopeKey: string;
+    actorUserId: string;
+    fromCapability?: boolean;
+  }): Promise<{ ok: true; hostname: string; username: string; submitted: boolean; zeroExposure: true }> {
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED');
+    }
+    const entry = this.store.getBrowserLogin(input.loginId, this.orgId);
+    if (!entry) throw new Error(`BROWSER_LOGIN_NOT_FOUND: ${input.loginId}`);
+    if (entry.ownerUserId !== actor.id && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('BROWSER_LOGIN_ACCESS_DENIED: You do not own this browser login entry.');
+    }
+    if (entry.botId && entry.botId !== input.botId) {
+      throw new Error('BROWSER_LOGIN_BOT_MISMATCH_DENIED: This login entry is scoped to a different coworker.');
+    }
+    const bot = this.store.getBot(input.botId, this.orgId);
+    if (!bot || !this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_NOT_ACCESSIBLE: ${input.botId}`);
+    }
+    this.assertCanAccessWorkspaceScope(actor, bot.id, input.scopeKey, true);
+
+    const record = this.supervisor.ensure({
+      orgId: this.orgId,
+      botId: bot.id,
+      scopeKey: input.scopeKey,
+      sandboxDir: this.sandbox.sandboxRoot(bot.id, input.scopeKey),
+      egressPolicy: { mode: bot.egressPolicy, allowlistHosts: bot.egressAllowlist ?? [] },
+    });
+    if (!input.fromCapability && record.controlledByUserId !== actor.id) {
+      throw new Error('COMPUTER_TAKEOVER_REQUIRED: Click "Take Over Screen" before triggering manual vault autofill.');
+    }
+
+    const runtimeEntry = this.supervisor.getRuntime(this.orgId, bot.id, input.scopeKey);
+    if (!runtimeEntry) throw new Error(`COMPUTER_NOT_PROVISIONED:${bot.id}:${input.scopeKey}`);
+
+    // Zero-Exposure Hostname Binding: NEVER decrypt the password unless the active browser page matches entry.hostname!
+    const snap = this.supervisor
+      .listSnapshots(this.orgId)
+      .find((s) => s.botId === bot.id && s.scopeKey === input.scopeKey);
+    const activeUrl = snap?.page.url ?? '';
+    let activeHost = '';
+    try {
+      activeHost = new URL(activeUrl).hostname.toLowerCase();
+    } catch {
+      activeHost = '';
+    }
+    if (!activeHost || activeHost !== entry.hostname.toLowerCase()) {
+      this.store.appendAuditEvent({
+        orgId: this.orgId,
+        botId: bot.id,
+        actorId: actor.id,
+        initiatorKind: input.fromCapability ? 'handoff' : 'person',
+        credentialKind: 'local_session',
+        guardrailTriggered: false,
+        capability: 'vault_browser_fill',
+        decision: 'denied',
+        summary: `Blocked browser login fill "${entry.label}": active host "${activeHost || 'none'}" !== "${entry.hostname}"`,
+      });
+      throw new Error(
+        `BROWSER_LOGIN_HOST_MISMATCH_DENIED: Active browser host "${activeHost || 'none'}" does not match vaulted login hostname "${entry.hostname}".`,
+      );
+    }
+
+    // Transiently decrypt inside Control Plane ONLY — never returned, logged, or placed in prompts/env
+    const plaintextPassword = this.vault.resolveSecretForTarget(
+      this.orgId,
+      entry.secretRef,
+      `browser_login:${entry.id}`,
+    );
+    const token = this.supervisor.tokenFor(this.orgId, bot.id, input.scopeKey);
+    await runtimeEntry.runtime.typeAsync(token, entry.usernameSelector, entry.username);
+    await runtimeEntry.runtime.typeAsync(token, entry.passwordSelector, plaintextPassword);
+    let submitted = false;
+    if (entry.submitSelector) {
+      await runtimeEntry.runtime.clickAsync(token, entry.submitSelector);
+      submitted = true;
+    }
+
+    const updatedEntry: BrowserLoginEntry = { ...entry, lastUsedAt: new Date().toISOString() };
+    this.store.saveBrowserLogin(updatedEntry);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: bot.id,
+      actorId: actor.id,
+      initiatorKind: input.fromCapability ? 'handoff' : 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'vault_browser_fill',
+      decision: 'allowed',
+      summary: `Zero-exposure browser login fill for "${entry.label}" on ${entry.hostname} (password redacted)`,
+    });
+    this.realtime.publish('*', 'computer_updated', { botId: bot.id, scopeKey: input.scopeKey });
+    return { ok: true, hostname: entry.hostname, username: entry.username, submitted, zeroExposure: true };
+  }
+
+  testRemoteAguiEndpoint(input: { endpointUrl: string; allowPrivateLoopback?: boolean }) {
+    return validateRemoteAguiUrl(input.endpointUrl, {
+      allowPrivateLoopback: input.allowPrivateLoopback === true,
+    });
+  }
 }
+
 

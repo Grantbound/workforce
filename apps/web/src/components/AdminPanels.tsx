@@ -836,6 +836,16 @@ export function RoutineModal(props: {
   });
   const [prompt, setPrompt] = useState(routine?.prompt ?? '');
   const [budget, setBudget] = useState(routine ? String(routine.maxDailyUsd) : '2.00');
+  const [mode, setMode] = useState<'act' | 'notify_only'>(routine?.mode === 'notify_only' ? 'notify_only' : 'act');
+  const [threadRouting, setThreadRouting] = useState<'same_thread' | 'new_per_run'>(
+    routine?.threadRouting === 'new_per_run' ? 'new_per_run' : 'same_thread',
+  );
+  const [untilCriteria, setUntilCriteria] = useState(routine?.untilCriteria ?? '');
+  const [onlyIfField, setOnlyIfField] = useState(routine?.onlyIf?.field ?? '');
+  const [onlyIfOp, setOnlyIfOp] = useState<'contains' | 'not_contains' | 'equals' | 'gt' | 'lt' | 'regex'>(
+    routine?.onlyIf?.operator ?? 'contains',
+  );
+  const [onlyIfValue, setOnlyIfValue] = useState(routine?.onlyIf?.value ?? '');
   const [busy, setBusy] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -845,6 +855,12 @@ export function RoutineModal(props: {
     try {
       const intervalMs = Math.max(1, Number(intervalMin) || 60) * 60_000;
       const maxDailyUsd = Math.max(0.5, Number(budget) || 2.0);
+      const onlyIf =
+        onlyIfField.trim() && onlyIfValue.trim()
+          ? { field: onlyIfField.trim(), operator: onlyIfOp, value: onlyIfValue.trim() }
+          : editingId
+            ? null
+            : undefined;
       const payload = {
         name: name.trim(),
         botId,
@@ -856,6 +872,10 @@ export function RoutineModal(props: {
         timezone: triggerKind === 'cron' ? timezone.trim() || 'UTC' : undefined,
         prompt: prompt.trim(),
         maxDailyUsd,
+        mode,
+        threadRouting,
+        untilCriteria: untilCriteria.trim() || undefined,
+        onlyIf,
       };
       const res = editingId
         ? await fetch(orgApiPath(`/routines/${encodeURIComponent(editingId)}`), {
@@ -1028,6 +1048,73 @@ export function RoutineModal(props: {
               After saving, trigger this automation via <code>POST {orgApiPath('/webhooks/routines/:id')}</code> with the signed HMAC header <code>x-grantbound-signature</code>. Untrusted webhook payloads automatically arm Priority-50 review guardrails.
             </div>
           )}
+
+          {/* Wave 7: Mode, Thread Routing, Conditional Only-If Gate & Goal Completion */}
+          <div className="form-grid-2">
+            <label className="field-label">
+              Execution Mode
+              <select
+                className="field-select"
+                value={mode}
+                onChange={(e) => setMode(e.target.value as 'act' | 'notify_only')}
+              >
+                <option value="act">Act (standard permissions)</option>
+                <option value="notify_only">Notify Only (read &amp; summarize)</option>
+              </select>
+            </label>
+            <label className="field-label">
+              Thread Routing
+              <select
+                className="field-select"
+                value={threadRouting}
+                onChange={(e) => setThreadRouting(e.target.value as 'same_thread' | 'new_per_run')}
+              >
+                <option value="same_thread">Post in same thread</option>
+                <option value="new_per_run">Start a fresh thread per run</option>
+              </select>
+            </label>
+          </div>
+          <label className="field-label">
+            Conditional &ldquo;Only if&rdquo; Filter (optional — skips run with zero model spend if false)
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 120px 1fr', gap: 6 }}>
+              <input
+                className="field-input"
+                placeholder="Field (e.g. severity or *)"
+                value={onlyIfField}
+                onChange={(e) => setOnlyIfField(e.target.value)}
+              />
+              <select
+                className="field-select"
+                value={onlyIfOp}
+                onChange={(e) =>
+                  setOnlyIfOp(e.target.value as 'contains' | 'not_contains' | 'equals' | 'gt' | 'lt' | 'regex')
+                }
+              >
+                <option value="contains">contains</option>
+                <option value="not_contains">not contains</option>
+                <option value="equals">equals</option>
+                <option value="gt">&gt;</option>
+                <option value="lt">&lt;</option>
+                <option value="regex">regex</option>
+              </select>
+              <input
+                className="field-input"
+                placeholder="Value (e.g. critical)"
+                value={onlyIfValue}
+                onChange={(e) => setOnlyIfValue(e.target.value)}
+              />
+            </div>
+          </label>
+          <label className="field-label">
+            Goal Completion Criterion (optional — auto-pauses when satisfied)
+            <input
+              className="field-input"
+              placeholder="e.g. Stop once all P0 incidents are resolved"
+              value={untilCriteria}
+              onChange={(e) => setUntilCriteria(e.target.value)}
+            />
+          </label>
+
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="btn btn-secondary" onClick={onClose}>
               Cancel

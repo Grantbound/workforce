@@ -9,6 +9,7 @@ import type {
   WorkspaceState,
 } from '../types';
 import { BotAvatar } from './BotAvatar';
+import { EcosystemPanel } from './EcosystemPanel';
 
 export interface ConnectorsPanelProps {
   state: WorkspaceState;
@@ -575,6 +576,17 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
           </table>
         </div>
       </section>
+
+      <EcosystemPanel
+        skills={state.skills ?? []}
+        browserLogins={state.browserLogins ?? []}
+        bots={state.bots}
+        userId={userId}
+        isAdmin={isAdmin}
+        canWriteWorkspace={canWriteWorkspace}
+        onRefresh={onRefresh}
+        onNotify={onNotify}
+      />
 
       {/* Connector Connect Modal (Optional API Token / Instance URL or OAuth2 Start) */}
       {connectingItem && (

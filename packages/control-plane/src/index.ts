@@ -21,3 +21,7 @@ export * from './observability.js';
 export * from './push.js';
 export * from './generative-ui.js';
 export * from './mail.js';
+export * from './watchtower.js';
+export * from './subagents.js';
+export * from './artifacts.js';
+export * from './remote-agui.js';

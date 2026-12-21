@@ -1,22 +1,32 @@
-import type { RefObject } from 'react';
+import { useState, type RefObject } from 'react';
 import { cleanDirectChannelName } from '../friendly';
 import { MarkdownText } from '../MarkdownText';
 import type {
   Approval,
   Bot,
+  BrowserLoginEntry,
   Channel,
   ChannelGuardrail,
+  Checkpoint,
   ComputerSnapshot,
+  ComputerTakeoverRequest,
+  HumanDecision,
   LiveAgUiRun,
   Message,
   NavTab,
+  SubagentRunRecord,
   User,
+  WorkforceArtifact,
+  WorkforceSkill,
+  WorkforceTask,
 } from '../types';
 import { ApprovalCard } from './ApprovalCard';
+import { ArtifactInspector } from './ArtifactInspector';
 import { AuthorizedViewCard } from './AuthorizedViewCard';
 import { BotAvatar, getInitials } from './BotAvatar';
 import { ChatComposer } from './ChatComposer';
 import { ComputerPanel } from './ComputerPanel';
+import { SubagentInspector } from './SubagentInspector';
 
 export interface ChatWorkspaceProps {
   activeChannel?: Channel;
@@ -25,6 +35,14 @@ export interface ChatWorkspaceProps {
   activeChannelBots: Bot[];
   activeChannelGuardrail?: ChannelGuardrail;
   activeChannelRun?: LiveAgUiRun;
+  activeChannelTask?: WorkforceTask;
+  channelSubagents: SubagentRunRecord[];
+  channelPendingDecisions: HumanDecision[];
+  channelArtifacts: WorkforceArtifact[];
+  channelPendingTakeovers: ComputerTakeoverRequest[];
+  checkpoints: Checkpoint[];
+  skills: WorkforceSkill[];
+  browserLogins: BrowserLoginEntry[];
   activeComputer?: ComputerSnapshot;
   messages: Message[];
   channelPendingApprovals: Approval[];
@@ -32,6 +50,11 @@ export interface ChatWorkspaceProps {
   userById: Map<string, User>;
   userId: string;
   showComputerPane: boolean;
+  showSubagentsPane: boolean;
+  showArtifactsPane: boolean;
+  selectedSubagentId?: string;
+  selectedArtifactId?: string;
+  isChannelReadOnly: boolean;
   mobilePane: 'chat' | 'computer';
   isChannelSending: boolean;
   orgFrozen?: boolean;
@@ -46,6 +69,12 @@ export interface ChatWorkspaceProps {
   messageFeedEndRef: RefObject<HTMLDivElement | null>;
   onSetMobilePane: (pane: 'chat' | 'computer') => void;
   onSetShowComputerPane: (updater: boolean | ((prev: boolean) => boolean)) => void;
+  onSetShowSubagentsPane: (updater: boolean | ((prev: boolean) => boolean)) => void;
+  onSetShowArtifactsPane: (updater: boolean | ((prev: boolean) => boolean)) => void;
+  onSelectSubagentId: (id: string) => void;
+  onSelectArtifactId: (id: string) => void;
+  onOpenArtifactsLibrary: (artifactId?: string) => void;
+  onOpenChannelVisibility: (chId: string) => void;
   onOpenEditChannel: (ch: Channel) => void;
   onOpenEditBot: (bot: Bot) => void;
   onLaunchSetupArchitect: () => void;
@@ -54,7 +83,15 @@ export interface ChatWorkspaceProps {
   onOpenCreateChannel: () => void;
   onSelectTab: (tab: NavTab) => void;
   onSendMessage: (text: string) => Promise<void>;
+  onAttachFile?: (file: { name: string; content: string }) => Promise<void>;
   onResolveApproval: (ap: Approval, decision: 'approve' | 'deny') => void;
+  onApproveTaskPlan: (taskId: string) => Promise<void>;
+  onStopTask: (taskId: string) => Promise<void>;
+  onStopRun: (runId: string) => Promise<void>;
+  onStopSubagent: (subagentRunId: string) => Promise<void>;
+  onResolveDecision: (decisionId: string, payload: { selectedOptionId?: string; freeformText?: string }) => Promise<void>;
+  onResolveTakeover: (takeoverId: string) => Promise<void>;
+  onRevertCheckpoint: (cpId: string) => void;
   onToggleTakeControl: (comp: ComputerSnapshot) => void;
   onRefreshState: () => Promise<void>;
   onNotify: (msg: string) => void;
@@ -68,6 +105,14 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     activeChannelBots,
     activeChannelGuardrail,
     activeChannelRun,
+    activeChannelTask,
+    channelSubagents,
+    channelPendingDecisions,
+    channelArtifacts,
+    channelPendingTakeovers,
+    checkpoints,
+    skills,
+    browserLogins,
     activeComputer,
     messages,
     channelPendingApprovals,
@@ -75,6 +120,11 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     userById,
     userId,
     showComputerPane,
+    showSubagentsPane,
+    showArtifactsPane,
+    selectedSubagentId,
+    selectedArtifactId,
+    isChannelReadOnly,
     mobilePane,
     isChannelSending,
     orgFrozen,
@@ -89,6 +139,12 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     messageFeedEndRef,
     onSetMobilePane,
     onSetShowComputerPane,
+    onSetShowSubagentsPane,
+    onSetShowArtifactsPane,
+    onSelectSubagentId,
+    onSelectArtifactId,
+    onOpenArtifactsLibrary,
+    onOpenChannelVisibility,
     onOpenEditChannel,
     onOpenEditBot,
     onLaunchSetupArchitect,
@@ -97,14 +153,30 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     onOpenCreateChannel,
     onSelectTab,
     onSendMessage,
+    onAttachFile,
     onResolveApproval,
+    onApproveTaskPlan,
+    onStopTask,
+    onStopRun,
+    onStopSubagent,
+    onResolveDecision,
+    onResolveTakeover,
+    onRevertCheckpoint,
     onToggleTakeControl,
     onRefreshState,
     onNotify,
   } = props;
 
+  const [planBusy, setPlanBusy] = useState(false);
+  const [decisionInputs, setDecisionInputs] = useState<Record<string, string>>({});
+  const [decisionBusyId, setDecisionBusyId] = useState<string | null>(null);
+  const [takeoverBusyId, setTakeoverBusyId] = useState<string | null>(null);
+
+  const hasRightPane = showComputerPane || showSubagentsPane || showArtifactsPane;
+  const leadBot = activeChannelTask ? botById.get(activeChannelTask.leadBotId) : activeDirectBot ?? activeChannelBots[0];
+
   return (
-    <div className={`workspace-split ${showComputerPane ? '' : 'computer-hidden'}`}>
+    <div className={`workspace-split ${hasRightPane ? '' : 'computer-hidden'}`}>
       {/* Mobile-only switcher between Chat and Computer */}
       <div className="mobile-pane-toggle">
         <button className={mobilePane === 'chat' ? 'active' : ''} onClick={() => onSetMobilePane('chat')}>
@@ -113,6 +185,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
         <button
           className={mobilePane === 'computer' ? 'active' : ''}
           onClick={() => {
+            onSetShowSubagentsPane(false);
             onSetShowComputerPane(true);
             onSetMobilePane('computer');
           }}
@@ -132,7 +205,11 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
                 <h1 className="pane-title">{activeChatTitle}</h1>
                 {activeChannel && (
                   <span className={`pill ${activeChannel.kind === 'group_multi_bot' ? 'pill-blue' : 'pill-slate'}`}>
-                    {activeChannel.kind === 'group_multi_bot' ? 'Team Channel' : 'Direct Message'}
+                    {activeChannel.kind === 'group_multi_bot'
+                      ? 'Team Channel'
+                      : activeChannel.taskId
+                        ? 'Task Thread'
+                        : 'Direct Message'}
                   </span>
                 )}
                 {activeChannelRun && (
@@ -145,7 +222,9 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
                   ? 'Choose a coworker or team channel from the sidebar'
                   : activeChannel.kind === 'group_multi_bot'
                     ? `${activeChannel.memberUserIds.length} ${activeChannel.memberUserIds.length === 1 ? 'person' : 'people'} · ${activeChannel.botIds.length} ${activeChannel.botIds.length === 1 ? 'coworker' : 'coworkers'}${activeChannel.description ? ` · ${activeChannel.description}` : ''}${activeChannel.permissions?.approvalPolicy === 'admins_only' ? ' · Admin approvals only' : activeChannel.permissions?.approvalPolicy === 'actor_only' ? ' · Requester approvals only' : ''}`
-                    : `Private 1-on-1 chat with ${cleanDirectChannelName(activeChannel.name)}`}
+                    : activeChannelTask
+                      ? `Lead: ${leadBot?.name ?? 'Coworker'} · ${activeChannelTask.steps.length} plan steps`
+                      : `Private 1-on-1 chat with ${cleanDirectChannelName(activeChannel.name)}`}
               </div>
             </div>
           </div>
@@ -161,6 +240,44 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
               <span className="pill pill-green" title="Sensitive actions always ask for your approval before running.">
                 Protected
               </span>
+            )}
+            {activeChannel && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => onOpenChannelVisibility(activeChannel.id)}
+                title="See who can view this conversation in Watchtower and change its visibility"
+              >
+                Visibility
+              </button>
+            )}
+            {(channelSubagents.length > 0 || activeChannelTask) && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm desktop-only-btn"
+                onClick={() => {
+                  onSetShowComputerPane(false);
+                  onSetShowArtifactsPane(false);
+                  onSetShowSubagentsPane((v) => !v);
+                }}
+                title="Inspect subagent helpers, isolated workspaces, and attenuated Grantbound permissions"
+              >
+                {showSubagentsPane ? 'Hide Subagents' : `Subagents (${channelSubagents.length})`}
+              </button>
+            )}
+            {channelArtifacts.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm desktop-only-btn"
+                onClick={() => {
+                  onSetShowComputerPane(false);
+                  onSetShowSubagentsPane(false);
+                  onSetShowArtifactsPane((v) => !v);
+                }}
+                title="Preview versioned artifacts published in this conversation"
+              >
+                {showArtifactsPane ? 'Hide Artifacts' : `Artifacts (${channelArtifacts.length})`}
+              </button>
             )}
             {activeChannel?.kind === 'group_multi_bot' && canEditChannel(activeChannel) && (
               <button
@@ -191,8 +308,12 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm desktop-only-btn"
-                onClick={() => onSetShowComputerPane((v) => !v)}
-                title="View this coworker's browser, terminal, and network activity"
+                onClick={() => {
+                  onSetShowSubagentsPane(false);
+                  onSetShowArtifactsPane(false);
+                  onSetShowComputerPane((v) => !v);
+                }}
+                title="View this coworker's browser, terminal, files, and network activity"
               >
                 {showComputerPane ? 'Hide Computer' : 'Show Computer'}
               </button>
@@ -201,6 +322,88 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
         </header>
 
         <div className="message-feed">
+          {/* Inline Task Plan & Checklist Card */}
+          {activeChannelTask && (
+            <div className="w5-inline-plan-card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>{activeChannelTask.title}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Lead: {leadBot?.name ?? 'Coworker'} · {activeChannelTask.steps.filter((s) => s.status === 'completed').length}/
+                    {activeChannelTask.steps.length} steps complete
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  {canWriteWorkspace && !isChannelReadOnly && activeChannelTask.status === 'awaiting_plan_approval' && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={planBusy}
+                      onClick={async () => {
+                        setPlanBusy(true);
+                        try {
+                          await onApproveTaskPlan(activeChannelTask.id);
+                        } finally {
+                          setPlanBusy(false);
+                        }
+                      }}
+                    >
+                      {planBusy ? 'Starting…' : 'Approve Plan & Start'}
+                    </button>
+                  )}
+                  {canWriteWorkspace && !isChannelReadOnly && activeChannelTask.status === 'running' && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={planBusy}
+                      onClick={async () => {
+                        setPlanBusy(true);
+                        try {
+                          await onStopTask(activeChannelTask.id);
+                        } finally {
+                          setPlanBusy(false);
+                        }
+                      }}
+                    >
+                      Stop Task
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="w5-step-list" style={{ marginTop: 10 }}>
+                {activeChannelTask.steps.map((st, idx) => {
+                  const linkedSub = st.subagentRunId
+                    ? channelSubagents.find((s) => s.id === st.subagentRunId)
+                    : undefined;
+                  return (
+                    <div
+                      key={st.id}
+                      className={`w5-step-row ${linkedSub ? 'clickable' : ''}`}
+                      onClick={() => {
+                        if (linkedSub) {
+                          onSelectSubagentId(linkedSub.id);
+                          onSetShowComputerPane(false);
+                          onSetShowSubagentsPane(true);
+                        }
+                      }}
+                    >
+                      <span className={`w5-step-num ${st.status}`}>{st.status === 'completed' ? '✓' : idx + 1}</span>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 500 }}>{st.title}</div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {st.assigneeType === 'subagent' ? `Subagent: ${st.assigneeLabel}` : `Lead: ${st.assigneeLabel}`}
+                        </div>
+                      </div>
+                      {linkedSub && (
+                        <span className="pill pill-slate">Inspect</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {!activeChannel && (
             <div className="empty-state-card">
               <strong style={{ fontSize: 15 }}>Welcome to your workspace</strong>
@@ -284,7 +487,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
             );
           })}
 
-          {/* Live AG-UI Working / Streaming Card (strictly scoped to this channel) */}
+          {/* Live AG-UI Working / Streaming Card with Single-Run Stop */}
           {activeChannelRun && (
             <div className="msg-card bot working" role="status" aria-live="polite">
               <BotAvatar slug={activeChannelRun.botSlug} name={activeChannelRun.botName} pulse />
@@ -301,7 +504,19 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
                       </span>
                     </span>
                   </span>
-                  <span>Working…</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span>Working…</span>
+                    {canWriteWorkspace && !isChannelReadOnly && !activeChannelRun.runId.startsWith('pending_') && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void onStopRun(activeChannelRun.runId)}
+                        title="Stop this run without pausing the coworker"
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
                 </div>
                 {activeChannelRun.completedSteps.length > 0 && (
                   <div className="agui-step-pills">
@@ -320,6 +535,155 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
               </div>
             </div>
           )}
+
+          {/* Inline Structured Decision Cards */}
+          {channelPendingDecisions.map((dec) => {
+            const decBot = botById.get(dec.botId);
+            const draftText = decisionInputs[dec.id] ?? '';
+            return (
+              <div key={dec.id} className="w5-decision-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>{dec.title}</strong>
+                  <span className="pill pill-blue">{decBot?.name ?? 'Coworker'} · Decision</span>
+                </div>
+                <div style={{ fontSize: 13, marginTop: 6, lineHeight: 1.5 }}>{dec.question}</div>
+                {dec.reason && (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{dec.reason}</div>
+                )}
+                {dec.options.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}>
+                    {dec.options.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`w5-decision-opt ${opt.recommended ? 'recommended' : ''}`}
+                        disabled={!canWriteWorkspace || isChannelReadOnly || decisionBusyId === dec.id}
+                        onClick={async () => {
+                          setDecisionBusyId(dec.id);
+                          try {
+                            await onResolveDecision(dec.id, { selectedOptionId: opt.id });
+                          } finally {
+                            setDecisionBusyId(null);
+                          }
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <strong style={{ fontSize: 12.5 }}>{opt.label}</strong>
+                          {opt.recommended && <span className="pill pill-green">Recommended</span>}
+                        </div>
+                        {opt.description && (
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>{opt.description}</div>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {dec.allowFreeform && canWriteWorkspace && !isChannelReadOnly && (
+                  <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                    <input
+                      type="text"
+                      placeholder="Or type your answer…"
+                      value={draftText}
+                      onChange={(e) => setDecisionInputs((prev) => ({ ...prev, [dec.id]: e.target.value }))}
+                      style={{ flex: 1 }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={decisionBusyId === dec.id || !draftText.trim()}
+                      onClick={async () => {
+                        setDecisionBusyId(dec.id);
+                        try {
+                          await onResolveDecision(dec.id, { freeformText: draftText.trim() });
+                          setDecisionInputs((prev) => ({ ...prev, [dec.id]: '' }));
+                        } finally {
+                          setDecisionBusyId(null);
+                        }
+                      }}
+                    >
+                      Submit
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Inline Published Artifacts Strip */}
+          {channelArtifacts.length > 0 && (
+            <div className="w6-inline-artifacts-strip">
+              <span className="w5-section-label" style={{ margin: 0 }}>
+                Artifacts
+              </span>
+              {channelArtifacts.map((art) => (
+                <button
+                  key={art.id}
+                  type="button"
+                  className="w6-artifact-chip"
+                  onClick={() => {
+                    onSelectArtifactId(art.id);
+                    onSetShowComputerPane(false);
+                    onSetShowSubagentsPane(false);
+                    onSetShowArtifactsPane(true);
+                  }}
+                >
+                  <span>{art.title}</span>
+                  <span className="w6-artifact-chip-ver">v{art.currentVersion}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Inline Proactive Computer Takeover Cards */}
+          {channelPendingTakeovers.map((tk) => {
+            const tkBot = botById.get(tk.botId);
+            return (
+              <div key={tk.id} className="w6-takeover-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>Computer Needs You</strong>
+                  <span className="pill pill-amber">{tkBot?.name ?? 'Coworker'} · Screen</span>
+                </div>
+                <div style={{ fontSize: 13, marginTop: 6, lineHeight: 1.5 }}>{tk.reason}</div>
+                {tk.url && (
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>URL: {tk.url}</div>
+                )}
+                <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      onSetShowSubagentsPane(false);
+                      onSetShowArtifactsPane(false);
+                      onSetShowComputerPane(true);
+                      onSetMobilePane('computer');
+                      if (activeComputer && !activeComputer.controlledByUserId && (canWriteWorkspace || isSecurityAdmin)) {
+                        onToggleTakeControl(activeComputer);
+                      }
+                    }}
+                  >
+                    Open &amp; Take Over Screen
+                  </button>
+                  {canWriteWorkspace && !isChannelReadOnly && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={takeoverBusyId === tk.id}
+                      onClick={async () => {
+                        setTakeoverBusyId(tk.id);
+                        try {
+                          await onResolveTakeover(tk.id);
+                        } finally {
+                          setTakeoverBusyId(null);
+                        }
+                      }}
+                    >
+                      {takeoverBusyId === tk.id ? 'Completing…' : 'Mark Done'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
 
           {channelPendingApprovals.map((ap) => {
             const apBot = botById.get(ap.botId);
@@ -340,27 +704,63 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
           <div ref={messageFeedEndRef} />
         </div>
 
+        {isChannelReadOnly && (
+          <div className="w5-readonly-bar">
+            Read-only visibility — you can view messages, plans, and subagent activity in this thread, but cannot reply.
+          </div>
+        )}
+
         <ChatComposer
           activeChannel={activeChannel}
           activeChatTitle={activeChatTitle}
           channelBots={activeChannelBots}
-          canWriteWorkspace={canWriteWorkspace}
+          skills={skills}
+          canWriteWorkspace={canWriteWorkspace && !isChannelReadOnly}
           isChannelSending={isChannelSending}
           orgFrozen={orgFrozen}
           onSend={onSendMessage}
+          onAttachFile={onAttachFile}
         />
       </section>
 
-      {/* Right Pane: Collapsible Coworker Computer */}
+      {/* Right Pane: Collapsible Artifact Viewer OR Subagent Inspector OR Coworker Computer */}
+      {showArtifactsPane && !showComputerPane && !showSubagentsPane && (
+        <ArtifactInspector
+          artifacts={channelArtifacts}
+          selectedArtifactId={selectedArtifactId}
+          onSelectArtifactId={onSelectArtifactId}
+          onOpenLibrary={onOpenArtifactsLibrary}
+          onClose={() => onSetShowArtifactsPane(false)}
+        />
+      )}
+
+      {showSubagentsPane && !showComputerPane && !showArtifactsPane && (
+        <SubagentInspector
+          subagents={channelSubagents}
+          selectedSubagentId={selectedSubagentId}
+          leadBot={leadBot}
+          canWriteWorkspace={canWriteWorkspace && !isChannelReadOnly}
+          canManageLeadBot={canManageBot(leadBot)}
+          onSelectSubagent={onSelectSubagentId}
+          onStopSubagent={onStopSubagent}
+          onClose={() => onSetShowSubagentsPane(false)}
+          onRefreshState={onRefreshState}
+          onNotify={onNotify}
+        />
+      )}
+
       {showComputerPane && (
         <ComputerPanel
           computer={activeComputer}
+          checkpoints={checkpoints}
+          browserLogins={browserLogins}
           mobileHidden={mobilePane === 'chat'}
           userId={userId}
           userById={userById}
-          canWriteWorkspace={canWriteWorkspace}
+          canWriteWorkspace={canWriteWorkspace && !isChannelReadOnly}
           isSecurityAdmin={isSecurityAdmin}
           onToggleTakeControl={onToggleTakeControl}
+          onRevertCheckpoint={onRevertCheckpoint}
           onRefreshState={onRefreshState}
           onNotify={onNotify}
           onHide={() => onSetShowComputerPane(false)}

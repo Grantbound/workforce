@@ -103,14 +103,21 @@ export function AutomationsPanel(props: AutomationsPanelProps) {
                       <td>{botById.get(r.botId)?.name ?? r.botId}</td>
                       <td style={{ maxWidth: 260 }}>
                         <div>{r.prompt}</div>
+                        {(r.mode === 'notify_only' || r.onlyIf || r.untilCriteria) && (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
+                            {r.mode === 'notify_only' ? 'Notify only' : 'Act'}
+                            {r.onlyIf ? ` · Only if ${r.onlyIf.field} ${r.onlyIf.operator} "${r.onlyIf.value}"` : ''}
+                            {r.untilCriteria ? ` · Until: ${r.untilCriteria}` : ''}
+                          </div>
+                        )}
                         {r.lastError && (
                           <div style={{ fontSize: 11, color: 'var(--accent-red)', marginTop: 2 }}>{r.lastError}</div>
                         )}
                       </td>
                       <td>${r.maxDailyUsd.toFixed(2)}/day</td>
                       <td>
-                        <span className={`pill ${r.enabled ? 'pill-green' : 'pill-slate'}`}>
-                          {r.enabled ? 'Active' : 'Paused'}
+                        <span className={`pill ${r.goalCompletedAt ? 'pill-blue' : r.enabled ? 'pill-green' : 'pill-slate'}`}>
+                          {r.goalCompletedAt ? 'Goal Met' : r.enabled ? 'Active' : 'Paused'}
                         </span>
                         {(r.runCount ?? 0) > 0 && (
                           <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>

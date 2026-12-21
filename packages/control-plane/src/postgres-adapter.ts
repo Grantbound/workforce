@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS ws_bots (
   daily_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 5.0,
   daily_budget_tokens INTEGER NOT NULL DEFAULT 500000,
   frozen BOOLEAN NOT NULL DEFAULT FALSE,
+  default_watchtower_visibility TEXT,
+  subagent_limits_json JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_bots_org ON ws_bots (org_id);
@@ -95,6 +97,10 @@ CREATE TABLE IF NOT EXISTS ws_channels (
   member_user_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   bot_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   permissions_json JSONB,
+  task_id TEXT,
+  parent_bot_id TEXT,
+  watchtower_visibility TEXT,
+  archived BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_channels_org ON ws_channels (org_id);
@@ -287,6 +293,192 @@ CREATE TABLE IF NOT EXISTS ws_work_items (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS ws_work_items_claim_idx ON ws_work_items (status, available_at) WHERE status = 'queued';
+
+CREATE TABLE IF NOT EXISTS ws_tasks (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  status TEXT NOT NULL,
+  lead_bot_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  created_by_user_id TEXT NOT NULL,
+  plan_summary TEXT,
+  plan_approved_by_user_id TEXT,
+  plan_approved_at TIMESTAMPTZ,
+  guardrail_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+  estimated_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ws_tasks_org_status ON ws_tasks (org_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ws_task_steps (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  order_index INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT,
+  assignee_type TEXT NOT NULL,
+  assignee_label TEXT NOT NULL,
+  status TEXT NOT NULL,
+  subagent_run_id TEXT,
+  workspace_path TEXT,
+  summary TEXT,
+  started_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ws_task_steps_task ON ws_task_steps (task_id, order_index ASC);
+
+CREATE TABLE IF NOT EXISTS ws_subagent_runs (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  task_id TEXT,
+  task_step_id TEXT,
+  parent_run_id TEXT NOT NULL,
+  parent_bot_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  status TEXT NOT NULL,
+  workspace_path TEXT NOT NULL,
+  isolation_mode TEXT NOT NULL,
+  allowed_capabilities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  blocked_capabilities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  grant_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  grants_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+  guardrail_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+  revision_count INTEGER NOT NULL DEFAULT 0,
+  review_verdict TEXT,
+  output_summary TEXT,
+  logs_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ws_subagents_org_channel ON ws_subagent_runs (org_id, channel_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS ws_human_decisions (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  task_id TEXT,
+  run_id TEXT,
+  bot_id TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  question TEXT NOT NULL,
+  reason TEXT,
+  options_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  allow_freeform BOOLEAN NOT NULL DEFAULT TRUE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  selected_option_id TEXT,
+  freeform_text TEXT,
+  resolved_by_user_id TEXT,
+  resolved_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_decisions_org_status ON ws_human_decisions (org_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ws_user_watchtower_prefs (
+  org_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  global_visibility TEXT NOT NULL DEFAULT 'none',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (org_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS ws_artifacts (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  task_id TEXT,
+  bot_id TEXT NOT NULL,
+  created_by_user_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  summary TEXT,
+  current_version INTEGER NOT NULL DEFAULT 1,
+  content TEXT NOT NULL,
+  guardrail_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_artifacts_org_updated ON ws_artifacts (org_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ws_artifact_versions (
+  id TEXT PRIMARY KEY,
+  artifact_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  change_note TEXT,
+  created_by_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_artifact_versions_art ON ws_artifact_versions (artifact_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS ws_artifact_comments (
+  id TEXT PRIMARY KEY,
+  artifact_id TEXT NOT NULL,
+  org_id TEXT NOT NULL,
+  author_user_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ws_computer_takeover_requests (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  url TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  resolved_by_user_id TEXT,
+  resolved_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_takeovers_org_status ON ws_computer_takeover_requests (org_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ws_skills (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'personal',
+  owner_user_id TEXT NOT NULL,
+  bot_id TEXT,
+  instructions TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (org_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_ws_skills_org_status ON ws_skills (org_id, status, slug);
+
+CREATE TABLE IF NOT EXISTS ws_browser_logins (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  bot_id TEXT,
+  label TEXT NOT NULL,
+  hostname TEXT NOT NULL,
+  username TEXT NOT NULL,
+  secret_ref TEXT NOT NULL,
+  username_selector TEXT NOT NULL,
+  password_selector TEXT NOT NULL,
+  submit_selector TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ws_browser_logins_org_host ON ws_browser_logins (org_id, hostname);
 `;
 
 export interface ClaimedWorkItem {

@@ -1,8 +1,59 @@
-import { memo, type ReactNode } from 'react';
+import { memo, useState, type ReactNode } from 'react';
 
 function isSafeHref(href: string): boolean {
   const trimmed = href.trim().toLowerCase();
   return trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('mailto:');
+}
+
+function getHostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return 'external host';
+  }
+}
+
+function ExternalImageGate(props: { alt: string; src: string }) {
+  const [loaded, setLoaded] = useState(false);
+  const trimmed = props.src.trim();
+  const isDataOrRelative =
+    trimmed.startsWith('data:image/') || trimmed.startsWith('/') || trimmed.startsWith('./');
+
+  if (isDataOrRelative) {
+    return (
+      <img
+        src={trimmed}
+        alt={props.alt || 'Image'}
+        style={{ maxWidth: '100%', borderRadius: 6, marginTop: 6, display: 'block' }}
+      />
+    );
+  }
+  if (!trimmed.toLowerCase().startsWith('https://') && !trimmed.toLowerCase().startsWith('http://')) {
+    return <span>{props.alt}</span>;
+  }
+  if (!loaded) {
+    const host = getHostname(trimmed);
+    return (
+      <span className="w6-media-gate">
+        <span className="w6-media-gate-text">
+          External image hidden ({host}){props.alt ? ` · ${props.alt}` : ''}
+        </span>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setLoaded(true)}>
+          Load External Image
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span style={{ display: 'block', marginTop: 6 }}>
+      <img
+        src={trimmed}
+        alt={props.alt || 'External image'}
+        referrerPolicy="no-referrer"
+        style={{ maxWidth: '100%', borderRadius: 6, border: '1px solid var(--border-subtle)', display: 'block' }}
+      />
+    </span>
+  );
 }
 
 function isHorizontalRule(line: string): boolean {
@@ -20,9 +71,9 @@ function isTableStart(lines: string[], i: number): boolean {
 function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
   if (depth > 4) return [text];
   const nodes: ReactNode[] = [];
-  // Matches: `code`, **bold**, __bold__, ~~strike~~, *italic*, _italic_ (non-word bounded), [label](url with optional 1-level balanced parens)
+  // Matches: ![alt](url), `code`, **bold**, __bold__, ~~strike~~, *italic*, _italic_, [label](url)
   const tokenRe =
-    /(`[^`]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?<![a-zA-Z0-9_])_[^_\n]+_(?![a-zA-Z0-9_])|\[[^\]]+\]\((?:[^()\s]+|\([^()\s]*\))+\))/g;
+    /(!\[[^\]]*\]\((?:[^()\s]+|\([^()\s]*\))+\)|`[^`]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?<![a-zA-Z0-9_])_[^_\n]+_(?![a-zA-Z0-9_])|\[[^\]]+\]\((?:[^()\s]+|\([^()\s]*\))+\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -33,7 +84,12 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
     }
     const tok = match[0];
     const key = `${keyPrefix}-${idx++}`;
-    if (tok.startsWith('`') && tok.endsWith('`')) {
+    if (tok.startsWith('![')) {
+      const closeBracket = tok.indexOf('](');
+      const alt = tok.slice(2, closeBracket);
+      const src = tok.slice(closeBracket + 2, -1);
+      nodes.push(<ExternalImageGate key={key} alt={alt} src={src} />);
+    } else if (tok.startsWith('`') && tok.endsWith('`')) {
       nodes.push(
         <code key={key} className="md-inline-code">
           {tok.slice(1, -1)}

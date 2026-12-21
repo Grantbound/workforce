@@ -1,16 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { workforceApi } from '../api';
 import { formatNetworkEventKind, formatWebAccess } from '../friendly';
-import type { ComputerSnapshot, User } from '../types';
+import type { BrowserLoginEntry, Checkpoint, ComputerFileEntry, ComputerSnapshot, User } from '../types';
 
 export interface ComputerPanelProps {
   computer?: ComputerSnapshot;
+  checkpoints?: Checkpoint[];
+  browserLogins?: BrowserLoginEntry[];
   mobileHidden: boolean;
   userId: string;
   userById: Map<string, User>;
   canWriteWorkspace: boolean;
   isSecurityAdmin: boolean;
   onToggleTakeControl: (comp: ComputerSnapshot) => void;
+  onRevertCheckpoint?: (cpId: string) => void;
   onRefreshState?: () => Promise<void>;
   onNotify?: (msg: string) => void;
   onHide: () => void;
@@ -19,27 +22,67 @@ export interface ComputerPanelProps {
 export function ComputerPanel(props: ComputerPanelProps) {
   const {
     computer,
+    checkpoints = [],
+    browserLogins = [],
     mobileHidden,
     userId,
     userById,
     canWriteWorkspace,
     isSecurityAdmin,
     onToggleTakeControl,
+    onRevertCheckpoint,
     onRefreshState,
     onNotify,
     onHide,
   } = props;
 
-  const [computerTab, setComputerTab] = useState<'screen' | 'terminal' | 'network'>('screen');
+  const [computerTab, setComputerTab] = useState<'screen' | 'terminal' | 'network' | 'files'>('screen');
   const [urlInput, setUrlInput] = useState(computer?.page.url ?? '');
   const [clickSelector, setClickSelector] = useState('');
   const [typeSelector, setTypeSelector] = useState('');
   const [typeText, setTypeText] = useState('');
+  const [quickKeyText, setQuickKeyText] = useState('');
+  const [lastClickPos, setLastClickPos] = useState<{ x: number; y: number } | null>(null);
   const [shellCmd, setShellCmd] = useState('');
   const [screenshotDataUrl, setScreenshotDataUrl] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
+  // Computer 2.0 Files tab state
+  const [files, setFiles] = useState<ComputerFileEntry[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<{ path: string; content: string; sizeBytes: number } | null>(null);
+  const [uploadPath, setUploadPath] = useState('');
+  const [uploadContent, setUploadContent] = useState('');
+  const [showUploadBox, setShowUploadBox] = useState(false);
+
   const isControlling = Boolean(computer && computer.controlledByUserId === userId);
+  const activePageHost = (() => {
+    try {
+      return computer?.page.url ? new URL(computer.page.url).hostname.toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  })();
+  const matchingLogins = computer && activePageHost
+    ? browserLogins.filter(
+        (l) => l.hostname.toLowerCase() === activePageHost && (!l.botId || l.botId === computer.botId),
+      )
+    : [];
+
+  const scopedCheckpoints = computer
+    ? checkpoints.filter((cp) => cp.botId === computer.botId && cp.scopeKey === computer.scopeKey).slice(0, 8)
+    : [];
+
+  const refreshFiles = useCallback(async () => {
+    if (!computer) return;
+    setFilesLoading(true);
+    try {
+      const { ok, data } = await workforceApi.fetchComputerFiles(computer.botId, computer.scopeKey);
+      if (ok) setFiles(data.files ?? []);
+    } finally {
+      setFilesLoading(false);
+    }
+  }, [computer?.botId, computer?.scopeKey]);
 
   useEffect(() => {
     setUrlInput(computer?.page.url ?? '');
@@ -47,7 +90,102 @@ export function ComputerPanel(props: ComputerPanelProps) {
 
   useEffect(() => {
     setScreenshotDataUrl(null);
+    setSelectedFile(null);
+    setLastClickPos(null);
   }, [computer?.computerId]);
+
+  useEffect(() => {
+    if (computerTab === 'files' && computer) {
+      void refreshFiles();
+    }
+  }, [computerTab, computer?.computerId, refreshFiles]);
+
+  async function handleOpenFile(relPath: string) {
+    if (!computer) return;
+    setActionBusy(true);
+    try {
+      const { ok, data } = await workforceApi.readComputerFile(computer.botId, computer.scopeKey, relPath);
+      if (ok) {
+        setSelectedFile(data);
+      } else {
+        onNotify?.(`Could not read file "${relPath}".`);
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleUploadFile(e: React.FormEvent) {
+    e.preventDefault();
+    if (!computer || !uploadPath.trim()) return;
+    setActionBusy(true);
+    try {
+      const { ok, data } = await workforceApi.uploadWorkspaceFile({
+        botId: computer.botId,
+        scopeKey: computer.scopeKey,
+        path: uploadPath.trim(),
+        content: uploadContent,
+      });
+      if (ok) {
+        setUploadPath('');
+        setUploadContent('');
+        setShowUploadBox(false);
+        onNotify?.(`Saved "${(data as { path?: string }).path ?? uploadPath.trim()}" in sandbox.`);
+        await refreshFiles();
+        await onRefreshState?.();
+      } else {
+        onNotify?.(`Upload failed: ${(data as { detail?: string }).detail ?? 'Request failed'}`);
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleViewportPointerClick(e: React.MouseEvent<HTMLElement>) {
+    if (!computer || !isControlling || actionBusy) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.round(e.clientX - rect.left));
+    const y = Math.max(0, Math.round(e.clientY - rect.top));
+    setLastClickPos({ x, y });
+    setActionBusy(true);
+    try {
+      const { ok, data } = await workforceApi.computerInput(computer.botId, {
+        scopeKey: computer.scopeKey,
+        inputKind: 'pointer_click',
+        x,
+        y,
+      });
+      if (!ok) {
+        onNotify?.(`Pointer click failed: ${data.detail ?? data.error ?? 'Take over screen first'}`);
+      }
+      await onRefreshState?.();
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleQuickInput(inputKind: 'type_text' | 'key_press' | 'scroll', opts?: { key?: string; deltaY?: number }) {
+    if (!computer || !isControlling || actionBusy) return;
+    if (inputKind === 'type_text' && !quickKeyText.trim()) return;
+    setActionBusy(true);
+    try {
+      const { ok, data } = await workforceApi.computerInput(computer.botId, {
+        scopeKey: computer.scopeKey,
+        inputKind,
+        text: inputKind === 'type_text' ? quickKeyText : undefined,
+        key: opts?.key,
+        deltaY: opts?.deltaY,
+      });
+      if (ok) {
+        if (inputKind === 'type_text') setQuickKeyText('');
+      } else {
+        onNotify?.(`Input failed: ${data.detail ?? data.error ?? 'Request failed'}`);
+      }
+      await onRefreshState?.();
+    } finally {
+      setActionBusy(false);
+    }
+  }
 
   async function runNavigate(e: React.FormEvent) {
     e.preventDefault();
@@ -195,6 +333,9 @@ export function ComputerPanel(props: ComputerPanelProps) {
         <button className={`tab-btn ${computerTab === 'terminal' ? 'active' : ''}`} onClick={() => setComputerTab('terminal')}>
           Terminal
         </button>
+        <button className={`tab-btn ${computerTab === 'files' ? 'active' : ''}`} onClick={() => setComputerTab('files')}>
+          Files
+        </button>
         <button className={`tab-btn ${computerTab === 'network' ? 'active' : ''}`} onClick={() => setComputerTab('network')}>
           Network Activity
         </button>
@@ -289,7 +430,9 @@ export function ComputerPanel(props: ComputerPanelProps) {
                   {screenshotDataUrl && (
                     <div style={{ marginBottom: 10 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                        <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>Live Screenshot</span>
+                        <span style={{ fontSize: 11, fontWeight: 600, color: '#475569' }}>
+                          Live Screenshot{isControlling ? ' — click anywhere to interact' : ''}
+                        </span>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
@@ -299,17 +442,30 @@ export function ComputerPanel(props: ComputerPanelProps) {
                           Hide
                         </button>
                       </div>
-                      <img
-                        src={screenshotDataUrl}
-                        alt={`Screenshot of ${computer.page.title || computer.page.url}`}
-                        style={{
-                          width: '100%',
-                          borderRadius: 6,
-                          border: '1px solid #cbd5e1',
-                          background: '#ffffff',
-                          display: 'block',
-                        }}
-                      />
+                      <div
+                        className={`w6-screen-canvas ${isControlling ? 'interactive' : ''}`}
+                        onClick={(e) => void handleViewportPointerClick(e)}
+                        title={isControlling ? 'Click to send pointer click to coworker screen' : undefined}
+                      >
+                        <img
+                          src={screenshotDataUrl}
+                          alt={`Screenshot of ${computer.page.title || computer.page.url}`}
+                          style={{
+                            width: '100%',
+                            borderRadius: 6,
+                            border: '1px solid #cbd5e1',
+                            background: '#ffffff',
+                            display: 'block',
+                          }}
+                        />
+                        {lastClickPos && isControlling && (
+                          <span
+                            className="w6-click-marker"
+                            style={{ left: lastClickPos.x, top: lastClickPos.y }}
+                            aria-hidden="true"
+                          />
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -326,6 +482,83 @@ export function ComputerPanel(props: ComputerPanelProps) {
                         border: '1px solid #cbd5e1',
                       }}
                     >
+                      {matchingLogins.length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span style={{ fontSize: 11, fontWeight: 600, color: '#334155' }}>Vault Login:</span>
+                          {matchingLogins.map((entry) => (
+                            <button
+                              key={entry.id}
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={actionBusy}
+                              style={{ padding: '3px 8px', fontSize: 11 }}
+                              onClick={async () => {
+                                setActionBusy(true);
+                                try {
+                                  const { ok, data } = await workforceApi.fillBrowserLogin(
+                                    entry.id,
+                                    computer.botId,
+                                    computer.scopeKey,
+                                  );
+                                  onNotify?.(
+                                    ok
+                                      ? `Zero-exposure autofill completed for "${entry.label}" (${entry.hostname}).`
+                                      : `Autofill blocked: ${(data as { detail?: string }).detail ?? 'Host mismatch'}`,
+                                  );
+                                  await onRefreshState?.();
+                                } finally {
+                                  setActionBusy(false);
+                                }
+                              }}
+                            >
+                              Auto-Fill {entry.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleQuickInput('type_text');
+                        }}
+                        style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}
+                      >
+                        <input
+                          type="text"
+                          className="field-input"
+                          aria-label="Send keyboard input"
+                          placeholder="Type to focused screen input…"
+                          value={quickKeyText}
+                          onChange={(e) => setQuickKeyText(e.target.value)}
+                          style={{ flex: '1 1 130px', minWidth: 0, padding: '4px 8px', fontSize: 11.5 }}
+                        />
+                        <button
+                          type="submit"
+                          className="btn btn-secondary btn-sm"
+                          disabled={actionBusy || !quickKeyText.trim()}
+                          style={{ padding: '4px 8px', fontSize: 11 }}
+                        >
+                          Send
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={actionBusy}
+                          onClick={() => void handleQuickInput('key_press', { key: 'Enter' })}
+                          style={{ padding: '4px 8px', fontSize: 11 }}
+                        >
+                          Enter
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={actionBusy}
+                          onClick={() => void handleQuickInput('scroll', { deltaY: 320 })}
+                          style={{ padding: '4px 8px', fontSize: 11 }}
+                        >
+                          Scroll
+                        </button>
+                      </form>
                       <form onSubmit={(e) => void runClick(e)} style={{ display: 'flex', gap: 5 }}>
                         <input
                           type="text"
@@ -376,7 +609,11 @@ export function ComputerPanel(props: ComputerPanelProps) {
                     </div>
                   )}
 
-                  <div style={{ fontSize: 12, color: '#334155', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div
+                    className={isControlling ? 'w6-screen-canvas interactive' : undefined}
+                    onClick={isControlling ? (e) => void handleViewportPointerClick(e) : undefined}
+                    style={{ fontSize: 12, color: '#334155', display: 'flex', flexDirection: 'column', gap: 6 }}
+                  >
                     {(computer.page.previewLines ?? []).length === 0 ? (
                       <div style={{ color: '#64748b' }}>No web page open yet.</div>
                     ) : (
@@ -441,6 +678,125 @@ export function ComputerPanel(props: ComputerPanelProps) {
                 ) : (
                   <div style={{ fontSize: 11.5, color: '#94a3b8' }}>
                     Click <strong>Take Over Screen</strong> above to run interactive terminal commands.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {computerTab === 'files' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>Isolated Sandbox Files</span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void refreshFiles()}
+                      disabled={filesLoading}
+                    >
+                      {filesLoading ? 'Loading…' : 'Refresh'}
+                    </button>
+                    {canWriteWorkspace && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setShowUploadBox((v) => !v)}
+                      >
+                        {showUploadBox ? 'Cancel' : '+ Add File'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {showUploadBox && canWriteWorkspace && (
+                  <form onSubmit={(e) => void handleUploadFile(e)} className="w6-file-upload-box">
+                    <input
+                      type="text"
+                      className="field-input"
+                      placeholder="Relative path (e.g. notes/brief.md)"
+                      value={uploadPath}
+                      onChange={(e) => setUploadPath(e.target.value)}
+                      required
+                    />
+                    <textarea
+                      className="field-input"
+                      rows={4}
+                      placeholder="File contents…"
+                      value={uploadContent}
+                      onChange={(e) => setUploadContent(e.target.value)}
+                      style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button type="submit" className="btn btn-primary btn-sm" disabled={actionBusy || !uploadPath.trim()}>
+                        Save to Sandbox
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {files.length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '8px 0' }}>
+                    {filesLoading ? 'Reading sandbox directory…' : 'No files written to this sandbox yet.'}
+                  </div>
+                ) : (
+                  <div className="w6-file-list">
+                    {files.map((f) => (
+                      <button
+                        key={f.path}
+                        type="button"
+                        className={`w6-file-row ${selectedFile?.path === f.path ? 'active' : ''}`}
+                        onClick={() => void handleOpenFile(f.path)}
+                      >
+                        <span className="w6-file-path">{f.path}</span>
+                        <span className="w6-file-meta">{f.sizeBytes} B</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {selectedFile && (
+                  <div className="w6-file-preview">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                      <strong style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>{selectedFile.path}</strong>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ padding: '1px 6px', fontSize: 10.5 }}
+                        onClick={() => setSelectedFile(null)}
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <pre className="w6-file-preview-code">{selectedFile.content}</pre>
+                  </div>
+                )}
+
+                {scopedCheckpoints.length > 0 && (
+                  <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      Recent Reversible Checkpoints
+                    </div>
+                    {scopedCheckpoints.map((cp) => (
+                      <div key={cp.id} className="w6-checkpoint-row">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: 12, fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {cp.relPath}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                            {cp.revertedAt ? 'Restored' : cp.existedBefore ? 'Modified' : 'Created'}
+                          </div>
+                        </div>
+                        {!cp.revertedAt && canWriteWorkspace && onRevertCheckpoint && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => onRevertCheckpoint(cp.id)}
+                          >
+                            Undo
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

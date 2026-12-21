@@ -41,6 +41,9 @@ export interface SidebarProps {
   sendingChannels: Record<string, boolean>;
   pendingApprovalsCount: number;
   pendingMemoriesCount: number;
+  watchtowerNeedsCount: number;
+  openTasksCount: number;
+  artifactsCount: number;
   drawerOpen: boolean;
   sseConnected: boolean;
   busy: boolean;
@@ -58,6 +61,7 @@ export interface SidebarProps {
   onOpenCreateBot: () => void;
   onLaunchSetupArchitect: () => void;
   onSelectGroupChannel: (chId: string) => void;
+  onSelectTaskChannel: (chId: string) => void;
   onOpenEditChannel: (ch: Channel) => void;
   onOpenCreateChannel: () => void;
 }
@@ -74,6 +78,9 @@ export function Sidebar(props: SidebarProps) {
     sendingChannels,
     pendingApprovalsCount,
     pendingMemoriesCount,
+    watchtowerNeedsCount,
+    openTasksCount,
+    artifactsCount,
     drawerOpen,
     sseConnected,
     busy,
@@ -91,6 +98,7 @@ export function Sidebar(props: SidebarProps) {
     onOpenCreateBot,
     onLaunchSetupArchitect,
     onSelectGroupChannel,
+    onSelectTaskChannel,
     onOpenEditChannel,
     onOpenCreateChannel,
   } = props;
@@ -172,16 +180,22 @@ export function Sidebar(props: SidebarProps) {
         />
       </div>
 
-      {/* Coworkers (Direct 1-on-1 Chats) */}
+      {/* Coworkers (Direct 1-on-1 Chats + Nested Task Threads) */}
       <div>
         <div className="sidebar-label">Coworkers (Direct Chat)</div>
         {state.bots
           .filter((b) => b.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase()))
           .map((b) => {
-            const directCh = state.channels.find((c) => c.kind !== 'group_multi_bot' && c.botIds.includes(b.id));
+            const directCh = state.channels.find(
+              (c) => c.kind !== 'group_multi_bot' && !c.taskId && c.botIds.includes(b.id),
+            );
+            const taskThreads = state.channels.filter(
+              (c) => c.kind !== 'group_multi_bot' && Boolean(c.taskId) && (c.parentBotId === b.id || c.botIds[0] === b.id),
+            );
             const isSelected =
               tab === 'workspace' &&
               activeChannel?.kind !== 'group_multi_bot' &&
+              !activeChannel?.taskId &&
               activeChannel?.botIds[0] === b.id;
             const isWorking = Boolean(
               (directCh && (liveRunsByChannel[directCh.id] || sendingChannels[directCh.id])) ||
@@ -189,36 +203,59 @@ export function Sidebar(props: SidebarProps) {
             );
             const canPauseThis = canManageBot(b) || isSecurityAdmin;
             return (
-              <div key={b.id} className={`coworker-item ${isSelected ? 'active' : ''}`}>
-                <button type="button" className="coworker-select-btn" onClick={() => onSelectCoworker(b, canWriteWorkspace)}>
-                  <span className="coworker-ico" style={{ color: getBotAccent(b.slug) }}>
-                    {renderBotIconSvg(b.slug, 15)}
-                  </span>
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
-                    {b.name}
-                  </span>
-                  {isWorking ? (
-                    <span className="bot-status-dot working" title="Working in background…" />
-                  ) : (
-                    <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} title={b.frozen ? 'Paused' : 'Active'} />
-                  )}
-                </button>
-                {canPauseThis ? (
-                  <button
-                    type="button"
-                    className={`kill-btn ${b.frozen ? 'resume' : ''}`}
-                    onClick={() => onTogglePauseBot(b)}
-                    title={b.frozen ? `Resume ${b.name}` : `Pause ${b.name}`}
-                  >
-                    {b.frozen ? 'Resume' : 'Pause'}
+              <div key={b.id}>
+                <div className={`coworker-item ${isSelected ? 'active' : ''}`}>
+                  <button type="button" className="coworker-select-btn" onClick={() => onSelectCoworker(b, canWriteWorkspace)}>
+                    <span className="coworker-ico" style={{ color: getBotAccent(b.slug) }}>
+                      {renderBotIconSvg(b.slug, 15)}
+                    </span>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                      {b.name}
+                    </span>
+                    {isWorking ? (
+                      <span className="bot-status-dot working" title="Working in background…" />
+                    ) : (
+                      <span className={`bot-status-dot ${b.frozen ? 'frozen' : 'online'}`} title={b.frozen ? 'Paused' : 'Active'} />
+                    )}
                   </button>
-                ) : (
-                  <span
-                    style={{ fontSize: 10, color: '#94a3b8', padding: '0 6px', fontWeight: 600 }}
-                    title="Shared with you"
-                  >
-                    Shared
-                  </span>
+                  {canPauseThis ? (
+                    <button
+                      type="button"
+                      className={`kill-btn ${b.frozen ? 'resume' : ''}`}
+                      onClick={() => onTogglePauseBot(b)}
+                      title={b.frozen ? `Resume ${b.name}` : `Pause ${b.name}`}
+                    >
+                      {b.frozen ? 'Resume' : 'Pause'}
+                    </button>
+                  ) : (
+                    <span
+                      style={{ fontSize: 10, color: '#94a3b8', padding: '0 6px', fontWeight: 600 }}
+                      title="Shared with you"
+                    >
+                      Shared
+                    </span>
+                  )}
+                </div>
+                {taskThreads.length > 0 && (
+                  <div className="w5-nested-tasks">
+                    {taskThreads.slice(0, 4).map((tc) => {
+                      const taskActive = tab === 'workspace' && activeChannelId === tc.id;
+                      return (
+                        <button
+                          key={tc.id}
+                          type="button"
+                          className={`w5-nested-task-btn ${taskActive ? 'active' : ''}`}
+                          onClick={() => onSelectTaskChannel(tc.id)}
+                          title={tc.name}
+                        >
+                          <span className="w5-nested-dot" />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {tc.name}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             );
@@ -288,6 +325,18 @@ export function Sidebar(props: SidebarProps) {
       {/* Primary Workspace Navigation */}
       <nav className="nav-stack" aria-label="Primary Navigation">
         <div className="sidebar-label">Workspace</div>
+        <button className={`nav-item ${tab === 'watchtower' ? 'active' : ''}`} onClick={() => onSelectTab('watchtower')}>
+          <span>Watchtower</span>
+          {watchtowerNeedsCount > 0 && <span className="nav-badge">{watchtowerNeedsCount}</span>}
+        </button>
+        <button className={`nav-item ${tab === 'tasks' ? 'active' : ''}`} onClick={() => onSelectTab('tasks')}>
+          <span>Tasks</span>
+          {openTasksCount > 0 && <span className="nav-badge">{openTasksCount}</span>}
+        </button>
+        <button className={`nav-item ${tab === 'artifacts' ? 'active' : ''}`} onClick={() => onSelectTab('artifacts')}>
+          <span>Artifacts</span>
+          {artifactsCount > 0 && <span className="nav-badge">{artifactsCount}</span>}
+        </button>
         <button className={`nav-item ${tab === 'approvals' ? 'active' : ''}`} onClick={() => onSelectTab('approvals')}>
           <span>Approvals</span>
           {pendingApprovalsCount > 0 && <span className="nav-badge">{pendingApprovalsCount}</span>}

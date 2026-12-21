@@ -7,13 +7,20 @@ import type {
   Channel,
   ComputerSnapshot,
   ConnectorItem,
+  HumanDecision,
   IdpMeta,
   LiveAgUiRun,
   Message,
   MessagingBridgeSnapshot,
   ModelEndpoint,
   Routine,
+  SubagentLimitsConfig,
+  SubagentRunRecord,
   User,
+  VisibilityReport,
+  WatchtowerSnapshot,
+  WatchtowerVisibility,
+  WorkforceTask,
   WorkspaceArchiveRecord,
   WorkspaceState,
 } from './types';
@@ -87,7 +94,9 @@ export const workforceApi = {
   fetchState: () => apiJson<WorkspaceState>(orgApiPath('/state')),
 
   fetchChannelMessages: (channelId: string) =>
-    apiJson<{ messages: Message[] }>(orgApiPath(`/channels/${encodeURIComponent(channelId)}/messages`)),
+    apiJson<{ messages: Message[]; canReply?: boolean; visibilityAccess?: string }>(
+      orgApiPath(`/channels/${encodeURIComponent(channelId)}/messages`),
+    ),
 
   createDirectChannel: (bot: Bot, userId: string) =>
     apiJson<{ channel?: Channel }>(orgApiPath('/channels'), {
@@ -387,6 +396,272 @@ export const workforceApi = {
       body: basePayload,
     });
   },
+
+  // --- Wave 5: Watchtower, Visibility, Tasks, Subagents, Decisions & Single-Run Stop ---
+
+  fetchWatchtower: () => apiJson<{ watchtower: WatchtowerSnapshot }>(orgApiPath('/watchtower')),
+
+  fetchGlobalVisibility: () => apiJson<{ report: VisibilityReport }>(orgApiPath('/visibility')),
+
+  updateGlobalVisibility: (level: WatchtowerVisibility) =>
+    apiJson<{ report: VisibilityReport }>(orgApiPath('/visibility'), {
+      method: 'PATCH',
+      body: { level },
+    }),
+
+  fetchChannelVisibility: (channelId: string) =>
+    apiJson<{ report: VisibilityReport }>(orgApiPath(`/channels/${encodeURIComponent(channelId)}/visibility`)),
+
+  updateChannelVisibility: (channelId: string, level: WatchtowerVisibility | null) =>
+    apiJson<{ report: VisibilityReport }>(orgApiPath(`/channels/${encodeURIComponent(channelId)}/visibility`), {
+      method: 'PATCH',
+      body: { level },
+    }),
+
+  updateBotVisibility: (botId: string, level: WatchtowerVisibility | null) =>
+    apiJson<{ bot: Bot }>(orgApiPath(`/bots/${encodeURIComponent(botId)}/visibility`), {
+      method: 'PATCH',
+      body: { level },
+    }),
+
+  updateBotSubagentLimits: (botId: string, limits: Partial<SubagentLimitsConfig>) =>
+    apiJson<{ bot: Bot }>(orgApiPath(`/bots/${encodeURIComponent(botId)}/subagent-limits`), {
+      method: 'PATCH',
+      body: limits,
+    }),
+
+  fetchTasks: () => apiJson<{ tasks: WorkforceTask[] }>(orgApiPath('/tasks')),
+
+  createTask: (payload: {
+    title: string;
+    objective: string;
+    leadBotId: string;
+    channelId?: string;
+    createDedicatedThread?: boolean;
+    planSummary?: string;
+    requirePlanApproval?: boolean;
+    steps?: Array<{
+      title: string;
+      description?: string;
+      assigneeType?: 'lead' | 'subagent';
+      assigneeLabel?: string;
+    }>;
+  }) =>
+    apiJson<{ task: WorkforceTask; channel: Channel }>(orgApiPath('/tasks'), {
+      method: 'POST',
+      body: payload,
+    }),
+
+  approveTaskPlan: (taskId: string, opts?: { runNow?: boolean; includeReviewer?: boolean }) =>
+    apiJson<{ task: WorkforceTask; subagentRuns: SubagentRunRecord[] }>(
+      orgApiPath(`/tasks/${encodeURIComponent(taskId)}/approve-plan`),
+      { method: 'POST', body: opts ?? {} },
+    ),
+
+  stopTask: (taskId: string) =>
+    apiJson<{ task: WorkforceTask }>(orgApiPath(`/tasks/${encodeURIComponent(taskId)}/stop`), {
+      method: 'POST',
+      body: {},
+    }),
+
+  stopSubagent: (subagentRunId: string) =>
+    apiJson<{ stopped: boolean; subagent?: SubagentRunRecord; revokedGrantIds: string[] }>(
+      orgApiPath(`/subagents/${encodeURIComponent(subagentRunId)}/stop`),
+      { method: 'POST', body: {} },
+    ),
+
+  stopRun: (runId: string) =>
+    apiJson<{ scope: string; abortedRunIds: string[] }>(orgApiPath(`/runs/${encodeURIComponent(runId)}/stop`), {
+      method: 'POST',
+      body: {},
+    }),
+
+  resolveDecision: (
+    decisionId: string,
+    payload: { selectedOptionId?: string; freeformText?: string; resumeTurn?: boolean },
+  ) =>
+    apiJson<{ decision: HumanDecision }>(orgApiPath(`/decisions/${encodeURIComponent(decisionId)}/resolve`), {
+      method: 'POST',
+      body: payload,
+    }),
+
+  // Wave 6: First-Class Artifacts, Computer 2.0 Input & Sandbox Files, Proactive Takeover
+  fetchArtifacts: (params?: { channelId?: string; kind?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.channelId) qs.set('channelId', params.channelId);
+    if (params?.kind) qs.set('kind', params.kind);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<{ artifacts: import('./types').WorkforceArtifact[] }>(orgApiPath(`/artifacts${suffix}`));
+  },
+
+  createArtifact: (payload: {
+    channelId: string;
+    taskId?: string;
+    botId?: string;
+    title: string;
+    kind: import('./types').ArtifactKind;
+    content: string;
+    summary?: string;
+  }) =>
+    apiJson<{ artifact: import('./types').WorkforceArtifact }>(orgApiPath('/artifacts'), {
+      method: 'POST',
+      body: payload,
+    }),
+
+  fetchArtifactDetail: (artifactId: string) =>
+    apiJson<{
+      artifact: import('./types').WorkforceArtifact;
+      versions: import('./types').ArtifactVersion[];
+      comments: import('./types').ArtifactComment[];
+    }>(orgApiPath(`/artifacts/${encodeURIComponent(artifactId)}`)),
+
+  updateArtifact: (
+    artifactId: string,
+    payload: { content: string; changeNote?: string; title?: string; summary?: string },
+  ) =>
+    apiJson<{ artifact: import('./types').WorkforceArtifact }>(
+      orgApiPath(`/artifacts/${encodeURIComponent(artifactId)}`),
+      { method: 'PATCH', body: payload },
+    ),
+
+  addArtifactComment: (artifactId: string, content: string) =>
+    apiJson<{ comment: import('./types').ArtifactComment }>(
+      orgApiPath(`/artifacts/${encodeURIComponent(artifactId)}/comments`),
+      { method: 'POST', body: { content } },
+    ),
+
+  artifactRenderUrl: (artifactId: string, version?: number) =>
+    orgApiPath(
+      `/artifacts/${encodeURIComponent(artifactId)}/render${version ? `?version=${encodeURIComponent(String(version))}` : ''}`,
+    ),
+
+  artifactExportUrl: (artifactId: string, format: 'md' | 'html' | 'csv' | 'xls' | 'doc' | 'json') =>
+    orgApiPath(`/artifacts/${encodeURIComponent(artifactId)}/export?format=${encodeURIComponent(format)}`),
+
+  computerInput: (
+    botId: string,
+    payload: {
+      scopeKey: string;
+      inputKind: 'pointer_click' | 'key_press' | 'type_text' | 'scroll';
+      x?: number;
+      y?: number;
+      key?: string;
+      text?: string;
+      deltaY?: number;
+    },
+  ) =>
+    apiJson<{ ok?: boolean; detail?: string; error?: string; inputKind?: string }>(
+      orgApiPath(`/bots/${encodeURIComponent(botId)}/computer/input`),
+      { method: 'POST', body: payload },
+    ),
+
+  fetchComputerFiles: (botId: string, scopeKey: string, dir = '') => {
+    const qs = new URLSearchParams({ scopeKey });
+    if (dir) qs.set('dir', dir);
+    return apiJson<{ files: import('./types').ComputerFileEntry[] }>(
+      orgApiPath(`/bots/${encodeURIComponent(botId)}/computer/files?${qs.toString()}`),
+    );
+  },
+
+  readComputerFile: (botId: string, scopeKey: string, path: string) => {
+    const qs = new URLSearchParams({ scopeKey, path });
+    return apiJson<{ path: string; content: string; sizeBytes: number }>(
+      orgApiPath(`/bots/${encodeURIComponent(botId)}/computer/file?${qs.toString()}`),
+    );
+  },
+
+  uploadWorkspaceFile: (payload: { botId: string; scopeKey: string; path: string; content: string }) =>
+    apiJson<{ path: string; checkpointId: string; botId: string; scopeKey: string; detail?: string }>(
+      orgApiPath('/workspaces/files'),
+      { method: 'POST', body: payload },
+    ),
+
+  resolveTakeover: (takeoverId: string, releaseControl = true) =>
+    apiJson<{ takeover: import('./types').ComputerTakeoverRequest }>(
+      orgApiPath(`/takeovers/${encodeURIComponent(takeoverId)}/resolve`),
+      { method: 'POST', body: { releaseControl } },
+    ),
+
+  // Wave 7: Skills Registry, Zero-Exposure Browser Login Vault & External AG-UI Agents
+  createSkill: (payload: {
+    slug: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    scope: 'personal' | 'bot' | 'org';
+    botId?: string;
+  }) =>
+    apiJson<{ skill: import('./types').WorkforceSkill }>(orgApiPath('/skills'), {
+      method: 'POST',
+      body: payload,
+    }),
+
+  approveSkill: (skillId: string) =>
+    apiJson<{ skill: import('./types').WorkforceSkill }>(
+      orgApiPath(`/skills/${encodeURIComponent(skillId)}/approve`),
+      { method: 'POST', body: {} },
+    ),
+
+  deleteSkill: (skillId: string) =>
+    apiJson<{ removed: boolean }>(orgApiPath(`/skills/${encodeURIComponent(skillId)}`), {
+      method: 'DELETE',
+    }),
+
+  createBrowserLogin: (payload: {
+    label: string;
+    hostname: string;
+    username: string;
+    password: string;
+    botId?: string;
+    usernameSelector?: string;
+    passwordSelector?: string;
+    submitSelector?: string;
+  }) =>
+    apiJson<{ login: import('./types').BrowserLoginEntry }>(orgApiPath('/browser-logins'), {
+      method: 'POST',
+      body: payload,
+    }),
+
+  deleteBrowserLogin: (loginId: string) =>
+    apiJson<{ removed: boolean }>(orgApiPath(`/browser-logins/${encodeURIComponent(loginId)}`), {
+      method: 'DELETE',
+    }),
+
+  fillBrowserLogin: (loginId: string, botId: string, scopeKey: string) =>
+    apiJson<{ ok: boolean; hostname: string; username: string; submitted: boolean; zeroExposure: boolean }>(
+      orgApiPath(`/browser-logins/${encodeURIComponent(loginId)}/fill`),
+      { method: 'POST', body: { botId, scopeKey } },
+    ),
+
+  testRemoteAgui: (endpointUrl: string, allowPrivateLoopback = false) =>
+    apiJson<{ allowed: boolean; reason?: string; normalizedUrl?: string; hostname?: string }>(
+      orgApiPath('/remote-agui/test'),
+      { method: 'POST', body: { endpointUrl, allowPrivateLoopback } },
+    ),
+
+  registerRemoteAguiBot: (payload: {
+    name: string;
+    rolePrompt: string;
+    endpointUrl: string;
+    frameworkLabel?: string;
+    allowPrivateLoopback?: boolean;
+    dailyBudgetUsd?: number;
+  }) =>
+    apiJson<{ bot: Bot; channel?: Channel }>(orgApiPath('/bots'), {
+      method: 'POST',
+      body: {
+        name: payload.name,
+        rolePrompt: payload.rolePrompt,
+        kind: 'personal',
+        dailyBudgetUsd: payload.dailyBudgetUsd ?? 5,
+        runtimeKind: 'remote_agui',
+        remoteAguiConfig: {
+          endpointUrl: payload.endpointUrl,
+          frameworkLabel: payload.frameworkLabel || 'External AG-UI',
+          allowPrivateLoopback: payload.allowPrivateLoopback === true,
+        },
+      },
+    }),
 };
 
 /** Pure state transition for incoming AG-UI wire events per channel. */

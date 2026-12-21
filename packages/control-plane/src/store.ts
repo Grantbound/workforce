@@ -5,15 +5,20 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { SecretRecord } from '@grantbound/workforce-connectors';
 import type { ModelProviderKind } from '@grantbound/workforce-model-router';
 import type {
+  ArtifactComment,
+  ArtifactVersion,
   AuditEvent,
   ArchivedWorkspaceFile,
   BotProfile,
   BotShare,
+  BrowserLoginEntry,
   Channel,
   ChannelGuardrailState,
   ChannelMessage,
   ChannelPermissions,
+  ComputerTakeoverRequest,
   ExternalSenderPolicy,
+  HumanDecision,
   MemoryItem,
   MemoryScope,
   MemoryStatus,
@@ -22,8 +27,19 @@ import type {
   MessagingBridgeProvider,
   PendingApproval,
   PersistedCheckpoint,
+  RemoteAguiConfig,
+  RoutineMode,
+  RoutineOnlyIfRule,
+  RoutineThreadRouting,
+  SubagentLimitsConfig,
+  SubagentRunRecord,
   UserSessionInfo,
+  WatchtowerVisibility,
+  WorkforceArtifact,
   WorkforceGroup,
+  WorkforceSkill,
+  WorkforceTask,
+  WorkforceTaskStep,
   WorkforceUser,
   WorkspaceArchiveRecord,
 } from './types.js';
@@ -43,9 +59,14 @@ export interface PersistedRoutineRecord {
   prompt: string;
   enabled: boolean;
   maxDailyUsd: number;
+  mode?: RoutineMode;
+  untilCriteria?: string;
+  goalCompletedAt?: string;
+  onlyIf?: RoutineOnlyIfRule;
+  threadRouting?: RoutineThreadRouting;
   lastRunAt?: string;
   nextRunAt?: string;
-  lastStatus?: 'ok' | 'error' | 'blocked';
+  lastStatus?: 'ok' | 'error' | 'blocked' | 'skipped';
   lastError?: string;
   runCount?: number;
   createdAt: string;
@@ -482,17 +503,225 @@ export class WorkforceStore {
       CREATE INDEX IF NOT EXISTS idx_ws_routines_org_owner ON ws_routines (org_id, owner_user_id);
       CREATE INDEX IF NOT EXISTS idx_ws_bridges_org_bot ON ws_messaging_bridges (org_id, bot_id);
       CREATE INDEX IF NOT EXISTS idx_ws_models_org ON ws_model_endpoints (org_id, is_default DESC);
+
+      -- Wave 5: Tasks, Steps, Subagents, Human Decisions & Visibility Preferences
+      CREATE TABLE IF NOT EXISTS ws_tasks (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        status TEXT NOT NULL,
+        lead_bot_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        created_by_user_id TEXT NOT NULL,
+        plan_summary TEXT,
+        plan_approved_by_user_id TEXT,
+        plan_approved_at TEXT,
+        guardrail_triggered INTEGER NOT NULL DEFAULT 0,
+        estimated_usd REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_tasks_org_status ON ws_tasks (org_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_tasks_channel ON ws_tasks (org_id, channel_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_tasks_lead_bot ON ws_tasks (org_id, lead_bot_id);
+
+      CREATE TABLE IF NOT EXISTS ws_task_steps (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        order_index INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        assignee_type TEXT NOT NULL,
+        assignee_label TEXT NOT NULL,
+        status TEXT NOT NULL,
+        subagent_run_id TEXT,
+        workspace_path TEXT,
+        summary TEXT,
+        started_at TEXT,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_task_steps_task ON ws_task_steps (task_id, order_index ASC);
+
+      CREATE TABLE IF NOT EXISTS ws_subagent_runs (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        task_id TEXT,
+        task_step_id TEXT,
+        parent_run_id TEXT NOT NULL,
+        parent_bot_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        actor_user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        status TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        isolation_mode TEXT NOT NULL,
+        allowed_capabilities_json TEXT NOT NULL DEFAULT '[]',
+        blocked_capabilities_json TEXT NOT NULL DEFAULT '[]',
+        grant_ids_json TEXT NOT NULL DEFAULT '[]',
+        grants_revoked INTEGER NOT NULL DEFAULT 0,
+        guardrail_triggered INTEGER NOT NULL DEFAULT 0,
+        revision_count INTEGER NOT NULL DEFAULT 0,
+        review_verdict TEXT,
+        output_summary TEXT,
+        logs_json TEXT NOT NULL DEFAULT '[]',
+        started_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_subagents_org_channel ON ws_subagent_runs (org_id, channel_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_subagents_task ON ws_subagent_runs (org_id, task_id, started_at ASC);
+
+      CREATE TABLE IF NOT EXISTS ws_human_decisions (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        task_id TEXT,
+        run_id TEXT,
+        bot_id TEXT NOT NULL,
+        actor_user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        question TEXT NOT NULL,
+        reason TEXT,
+        options_json TEXT NOT NULL DEFAULT '[]',
+        allow_freeform INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'pending',
+        selected_option_id TEXT,
+        freeform_text TEXT,
+        resolved_by_user_id TEXT,
+        resolved_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_decisions_org_status ON ws_human_decisions (org_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_decisions_channel ON ws_human_decisions (org_id, channel_id);
+
+      CREATE TABLE IF NOT EXISTS ws_user_watchtower_prefs (
+        org_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        global_visibility TEXT NOT NULL DEFAULT 'none',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (org_id, user_id)
+      );
+
+      -- Wave 6: First-Class Artifacts, Versions, Comments & Proactive Computer Takeover Requests
+      CREATE TABLE IF NOT EXISTS ws_artifacts (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        task_id TEXT,
+        bot_id TEXT NOT NULL,
+        created_by_user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        summary TEXT,
+        current_version INTEGER NOT NULL DEFAULT 1,
+        content TEXT NOT NULL,
+        guardrail_triggered INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_artifacts_org_updated ON ws_artifacts (org_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_artifacts_channel ON ws_artifacts (org_id, channel_id);
+
+      CREATE TABLE IF NOT EXISTS ws_artifact_versions (
+        id TEXT PRIMARY KEY,
+        artifact_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        change_note TEXT,
+        created_by_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_artifact_versions_art ON ws_artifact_versions (artifact_id, version DESC);
+
+      CREATE TABLE IF NOT EXISTS ws_artifact_comments (
+        id TEXT PRIMARY KEY,
+        artifact_id TEXT NOT NULL,
+        org_id TEXT NOT NULL,
+        author_user_id TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_artifact_comments_art ON ws_artifact_comments (artifact_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS ws_computer_takeover_requests (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        actor_user_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        url TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        resolved_by_user_id TEXT,
+        resolved_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_takeovers_org_status ON ws_computer_takeover_requests (org_id, status, created_at DESC);
+
+      -- Wave 7: Skills Registry & Zero-Exposure Browser Login Vault
+      CREATE TABLE IF NOT EXISTS ws_skills (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'personal',
+        owner_user_id TEXT NOT NULL,
+        bot_id TEXT,
+        instructions TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (org_id, slug)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_skills_org_status ON ws_skills (org_id, status, slug);
+
+      CREATE TABLE IF NOT EXISTS ws_browser_logins (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        bot_id TEXT,
+        label TEXT NOT NULL,
+        hostname TEXT NOT NULL,
+        username TEXT NOT NULL,
+        secret_ref TEXT NOT NULL,
+        username_selector TEXT NOT NULL,
+        password_selector TEXT NOT NULL,
+        submit_selector TEXT,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_browser_logins_org_host ON ws_browser_logins (org_id, hostname);
     `);
     this.ensureColumn('ws_users', 'password_hash', 'TEXT');
     this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('ws_bots', 'default_watchtower_visibility', 'TEXT');
+    this.ensureColumn('ws_bots', 'subagent_limits_json', 'TEXT');
+    this.ensureColumn('ws_bots', 'runtime_kind', "TEXT NOT NULL DEFAULT 'native'");
+    this.ensureColumn('ws_bots', 'remote_agui_json', 'TEXT');
     this.ensureColumn('ws_audit_events', 'checkpoint_id', 'TEXT');
     this.ensureColumn('ws_channels', 'description', 'TEXT');
     this.ensureColumn('ws_channels', 'permissions_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn('ws_channels', 'task_id', 'TEXT');
+    this.ensureColumn('ws_channels', 'parent_bot_id', 'TEXT');
+    this.ensureColumn('ws_channels', 'watchtower_visibility', 'TEXT');
+    this.ensureColumn('ws_channels', 'archived', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('ws_routines', 'cron_expression', 'TEXT');
     this.ensureColumn('ws_routines', 'timezone', 'TEXT');
     this.ensureColumn('ws_routines', 'last_status', 'TEXT');
     this.ensureColumn('ws_routines', 'last_error', 'TEXT');
     this.ensureColumn('ws_routines', 'run_count', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('ws_routines', 'mode', "TEXT NOT NULL DEFAULT 'act'");
+    this.ensureColumn('ws_routines', 'until_criteria', 'TEXT');
+    this.ensureColumn('ws_routines', 'goal_completed_at', 'TEXT');
+    this.ensureColumn('ws_routines', 'only_if_json', 'TEXT');
+    this.ensureColumn('ws_routines', 'thread_routing', "TEXT NOT NULL DEFAULT 'same_thread'");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -709,8 +938,8 @@ export class WorkforceStore {
       .prepare(
         `INSERT OR REPLACE INTO ws_bots
          (id, org_id, name, slug, kind, owner_user_id, role_prompt, model_endpoint_id, egress_policy, egress_allowlist_json,
-          allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, default_watchtower_visibility, subagent_limits_json, runtime_kind, remote_agui_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         bot.id,
@@ -727,6 +956,10 @@ export class WorkforceStore {
         bot.dailyBudgetUsd,
         bot.dailyBudgetTokens,
         bot.frozen ? 1 : 0,
+        bot.defaultWatchtowerVisibility ?? null,
+        bot.subagentLimits ? JSON.stringify(bot.subagentLimits) : null,
+        bot.runtimeKind ?? 'native',
+        bot.remoteAguiConfig ? JSON.stringify(bot.remoteAguiConfig) : null,
         bot.createdAt,
       );
   }
@@ -763,6 +996,27 @@ export class WorkforceStore {
   }
 
   private mapBot(r: Record<string, unknown>): BotProfile {
+    let subagentLimits: SubagentLimitsConfig | undefined;
+    if (r.subagent_limits_json) {
+      try {
+        subagentLimits = JSON.parse(String(r.subagent_limits_json)) as SubagentLimitsConfig;
+      } catch {
+        // ignore malformed json
+      }
+    }
+    const rawVis = r.default_watchtower_visibility ? String(r.default_watchtower_visibility) : undefined;
+    const defaultWatchtowerVisibility: WatchtowerVisibility | undefined =
+      rawVis === 'none' || rawVis === 'metadata' || rawVis === 'read' || rawVis === 'read_reply' ? rawVis : undefined;
+    const rawRuntime = r.runtime_kind ? String(r.runtime_kind) : 'native';
+    const runtimeKind: BotProfile['runtimeKind'] = rawRuntime === 'remote_agui' ? 'remote_agui' : 'native';
+    let remoteAguiConfig: RemoteAguiConfig | undefined;
+    if (r.remote_agui_json) {
+      try {
+        remoteAguiConfig = JSON.parse(String(r.remote_agui_json)) as RemoteAguiConfig;
+      } catch {
+        // ignore malformed json
+      }
+    }
     return {
       id: String(r.id),
       orgId: String(r.org_id),
@@ -778,6 +1032,10 @@ export class WorkforceStore {
       dailyBudgetUsd: Number(r.daily_budget_usd),
       dailyBudgetTokens: Number(r.daily_budget_tokens),
       frozen: Number(r.frozen) === 1,
+      defaultWatchtowerVisibility,
+      subagentLimits,
+      runtimeKind,
+      remoteAguiConfig,
       createdAt: String(r.created_at),
     };
   }
@@ -895,8 +1153,8 @@ export class WorkforceStore {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO ws_channels
-         (id, org_id, name, description, kind, created_by_user_id, member_user_ids_json, bot_ids_json, permissions_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, org_id, name, description, kind, created_by_user_id, member_user_ids_json, bot_ids_json, permissions_json, task_id, parent_bot_id, watchtower_visibility, archived, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         channel.id,
@@ -908,6 +1166,10 @@ export class WorkforceStore {
         JSON.stringify(channel.memberUserIds),
         JSON.stringify(channel.botIds),
         JSON.stringify(channel.permissions ?? {}),
+        channel.taskId ?? null,
+        channel.parentBotId ?? null,
+        channel.watchtowerVisibility ?? null,
+        channel.archived ? 1 : 0,
         channel.createdAt,
       );
   }
@@ -968,6 +1230,9 @@ export class WorkforceStore {
         // ignore malformed legacy json
       }
     }
+    const rawVis = r.watchtower_visibility ? String(r.watchtower_visibility) : undefined;
+    const watchtowerVisibility: WatchtowerVisibility | undefined =
+      rawVis === 'none' || rawVis === 'metadata' || rawVis === 'read' || rawVis === 'read_reply' ? rawVis : undefined;
     return {
       id: String(r.id),
       orgId: String(r.org_id),
@@ -978,6 +1243,10 @@ export class WorkforceStore {
       memberUserIds: JSON.parse(String(r.member_user_ids_json)) as string[],
       botIds: JSON.parse(String(r.bot_ids_json)) as string[],
       permissions: parsedPerms,
+      taskId: r.task_id ? String(r.task_id) : undefined,
+      parentBotId: r.parent_bot_id ? String(r.parent_bot_id) : undefined,
+      watchtowerVisibility,
+      archived: Number(r.archived ?? 0) === 1,
       createdAt: String(r.created_at),
     };
   }
@@ -1896,8 +2165,9 @@ export class WorkforceStore {
     this.stmt(
       `INSERT OR REPLACE INTO ws_routines
        (id, org_id, name, bot_id, channel_id, owner_user_id, trigger_kind, interval_ms, cron_expression, timezone, webhook_secret,
-        prompt, enabled, max_daily_usd, last_run_at, next_run_at, last_status, last_error, run_count, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        prompt, enabled, max_daily_usd, mode, until_criteria, goal_completed_at, only_if_json, thread_routing,
+        last_run_at, next_run_at, last_status, last_error, run_count, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       r.id,
       r.orgId,
@@ -1913,6 +2183,11 @@ export class WorkforceStore {
       r.prompt,
       r.enabled ? 1 : 0,
       r.maxDailyUsd,
+      r.mode ?? 'act',
+      r.untilCriteria ?? null,
+      r.goalCompletedAt ?? null,
+      r.onlyIf ? JSON.stringify(r.onlyIf) : null,
+      r.threadRouting ?? 'same_thread',
       r.lastRunAt ?? null,
       r.nextRunAt ?? null,
       r.lastStatus ?? null,
@@ -1927,31 +2202,52 @@ export class WorkforceStore {
       string,
       unknown
     >[];
-    return rows.map((r) => ({
-      id: String(r.id),
-      orgId: String(r.org_id),
-      name: String(r.name),
-      botId: String(r.bot_id),
-      channelId: String(r.channel_id),
-      ownerUserId: String(r.owner_user_id),
-      triggerKind: String(r.trigger_kind) as 'interval' | 'cron' | 'webhook',
-      intervalMs: r.interval_ms !== null && r.interval_ms !== undefined ? Number(r.interval_ms) : undefined,
-      cronExpression: r.cron_expression ? String(r.cron_expression) : undefined,
-      timezone: r.timezone ? String(r.timezone) : undefined,
-      webhookSecret: r.webhook_secret ? String(r.webhook_secret) : undefined,
-      prompt: String(r.prompt),
-      enabled: Number(r.enabled) === 1,
-      maxDailyUsd: Number(r.max_daily_usd),
-      lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
-      nextRunAt: r.next_run_at ? String(r.next_run_at) : undefined,
-      lastStatus:
-        r.last_status === 'ok' || r.last_status === 'error' || r.last_status === 'blocked'
-          ? r.last_status
-          : undefined,
-      lastError: r.last_error ? String(r.last_error) : undefined,
-      runCount: r.run_count !== null && r.run_count !== undefined ? Number(r.run_count) : 0,
-      createdAt: String(r.created_at),
-    }));
+    return rows.map((r) => {
+      let onlyIf: RoutineOnlyIfRule | undefined;
+      if (r.only_if_json) {
+        try {
+          onlyIf = JSON.parse(String(r.only_if_json)) as RoutineOnlyIfRule;
+        } catch {
+          onlyIf = undefined;
+        }
+      }
+      const rawMode = r.mode ? String(r.mode) : 'act';
+      const rawRouting = r.thread_routing ? String(r.thread_routing) : 'same_thread';
+      return {
+        id: String(r.id),
+        orgId: String(r.org_id),
+        name: String(r.name),
+        botId: String(r.bot_id),
+        channelId: String(r.channel_id),
+        ownerUserId: String(r.owner_user_id),
+        triggerKind: String(r.trigger_kind) as 'interval' | 'cron' | 'webhook',
+        intervalMs: r.interval_ms !== null && r.interval_ms !== undefined ? Number(r.interval_ms) : undefined,
+        cronExpression: r.cron_expression ? String(r.cron_expression) : undefined,
+        timezone: r.timezone ? String(r.timezone) : undefined,
+        webhookSecret: r.webhook_secret ? String(r.webhook_secret) : undefined,
+        prompt: String(r.prompt),
+        enabled: Number(r.enabled) === 1,
+        maxDailyUsd: Number(r.max_daily_usd),
+        mode: rawMode === 'notify_only' ? 'notify_only' : 'act',
+        untilCriteria: r.until_criteria ? String(r.until_criteria) : undefined,
+        goalCompletedAt: r.goal_completed_at ? String(r.goal_completed_at) : undefined,
+        onlyIf,
+        threadRouting:
+          rawRouting === 'new_per_run' || rawRouting === 'per_event_key' ? rawRouting : 'same_thread',
+        lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
+        nextRunAt: r.next_run_at ? String(r.next_run_at) : undefined,
+        lastStatus:
+          r.last_status === 'ok' ||
+          r.last_status === 'error' ||
+          r.last_status === 'blocked' ||
+          r.last_status === 'skipped'
+            ? r.last_status
+            : undefined,
+        lastError: r.last_error ? String(r.last_error) : undefined,
+        runCount: r.run_count !== null && r.run_count !== undefined ? Number(r.run_count) : 0,
+        createdAt: String(r.created_at),
+      };
+    });
   }
 
   deleteRoutine(orgId: string, routineId: string): void {
@@ -2475,6 +2771,687 @@ export class WorkforceStore {
       : this.db.prepare('DELETE FROM ws_push_subscriptions WHERE endpoint = ?').run(endpoint);
     return Number(res.changes ?? 0) > 0;
   }
+
+  // =========================================================================
+  // Wave 5: Tasks, Task Steps, Subagents, Human Decisions & Visibility Prefs
+  // =========================================================================
+
+  saveTask(task: WorkforceTask): void {
+    this.transaction(() => {
+      this.stmt(
+        `INSERT OR REPLACE INTO ws_tasks
+         (id, org_id, title, objective, status, lead_bot_id, channel_id, created_by_user_id, plan_summary,
+          plan_approved_by_user_id, plan_approved_at, guardrail_triggered, estimated_usd, created_at, updated_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        task.id,
+        task.orgId,
+        task.title,
+        task.objective,
+        task.status,
+        task.leadBotId,
+        task.channelId,
+        task.createdByUserId,
+        task.planSummary ?? null,
+        task.planApprovedByUserId ?? null,
+        task.planApprovedAt ?? null,
+        task.guardrailTriggered ? 1 : 0,
+        task.estimatedUsd ?? 0,
+        task.createdAt,
+        task.updatedAt,
+        task.completedAt ?? null,
+      );
+      this.stmt('DELETE FROM ws_task_steps WHERE task_id = ?').run(task.id);
+      for (const step of task.steps) {
+        this.stmt(
+          `INSERT INTO ws_task_steps
+           (id, task_id, order_index, title, description, assignee_type, assignee_label, status,
+            subagent_run_id, workspace_path, summary, started_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          step.id,
+          task.id,
+          step.orderIndex,
+          step.title,
+          step.description ?? null,
+          step.assigneeType,
+          step.assigneeLabel,
+          step.status,
+          step.subagentRunId ?? null,
+          step.workspacePath ?? null,
+          step.summary ?? null,
+          step.startedAt ?? null,
+          step.completedAt ?? null,
+        );
+      }
+    });
+  }
+
+  private listTaskSteps(taskId: string): WorkforceTaskStep[] {
+    const rows = this.stmt('SELECT * FROM ws_task_steps WHERE task_id = ? ORDER BY order_index ASC').all(taskId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      taskId: String(r.task_id),
+      orderIndex: Number(r.order_index),
+      title: String(r.title),
+      description: r.description ? String(r.description) : undefined,
+      assigneeType: (String(r.assignee_type) === 'subagent' ? 'subagent' : 'lead') as WorkforceTaskStep['assigneeType'],
+      assigneeLabel: String(r.assignee_label),
+      status: String(r.status) as WorkforceTaskStep['status'],
+      subagentRunId: r.subagent_run_id ? String(r.subagent_run_id) : undefined,
+      workspacePath: r.workspace_path ? String(r.workspace_path) : undefined,
+      summary: r.summary ? String(r.summary) : undefined,
+      startedAt: r.started_at ? String(r.started_at) : undefined,
+      completedAt: r.completed_at ? String(r.completed_at) : undefined,
+    }));
+  }
+
+  private mapTask(r: Record<string, unknown>): WorkforceTask {
+    const id = String(r.id);
+    return {
+      id,
+      orgId: String(r.org_id),
+      title: String(r.title),
+      objective: String(r.objective),
+      status: String(r.status) as WorkforceTask['status'],
+      leadBotId: String(r.lead_bot_id),
+      channelId: String(r.channel_id),
+      createdByUserId: String(r.created_by_user_id),
+      planSummary: r.plan_summary ? String(r.plan_summary) : undefined,
+      planApprovedByUserId: r.plan_approved_by_user_id ? String(r.plan_approved_by_user_id) : undefined,
+      planApprovedAt: r.plan_approved_at ? String(r.plan_approved_at) : undefined,
+      guardrailTriggered: Number(r.guardrail_triggered ?? 0) === 1,
+      estimatedUsd: Number(r.estimated_usd ?? 0),
+      steps: this.listTaskSteps(id),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      completedAt: r.completed_at ? String(r.completed_at) : undefined,
+    };
+  }
+
+  getTask(taskId: string, orgId?: string): WorkforceTask | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_tasks WHERE id = ? AND org_id = ?').get(taskId, orgId)
+        : this.stmt('SELECT * FROM ws_tasks WHERE id = ?').get(taskId)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : undefined;
+  }
+
+  getTaskByChannel(channelId: string, orgId?: string): WorkforceTask | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_tasks WHERE channel_id = ? AND org_id = ? ORDER BY created_at DESC LIMIT 1').get(
+            channelId,
+            orgId,
+          )
+        : this.stmt('SELECT * FROM ws_tasks WHERE channel_id = ? ORDER BY created_at DESC LIMIT 1').get(channelId)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : undefined;
+  }
+
+  listTasks(orgId: string, limit = 200): WorkforceTask[] {
+    const rows = this.stmt('SELECT * FROM ws_tasks WHERE org_id = ? ORDER BY updated_at DESC LIMIT ?').all(
+      orgId,
+      Math.max(1, Math.min(500, limit)),
+    ) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  saveSubagentRun(run: SubagentRunRecord): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_subagent_runs
+       (id, org_id, task_id, task_step_id, parent_run_id, parent_bot_id, channel_id, actor_user_id,
+        name, role, objective, status, workspace_path, isolation_mode,
+        allowed_capabilities_json, blocked_capabilities_json, grant_ids_json,
+        grants_revoked, guardrail_triggered, revision_count, review_verdict,
+        output_summary, logs_json, started_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      run.id,
+      run.orgId,
+      run.taskId ?? null,
+      run.taskStepId ?? null,
+      run.parentRunId,
+      run.parentBotId,
+      run.channelId,
+      run.actorUserId,
+      run.name,
+      run.role,
+      run.objective,
+      run.status,
+      run.workspacePath,
+      run.isolationMode,
+      JSON.stringify(run.allowedCapabilities),
+      JSON.stringify(run.blockedCapabilities),
+      JSON.stringify(run.grantIds),
+      run.grantsRevoked ? 1 : 0,
+      run.guardrailTriggered ? 1 : 0,
+      run.revisionCount ?? 0,
+      run.reviewVerdict ?? null,
+      run.outputSummary ?? null,
+      JSON.stringify(run.logs ?? []),
+      run.startedAt,
+      run.completedAt ?? null,
+    );
+  }
+
+  private mapSubagentRun(r: Record<string, unknown>): SubagentRunRecord {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      taskId: r.task_id ? String(r.task_id) : undefined,
+      taskStepId: r.task_step_id ? String(r.task_step_id) : undefined,
+      parentRunId: String(r.parent_run_id),
+      parentBotId: String(r.parent_bot_id),
+      channelId: String(r.channel_id),
+      actorUserId: String(r.actor_user_id),
+      name: String(r.name),
+      role: String(r.role) === 'reviewer' ? 'reviewer' : 'worker',
+      objective: String(r.objective),
+      status: String(r.status) as SubagentRunRecord['status'],
+      workspacePath: String(r.workspace_path),
+      isolationMode: String(r.isolation_mode) === 'git_worktree' ? 'git_worktree' : 'isolated_dir',
+      allowedCapabilities: JSON.parse(String(r.allowed_capabilities_json ?? '[]')) as string[],
+      blockedCapabilities: JSON.parse(String(r.blocked_capabilities_json ?? '[]')) as string[],
+      grantIds: JSON.parse(String(r.grant_ids_json ?? '[]')) as string[],
+      grantsRevoked: Number(r.grants_revoked ?? 0) === 1,
+      guardrailTriggered: Number(r.guardrail_triggered ?? 0) === 1,
+      revisionCount: Number(r.revision_count ?? 0),
+      reviewVerdict:
+        r.review_verdict === 'PASS' || r.review_verdict === 'REVISE' ? r.review_verdict : undefined,
+      outputSummary: r.output_summary ? String(r.output_summary) : undefined,
+      logs: JSON.parse(String(r.logs_json ?? '[]')) as SubagentRunRecord['logs'],
+      startedAt: String(r.started_at),
+      completedAt: r.completed_at ? String(r.completed_at) : undefined,
+    };
+  }
+
+  getSubagentRun(id: string, orgId?: string): SubagentRunRecord | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_subagent_runs WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_subagent_runs WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapSubagentRun(row) : undefined;
+  }
+
+  listSubagentRuns(orgId: string, filter?: { channelId?: string; taskId?: string; limit?: number }): SubagentRunRecord[] {
+    const limit = Math.max(1, Math.min(500, filter?.limit ?? 200));
+    let rows: Record<string, unknown>[];
+    if (filter?.taskId) {
+      rows = this.stmt('SELECT * FROM ws_subagent_runs WHERE org_id = ? AND task_id = ? ORDER BY started_at ASC LIMIT ?').all(
+        orgId,
+        filter.taskId,
+        limit,
+      ) as Record<string, unknown>[];
+    } else if (filter?.channelId) {
+      rows = this.stmt(
+        'SELECT * FROM ws_subagent_runs WHERE org_id = ? AND channel_id = ? ORDER BY started_at DESC LIMIT ?',
+      ).all(orgId, filter.channelId, limit) as Record<string, unknown>[];
+    } else {
+      rows = this.stmt('SELECT * FROM ws_subagent_runs WHERE org_id = ? ORDER BY started_at DESC LIMIT ?').all(
+        orgId,
+        limit,
+      ) as Record<string, unknown>[];
+    }
+    return rows.map((r) => this.mapSubagentRun(r));
+  }
+
+  saveHumanDecision(decision: HumanDecision): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_human_decisions
+       (id, org_id, channel_id, task_id, run_id, bot_id, actor_user_id, title, question, reason,
+        options_json, allow_freeform, status, selected_option_id, freeform_text, resolved_by_user_id, resolved_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      decision.id,
+      decision.orgId,
+      decision.channelId,
+      decision.taskId ?? null,
+      decision.runId ?? null,
+      decision.botId,
+      decision.actorUserId,
+      decision.title,
+      decision.question,
+      decision.reason ?? null,
+      JSON.stringify(decision.options ?? []),
+      decision.allowFreeform ? 1 : 0,
+      decision.status,
+      decision.selectedOptionId ?? null,
+      decision.freeformText ?? null,
+      decision.resolvedByUserId ?? null,
+      decision.resolvedAt ?? null,
+      decision.createdAt,
+    );
+  }
+
+  private mapHumanDecision(r: Record<string, unknown>): HumanDecision {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      taskId: r.task_id ? String(r.task_id) : undefined,
+      runId: r.run_id ? String(r.run_id) : undefined,
+      botId: String(r.bot_id),
+      actorUserId: String(r.actor_user_id),
+      title: String(r.title),
+      question: String(r.question),
+      reason: r.reason ? String(r.reason) : undefined,
+      options: JSON.parse(String(r.options_json ?? '[]')) as HumanDecision['options'],
+      allowFreeform: Number(r.allow_freeform ?? 1) === 1,
+      status: String(r.status) as HumanDecision['status'],
+      selectedOptionId: r.selected_option_id ? String(r.selected_option_id) : undefined,
+      freeformText: r.freeform_text ? String(r.freeform_text) : undefined,
+      resolvedByUserId: r.resolved_by_user_id ? String(r.resolved_by_user_id) : undefined,
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : undefined,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  getHumanDecision(id: string, orgId?: string): HumanDecision | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_human_decisions WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_human_decisions WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapHumanDecision(row) : undefined;
+  }
+
+  listHumanDecisions(orgId: string, filter?: { channelId?: string; status?: HumanDecision['status'] }): HumanDecision[] {
+    let rows: Record<string, unknown>[];
+    if (filter?.channelId && filter?.status) {
+      rows = this.stmt(
+        'SELECT * FROM ws_human_decisions WHERE org_id = ? AND channel_id = ? AND status = ? ORDER BY created_at DESC',
+      ).all(orgId, filter.channelId, filter.status) as Record<string, unknown>[];
+    } else if (filter?.channelId) {
+      rows = this.stmt('SELECT * FROM ws_human_decisions WHERE org_id = ? AND channel_id = ? ORDER BY created_at DESC').all(
+        orgId,
+        filter.channelId,
+      ) as Record<string, unknown>[];
+    } else if (filter?.status) {
+      rows = this.stmt('SELECT * FROM ws_human_decisions WHERE org_id = ? AND status = ? ORDER BY created_at DESC').all(
+        orgId,
+        filter.status,
+      ) as Record<string, unknown>[];
+    } else {
+      rows = this.stmt('SELECT * FROM ws_human_decisions WHERE org_id = ? ORDER BY created_at DESC LIMIT 200').all(
+        orgId,
+      ) as Record<string, unknown>[];
+    }
+    return rows.map((r) => this.mapHumanDecision(r));
+  }
+
+  getUserWatchtowerVisibility(orgId: string, userId: string): WatchtowerVisibility {
+    const row = this.stmt(
+      'SELECT global_visibility FROM ws_user_watchtower_prefs WHERE org_id = ? AND user_id = ?',
+    ).get(orgId, userId) as { global_visibility?: string } | undefined;
+    const raw = row?.global_visibility;
+    if (raw === 'none' || raw === 'metadata' || raw === 'read' || raw === 'read_reply') return raw;
+    return 'none';
+  }
+
+  setUserWatchtowerVisibility(orgId: string, userId: string, visibility: WatchtowerVisibility): void {
+    this.stmt(
+      `INSERT INTO ws_user_watchtower_prefs (org_id, user_id, global_visibility, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(org_id, user_id) DO UPDATE SET
+         global_visibility = excluded.global_visibility,
+         updated_at = excluded.updated_at`,
+    ).run(orgId, userId, visibility, new Date().toISOString());
+  }
+
+  // =========================================================================
+  // Wave 6: Artifacts, Versions, Comments & Proactive Computer Takeovers
+  // =========================================================================
+
+  saveArtifact(artifact: WorkforceArtifact, versionRecord?: ArtifactVersion): void {
+    this.transaction(() => {
+      this.stmt(
+        `INSERT OR REPLACE INTO ws_artifacts
+         (id, org_id, channel_id, task_id, bot_id, created_by_user_id, title, kind, mime_type,
+          summary, current_version, content, guardrail_triggered, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        artifact.id,
+        artifact.orgId,
+        artifact.channelId,
+        artifact.taskId ?? null,
+        artifact.botId,
+        artifact.createdByUserId,
+        artifact.title,
+        artifact.kind,
+        artifact.mimeType,
+        artifact.summary ?? null,
+        artifact.currentVersion,
+        artifact.content,
+        artifact.guardrailTriggered ? 1 : 0,
+        artifact.createdAt,
+        artifact.updatedAt,
+      );
+      if (versionRecord) {
+        this.stmt(
+          `INSERT OR REPLACE INTO ws_artifact_versions
+           (id, artifact_id, version, content, change_note, created_by_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          versionRecord.id,
+          versionRecord.artifactId,
+          versionRecord.version,
+          versionRecord.content,
+          versionRecord.changeNote ?? null,
+          versionRecord.createdById,
+          versionRecord.createdAt,
+        );
+      }
+    });
+  }
+
+  private mapArtifact(r: Record<string, unknown>): WorkforceArtifact {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      taskId: r.task_id ? String(r.task_id) : undefined,
+      botId: String(r.bot_id),
+      createdByUserId: String(r.created_by_user_id),
+      title: String(r.title),
+      kind: String(r.kind) as WorkforceArtifact['kind'],
+      mimeType: String(r.mime_type),
+      summary: r.summary ? String(r.summary) : undefined,
+      currentVersion: Number(r.current_version ?? 1),
+      content: String(r.content),
+      guardrailTriggered: Number(r.guardrail_triggered ?? 0) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  getArtifact(id: string, orgId?: string): WorkforceArtifact | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_artifacts WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_artifacts WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapArtifact(row) : undefined;
+  }
+
+  listArtifacts(orgId: string, filter?: { channelId?: string; kind?: string; limit?: number }): WorkforceArtifact[] {
+    const limit = Math.max(1, Math.min(500, filter?.limit ?? 200));
+    let rows: Record<string, unknown>[];
+    if (filter?.channelId) {
+      rows = this.stmt('SELECT * FROM ws_artifacts WHERE org_id = ? AND channel_id = ? ORDER BY updated_at DESC LIMIT ?').all(
+        orgId,
+        filter.channelId,
+        limit,
+      ) as Record<string, unknown>[];
+    } else if (filter?.kind) {
+      rows = this.stmt('SELECT * FROM ws_artifacts WHERE org_id = ? AND kind = ? ORDER BY updated_at DESC LIMIT ?').all(
+        orgId,
+        filter.kind,
+        limit,
+      ) as Record<string, unknown>[];
+    } else {
+      rows = this.stmt('SELECT * FROM ws_artifacts WHERE org_id = ? ORDER BY updated_at DESC LIMIT ?').all(
+        orgId,
+        limit,
+      ) as Record<string, unknown>[];
+    }
+    return rows.map((r) => this.mapArtifact(r));
+  }
+
+  listArtifactVersions(artifactId: string): ArtifactVersion[] {
+    const rows = this.stmt('SELECT * FROM ws_artifact_versions WHERE artifact_id = ? ORDER BY version DESC').all(
+      artifactId,
+    ) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      artifactId: String(r.artifact_id),
+      version: Number(r.version),
+      content: String(r.content),
+      changeNote: r.change_note ? String(r.change_note) : undefined,
+      createdById: String(r.created_by_id),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  saveArtifactComment(comment: ArtifactComment): void {
+    this.stmt(
+      `INSERT INTO ws_artifact_comments (id, artifact_id, org_id, author_user_id, author_name, content, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      comment.id,
+      comment.artifactId,
+      comment.orgId,
+      comment.authorUserId,
+      comment.authorName,
+      comment.content,
+      comment.createdAt,
+    );
+  }
+
+  listArtifactComments(artifactId: string): ArtifactComment[] {
+    const rows = this.stmt('SELECT * FROM ws_artifact_comments WHERE artifact_id = ? ORDER BY created_at ASC').all(
+      artifactId,
+    ) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      artifactId: String(r.artifact_id),
+      orgId: String(r.org_id),
+      authorUserId: String(r.author_user_id),
+      authorName: String(r.author_name),
+      content: String(r.content),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  saveComputerTakeoverRequest(req: ComputerTakeoverRequest): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_computer_takeover_requests
+       (id, org_id, channel_id, bot_id, scope_key, actor_user_id, reason, url, status, resolved_by_user_id, resolved_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      req.id,
+      req.orgId,
+      req.channelId,
+      req.botId,
+      req.scopeKey,
+      req.actorUserId,
+      req.reason,
+      req.url ?? null,
+      req.status,
+      req.resolvedByUserId ?? null,
+      req.resolvedAt ?? null,
+      req.createdAt,
+    );
+  }
+
+  private mapTakeoverRequest(r: Record<string, unknown>): ComputerTakeoverRequest {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      botId: String(r.bot_id),
+      scopeKey: String(r.scope_key),
+      actorUserId: String(r.actor_user_id),
+      reason: String(r.reason),
+      url: r.url ? String(r.url) : undefined,
+      status: String(r.status) as ComputerTakeoverRequest['status'],
+      resolvedByUserId: r.resolved_by_user_id ? String(r.resolved_by_user_id) : undefined,
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : undefined,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  getComputerTakeoverRequest(id: string, orgId?: string): ComputerTakeoverRequest | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_computer_takeover_requests WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_computer_takeover_requests WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapTakeoverRequest(row) : undefined;
+  }
+
+  listComputerTakeoverRequests(
+    orgId: string,
+    filter?: { channelId?: string; status?: ComputerTakeoverRequest['status'] },
+  ): ComputerTakeoverRequest[] {
+    let rows: Record<string, unknown>[];
+    if (filter?.channelId && filter?.status) {
+      rows = this.stmt(
+        'SELECT * FROM ws_computer_takeover_requests WHERE org_id = ? AND channel_id = ? AND status = ? ORDER BY created_at DESC',
+      ).all(orgId, filter.channelId, filter.status) as Record<string, unknown>[];
+    } else if (filter?.status) {
+      rows = this.stmt(
+        'SELECT * FROM ws_computer_takeover_requests WHERE org_id = ? AND status = ? ORDER BY created_at DESC',
+      ).all(orgId, filter.status) as Record<string, unknown>[];
+    } else if (filter?.channelId) {
+      rows = this.stmt(
+        'SELECT * FROM ws_computer_takeover_requests WHERE org_id = ? AND channel_id = ? ORDER BY created_at DESC',
+      ).all(orgId, filter.channelId) as Record<string, unknown>[];
+    } else {
+      rows = this.stmt(
+        'SELECT * FROM ws_computer_takeover_requests WHERE org_id = ? ORDER BY created_at DESC LIMIT 200',
+      ).all(orgId) as Record<string, unknown>[];
+    }
+    return rows.map((r) => this.mapTakeoverRequest(r));
+  }
+
+  // =========================================================================
+  // Wave 7: Skills Registry & Zero-Exposure Browser Login Vault
+  // =========================================================================
+
+  saveSkill(skill: WorkforceSkill): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_skills
+       (id, org_id, slug, name, description, scope, owner_user_id, bot_id, instructions, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      skill.id,
+      skill.orgId,
+      skill.slug,
+      skill.name,
+      skill.description,
+      skill.scope,
+      skill.ownerUserId,
+      skill.botId ?? null,
+      skill.instructions,
+      skill.status,
+      skill.createdAt,
+      skill.updatedAt,
+    );
+  }
+
+  private mapSkill(r: Record<string, unknown>): WorkforceSkill {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      slug: String(r.slug),
+      name: String(r.name),
+      description: String(r.description),
+      scope: String(r.scope) as WorkforceSkill['scope'],
+      ownerUserId: String(r.owner_user_id),
+      botId: r.bot_id ? String(r.bot_id) : undefined,
+      instructions: String(r.instructions),
+      status: String(r.status) as WorkforceSkill['status'],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  getSkill(id: string, orgId?: string): WorkforceSkill | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_skills WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_skills WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapSkill(row) : undefined;
+  }
+
+  getSkillBySlug(orgId: string, slug: string): WorkforceSkill | undefined {
+    const row = this.stmt('SELECT * FROM ws_skills WHERE org_id = ? AND slug = ?').get(orgId, slug) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSkill(row) : undefined;
+  }
+
+  listSkills(orgId: string): WorkforceSkill[] {
+    const rows = this.stmt('SELECT * FROM ws_skills WHERE org_id = ? ORDER BY slug ASC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapSkill(r));
+  }
+
+  deleteSkill(orgId: string, id: string): boolean {
+    const info = this.stmt('DELETE FROM ws_skills WHERE org_id = ? AND id = ?').run(orgId, id);
+    return Number(info.changes) > 0;
+  }
+
+  saveBrowserLogin(entry: BrowserLoginEntry): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_browser_logins
+       (id, org_id, owner_user_id, bot_id, label, hostname, username, secret_ref, username_selector, password_selector, submit_selector, created_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      entry.id,
+      entry.orgId,
+      entry.ownerUserId,
+      entry.botId ?? null,
+      entry.label,
+      entry.hostname,
+      entry.username,
+      entry.secretRef,
+      entry.usernameSelector,
+      entry.passwordSelector,
+      entry.submitSelector ?? null,
+      entry.createdAt,
+      entry.lastUsedAt ?? null,
+    );
+  }
+
+  private mapBrowserLogin(r: Record<string, unknown>): BrowserLoginEntry {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      ownerUserId: String(r.owner_user_id),
+      botId: r.bot_id ? String(r.bot_id) : undefined,
+      label: String(r.label),
+      hostname: String(r.hostname),
+      username: String(r.username),
+      secretRef: String(r.secret_ref),
+      usernameSelector: String(r.username_selector),
+      passwordSelector: String(r.password_selector),
+      submitSelector: r.submit_selector ? String(r.submit_selector) : undefined,
+      createdAt: String(r.created_at),
+      lastUsedAt: r.last_used_at ? String(r.last_used_at) : undefined,
+    };
+  }
+
+  getBrowserLogin(id: string, orgId?: string): BrowserLoginEntry | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_browser_logins WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_browser_logins WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapBrowserLogin(row) : undefined;
+  }
+
+  listBrowserLogins(orgId: string): BrowserLoginEntry[] {
+    const rows = this.stmt('SELECT * FROM ws_browser_logins WHERE org_id = ? ORDER BY created_at DESC').all(
+      orgId,
+    ) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBrowserLogin(r));
+  }
+
+  deleteBrowserLogin(orgId: string, id: string): boolean {
+    const info = this.stmt('DELETE FROM ws_browser_logins WHERE org_id = ? AND id = ?').run(orgId, id);
+    return Number(info.changes) > 0;
+  }
 }
+
 
 

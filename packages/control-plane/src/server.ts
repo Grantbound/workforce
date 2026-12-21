@@ -29,6 +29,12 @@ import {
   verifyPasswordAsync,
   verifyPasswordDummyAsync,
 } from './auth.js';
+import {
+  ARTIFACT_SANDBOX_CSP,
+  normalizeArtifactKind,
+  renderArtifactHtml,
+  type ArtifactExportFormat,
+} from './artifacts.js';
 import { generateSlackManifestYaml, generateTeamsManifestJson } from './bridges.js';
 import { executeTypedBotHandoff } from './handoff.js';
 import { handleMcpJsonRpc, type JsonRpcRequest } from './mcp.js';
@@ -41,6 +47,8 @@ import {
   type ChannelPermissions,
   type InitiatorKind,
   type PendingApproval,
+  type SubagentLimitsConfig,
+  type WatchtowerVisibility,
   type WorkforceUser,
 } from './types.js';
 
@@ -1280,7 +1288,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           const hit = channelMemberCache.get(cid);
           if (!forceLive && hit && now - hit.at < 1_500) return hit.allowed;
           const liveChannel = engine.store.getChannel(cid, engine.orgId);
-          const allowed = Boolean(liveChannel?.memberUserIds.includes(liveUser.id));
+          const allowed = Boolean(liveChannel && engine.evaluateChannelAccess(liveUser, liveChannel).canRead);
           channelMemberCache.set(cid, { allowed, at: now });
           return allowed;
         };
@@ -1299,7 +1307,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             !liveIsSecurityAdmin &&
             ev.type !== 'run_killed' &&
             ev.type !== 'org_resumed' &&
-            ev.type !== 'group_updated'
+            ev.type !== 'group_updated' &&
+            ev.type !== 'visibility_updated'
           ) {
             return null;
           }
@@ -1765,6 +1774,30 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
         const bridges = isAdmin ? engine.bridges.listSnapshots() : [];
 
+        // Wave 5: Tasks, Subagent Runs, Human Decisions & Watchtower Snapshot (strictly scoped to caller)
+        const watchtower = engine.getWatchtowerSnapshot(activeUser.id);
+        const readableChannelIds = new Set<string>([...visibleChannelIds]);
+        for (const item of watchtower.workingForOthers) {
+          if (item.canOpenThread) readableChannelIds.add(item.channelId);
+        }
+        const tasks = engine.store
+          .listTasks(engine.orgId, 200)
+          .filter((t) => t.createdByUserId === activeUser.id || readableChannelIds.has(t.channelId));
+        const subagentRuns = engine.store
+          .listSubagentRuns(engine.orgId, { limit: 200 })
+          .filter((s) => s.actorUserId === activeUser.id || readableChannelIds.has(s.channelId));
+        const decisions = engine.store
+          .listHumanDecisions(engine.orgId)
+          .filter((d) => d.actorUserId === activeUser.id || readableChannelIds.has(d.channelId));
+
+        // Wave 6: Artifacts & Proactive Computer Takeover Requests (strictly scoped to caller)
+        const artifacts = engine.listArtifactsForUser(activeUser.id, { limit: 200 });
+        const takeoverRequests = engine.listComputerTakeoverRequestsForUser(activeUser.id);
+
+        // Wave 7: Skills Registry & Zero-Exposure Browser Login Vault (metadata only)
+        const skills = engine.listSkillsForUser(activeUser.id);
+        const browserLogins = engine.listBrowserLoginsForUser(activeUser.id);
+
         // Scope spend/token usage strictly to bots visible to the caller
         const rawUsage = engine.modelRouter.circuitBreaker.snapshot();
         const usage = canReadOrgAudit
@@ -1821,6 +1854,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             bridges,
             workspaceRetention: engine.getWorkspaceRetentionPolicy(),
             workspaceArchives: engine.searchWorkspaceArchives(activeUser.id, { limit: 50 }),
+            tasks,
+            subagentRuns,
+            decisions,
+            watchtower,
+            artifacts,
+            takeoverRequests,
+            skills,
+            browserLogins,
           },
           req,
         );
@@ -1942,6 +1983,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           egressAllowlist: Array.isArray(body.egressAllowlist) ? (body.egressAllowlist as string[]) : undefined,
           allowedCapabilities: Array.isArray(body.allowedCapabilities) ? (body.allowedCapabilities as string[]) : undefined,
           dailyBudgetUsd: body.dailyBudgetUsd ? Number(body.dailyBudgetUsd) : undefined,
+          runtimeKind: body.runtimeKind === 'remote_agui' ? 'remote_agui' : 'native',
+          remoteAguiConfig:
+            body.remoteAguiConfig && typeof body.remoteAguiConfig === 'object'
+              ? (body.remoteAguiConfig as import('./types.js').RemoteAguiConfig)
+              : undefined,
         });
         let channel;
         if (body.createDirectChannel !== false) {
@@ -2017,6 +2063,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           allowedCapabilities: Array.isArray(body.allowedCapabilities) ? (body.allowedCapabilities as string[]) : undefined,
           dailyBudgetUsd: body.dailyBudgetUsd !== undefined ? Number(body.dailyBudgetUsd) : undefined,
           dailyBudgetTokens: body.dailyBudgetTokens !== undefined ? Number(body.dailyBudgetTokens) : undefined,
+          runtimeKind:
+            body.runtimeKind === 'remote_agui' || body.runtimeKind === 'native' ? body.runtimeKind : undefined,
+          remoteAguiConfig:
+            body.remoteAguiConfig === null
+              ? null
+              : body.remoteAguiConfig && typeof body.remoteAguiConfig === 'object'
+                ? (body.remoteAguiConfig as import('./types.js').RemoteAguiConfig)
+                : undefined,
         });
         return sendJson(res, 200, { bot });
       }
@@ -2171,6 +2225,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           webhookSecret: body.webhookSecret ? String(body.webhookSecret).trim() : undefined,
           prompt: String(body.prompt),
           maxDailyUsd: body.maxDailyUsd ? Number(body.maxDailyUsd) : 2.0,
+          mode: body.mode === 'notify_only' ? 'notify_only' : 'act',
+          untilCriteria: body.untilCriteria ? String(body.untilCriteria).trim() : undefined,
+          onlyIf:
+            body.onlyIf && typeof body.onlyIf === 'object'
+              ? (body.onlyIf as import('./types.js').RoutineOnlyIfRule)
+              : undefined,
+          threadRouting:
+            body.threadRouting === 'new_per_run' || body.threadRouting === 'per_event_key'
+              ? body.threadRouting
+              : 'same_thread',
         });
         return sendJson(res, 201, {
           routine,
@@ -2203,6 +2267,20 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           timezone: body.timezone !== undefined ? String(body.timezone) : undefined,
           maxDailyUsd: body.maxDailyUsd !== undefined ? Number(body.maxDailyUsd) : undefined,
           enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+          mode: body.mode === 'notify_only' || body.mode === 'act' ? body.mode : undefined,
+          untilCriteria: body.untilCriteria !== undefined ? String(body.untilCriteria) : undefined,
+          onlyIf:
+            body.onlyIf === null
+              ? null
+              : body.onlyIf && typeof body.onlyIf === 'object'
+                ? (body.onlyIf as import('./types.js').RoutineOnlyIfRule)
+                : undefined,
+          threadRouting:
+            body.threadRouting === 'same_thread' ||
+            body.threadRouting === 'new_per_run' ||
+            body.threadRouting === 'per_event_key'
+              ? body.threadRouting
+              : undefined,
         });
         return sendJson(res, 200, { routine: updated });
       }
@@ -2916,6 +2994,144 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { deleted: true, archiveId });
       }
 
+      // =========================================================================
+      // Wave 5: Watchtower, Visibility, Tasks, Subagents, Decisions & Single-Run Stop
+      // =========================================================================
+
+      if (pathname === `${orgPrefix}/watchtower` && method === 'GET') {
+        const watchtower = engine.getWatchtowerSnapshot(sessionUser.id);
+        return sendJson(res, 200, { watchtower }, req);
+      }
+
+      if (pathname === `${orgPrefix}/visibility` && method === 'GET') {
+        const report = engine.getGlobalVisibilityReport(sessionUser.id);
+        return sendJson(res, 200, { report });
+      }
+      if (pathname === `${orgPrefix}/visibility` && method === 'PATCH') {
+        const body = await readJson(req);
+        const report = engine.updateGlobalVisibility(sessionUser.id, String(body.level ?? body.visibility ?? 'none') as WatchtowerVisibility);
+        return sendJson(res, 200, { report });
+      }
+
+      const chVisMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/visibility$`));
+      if (chVisMatch && method === 'GET') {
+        const chId = decodeURIComponent(chVisMatch[1]!);
+        const report = engine.getChannelVisibilityReport(chId, sessionUser.id);
+        return sendJson(res, 200, { report });
+      }
+      if (chVisMatch && method === 'PATCH') {
+        const chId = decodeURIComponent(chVisMatch[1]!);
+        const body = await readJson(req);
+        const raw = body.level !== undefined ? body.level : body.visibility;
+        const level = raw === null || raw === 'inherit' ? null : (String(raw) as WatchtowerVisibility);
+        const report = engine.updateChannelVisibility(chId, sessionUser.id, level);
+        return sendJson(res, 200, { report });
+      }
+
+      const botVisMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/visibility$`));
+      if (botVisMatch && method === 'PATCH') {
+        const botId = decodeURIComponent(botVisMatch[1]!);
+        const body = await readJson(req);
+        const raw = body.level !== undefined ? body.level : body.visibility;
+        const level = raw === null || raw === 'inherit' ? null : (String(raw) as WatchtowerVisibility);
+        const bot = engine.updateBotVisibility(botId, sessionUser.id, level);
+        return sendJson(res, 200, { bot });
+      }
+
+      const botSubLimitsMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/subagent-limits$`));
+      if (botSubLimitsMatch && method === 'PATCH') {
+        const botId = decodeURIComponent(botSubLimitsMatch[1]!);
+        const body = await readJson(req);
+        const bot = engine.updateBotSubagentLimits(botId, sessionUser.id, body as Partial<SubagentLimitsConfig>);
+        return sendJson(res, 200, { bot });
+      }
+
+      if (pathname === `${orgPrefix}/tasks` && method === 'GET') {
+        const memberChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
+        const wt = engine.getWatchtowerSnapshot(sessionUser.id);
+        for (const item of wt.workingForOthers) {
+          if (item.canOpenThread) memberChIds.add(item.channelId);
+        }
+        const tasks = engine.store
+          .listTasks(engine.orgId, 200)
+          .filter((t) => t.createdByUserId === sessionUser.id || memberChIds.has(t.channelId));
+        return sendJson(res, 200, { tasks }, req);
+      }
+      if (pathname === `${orgPrefix}/tasks` && method === 'POST') {
+        if (!canWriteWorkspace) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot create tasks.' });
+        }
+        const body = await readJson(req);
+        const title = String(body.title ?? '').trim();
+        const leadBotId = String(body.leadBotId ?? body.botId ?? '').trim();
+        if (!title || !leadBotId) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'title and leadBotId are required.' });
+        }
+        const created = engine.createTask({
+          title,
+          objective: String(body.objective ?? title),
+          leadBotId,
+          createdByUserId: sessionUser.id,
+          channelId: body.channelId ? String(body.channelId) : undefined,
+          createDedicatedThread: body.createDedicatedThread !== false && !body.channelId,
+          planSummary: body.planSummary ? String(body.planSummary) : undefined,
+          requirePlanApproval: body.requirePlanApproval !== false,
+          steps: Array.isArray(body.steps)
+            ? (body.steps as Array<{
+                title: string;
+                description?: string;
+                assigneeType?: 'lead' | 'subagent';
+                assigneeLabel?: string;
+              }>)
+            : undefined,
+        });
+        return sendJson(res, 201, created);
+      }
+
+      const taskApproveMatch = pathname.match(new RegExp(`^${orgPrefix}/tasks/([^/]+)/approve-plan$`));
+      if (taskApproveMatch && method === 'POST') {
+        const taskId = decodeURIComponent(taskApproveMatch[1]!);
+        const body = await readJson(req);
+        const result = await engine.approveTaskPlan(taskId, sessionUser.id, {
+          runNow: body.runNow !== false,
+          includeReviewer: body.includeReviewer !== undefined ? Boolean(body.includeReviewer) : undefined,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      const taskStopMatch = pathname.match(new RegExp(`^${orgPrefix}/tasks/([^/]+)/stop$`));
+      if (taskStopMatch && method === 'POST') {
+        const taskId = decodeURIComponent(taskStopMatch[1]!);
+        const result = await engine.stopTask(taskId, sessionUser.id);
+        return sendJson(res, 200, result);
+      }
+
+      const subagentStopMatch = pathname.match(new RegExp(`^${orgPrefix}/subagents/([^/]+)/stop$`));
+      if (subagentStopMatch && method === 'POST') {
+        const subagentRunId = decodeURIComponent(subagentStopMatch[1]!);
+        const result = await engine.stopSubagent(subagentRunId, sessionUser.id);
+        return sendJson(res, 200, result);
+      }
+
+      const runStopMatch = pathname.match(new RegExp(`^${orgPrefix}/runs/([^/]+)/stop$`));
+      if (runStopMatch && method === 'POST') {
+        const runId = decodeURIComponent(runStopMatch[1]!);
+        const result = await engine.stopRun(runId, sessionUser.id);
+        return sendJson(res, 200, result);
+      }
+
+      const decisionResolveMatch = pathname.match(new RegExp(`^${orgPrefix}/decisions/([^/]+)/resolve$`));
+      if (decisionResolveMatch && method === 'POST') {
+        const decisionId = decodeURIComponent(decisionResolveMatch[1]!);
+        const body = await readJson(req);
+        const result = await engine.resolveHumanDecision(decisionId, sessionUser.id, {
+          selectedOptionId: body.selectedOptionId ? String(body.selectedOptionId) : undefined,
+          freeformText: body.freeformText ? String(body.freeformText) : undefined,
+          resumeTurn: body.resumeTurn !== undefined ? Boolean(body.resumeTurn) : true,
+        });
+        return sendJson(res, 200, result);
+      }
+
       // Channels (Create, Edit Members/Coworkers/Permissions, Delete)
       if (pathname === `${orgPrefix}/channels` && method === 'POST') {
         if (!canWriteWorkspace) {
@@ -2963,19 +3179,25 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { removed });
       }
 
-      // Channel Messages (strictly membership-gated + write-role enforced + cursor pagination)
+      // Channel Messages (strictly membership & 4-level visibility gated + cursor pagination)
       const msgMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/messages$`));
       if (msgMatch && method === 'GET') {
         const chId = decodeURIComponent(msgMatch[1]!);
         const ch = engine.store.getChannel(chId, engine.orgId);
         if (!ch) return sendProblem(res, 404, 'NOT_FOUND', `Channel not found: ${chId}`);
-        if (!ch.memberUserIds.includes(sessionUser.id)) {
+        const visAccess = engine.evaluateChannelAccess(sessionUser, ch);
+        if (!visAccess.canRead) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'You are not a member of this channel.' });
         }
         const limit = Number(url.searchParams.get('limit') ?? 200);
         const before = url.searchParams.get('before') || undefined;
         const messages = engine.store.listMessages(chId, Number.isFinite(limit) ? limit : 200, before);
-        return sendJson(res, 200, { messages }, req);
+        return sendJson(
+          res,
+          200,
+          { messages, canReply: visAccess.canReply, visibilityAccess: visAccess.access },
+          req,
+        );
       }
       if (msgMatch && method === 'POST') {
         if (!canWriteWorkspace) {
@@ -2984,8 +3206,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const chId = decodeURIComponent(msgMatch[1]!);
         const ch = engine.store.getChannel(chId, engine.orgId);
         if (!ch) return sendProblem(res, 404, 'NOT_FOUND', `Channel not found: ${chId}`);
-        if (!ch.memberUserIds.includes(sessionUser.id)) {
+        const visAccess = engine.evaluateChannelAccess(sessionUser, ch);
+        if (!visAccess.canRead) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to post in this channel.' });
+        }
+        if (!visAccess.canReply) {
+          return sendJson(res, 403, {
+            error: 'read_only_visibility',
+            detail: 'This conversation is shared as Read Only (cannot reply).',
+          });
         }
         const body = await readJson(req);
         const result = await engine.sendMessage({
@@ -3000,13 +3229,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
       }
 
-      // Persisted AG-UI Run Events Replay (membership-gated)
+      // Persisted AG-UI Run Events Replay (membership & visibility gated)
       const chEventsMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/events$`));
       if (chEventsMatch && method === 'GET') {
         const chId = decodeURIComponent(chEventsMatch[1]!);
         const ch = engine.store.getChannel(chId, engine.orgId);
         if (!ch) return sendProblem(res, 404, 'NOT_FOUND', `Channel not found: ${chId}`);
-        if (!ch.memberUserIds.includes(sessionUser.id) && !isAdmin) {
+        const visAccess = engine.evaluateChannelAccess(sessionUser, ch);
+        if (!visAccess.canRead && !isAdmin) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'You are not a member of this channel.' });
         }
         const runId = url.searchParams.get('runId') || undefined;
@@ -3021,7 +3251,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { events }, req);
       }
 
-      // AG-UI Protocol SSE Streaming Endpoint (membership + write-role gated, disconnect-safe, proxy unbuffered)
+      // AG-UI Protocol SSE Streaming Endpoint (membership + visibility reply + write-role gated)
       const aguiMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/agui$`));
       if (aguiMatch && method === 'POST') {
         if (!canWriteWorkspace) {
@@ -3030,8 +3260,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const channelId = decodeURIComponent(aguiMatch[1]!);
         const ch = engine.store.getChannel(channelId, engine.orgId);
         if (!ch) return sendProblem(res, 404, 'NOT_FOUND', `Channel not found: ${channelId}`);
-        if (!ch.memberUserIds.includes(sessionUser.id)) {
+        const visAccess = engine.evaluateChannelAccess(sessionUser, ch);
+        if (!visAccess.canRead) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'You are not a member of this channel.' });
+        }
+        if (!visAccess.canReply) {
+          return sendJson(res, 403, {
+            error: 'read_only_visibility',
+            detail: 'This conversation is shared as Read Only (cannot reply).',
+          });
         }
         const body = await readJson(req);
         const messagesArr = Array.isArray(body.messages)
@@ -3237,6 +3474,294 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
 
+      // =========================================================================
+      // Wave 6: First-Class Artifacts, Computer 2.0 Interactive Input & Files, Takeovers
+      // =========================================================================
+
+      // List / Create Artifacts
+      if (pathname === `${orgPrefix}/artifacts` && method === 'GET') {
+        const channelId = url.searchParams.get('channelId') || undefined;
+        const kind = url.searchParams.get('kind') || undefined;
+        const limit = url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 200;
+        const artifacts = engine.listArtifactsForUser(sessionUser.id, {
+          channelId,
+          kind,
+          limit: Number.isFinite(limit) ? limit : 200,
+        });
+        return sendJson(res, 200, { artifacts }, req);
+      }
+
+      if (pathname === `${orgPrefix}/artifacts` && method === 'POST') {
+        if (!canWriteWorkspace) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot publish artifacts.' });
+        }
+        const body = await readJson(req);
+        const channelId = String(body.channelId ?? '').trim();
+        const title = String(body.title ?? '').trim();
+        const content = String(body.content ?? '');
+        if (!channelId || !title) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'channelId and title are required.' });
+        }
+        const artifact = engine.createArtifact({
+          channelId,
+          taskId: body.taskId ? String(body.taskId) : undefined,
+          botId: body.botId ? String(body.botId) : undefined,
+          createdByUserId: sessionUser.id,
+          title,
+          kind: normalizeArtifactKind(body.kind),
+          content,
+          summary: body.summary ? String(body.summary) : undefined,
+        });
+        return sendJson(res, 201, { artifact }, req);
+      }
+
+      // Render Artifact as zero-exfil sandboxed HTML (for same-origin <iframe sandbox="allow-scripts">)
+      const artRenderMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/render$`));
+      if (artRenderMatch && method === 'GET') {
+        const artId = decodeURIComponent(artRenderMatch[1]!);
+        const detail = engine.getArtifactForUser(artId, sessionUser.id);
+        const requestedVersion = url.searchParams.get('version') ? Number(url.searchParams.get('version')) : undefined;
+        let toRender = detail.artifact;
+        if (requestedVersion && Number.isFinite(requestedVersion)) {
+          const matchedVer = detail.versions.find((v) => v.version === requestedVersion);
+          if (matchedVer) {
+            toRender = { ...detail.artifact, content: matchedVer.content, currentVersion: matchedVer.version };
+          }
+        }
+        const html = renderArtifactHtml(toRender);
+        res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+        res.setHeader('Content-Security-Policy', ARTIFACT_SANDBOX_CSP);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
+
+      // Export Artifact in air-gapped downloadable format
+      const artExportMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/export$`));
+      if (artExportMatch && method === 'GET') {
+        const artId = decodeURIComponent(artExportMatch[1]!);
+        const rawFmt = (url.searchParams.get('format') ?? 'md').toLowerCase();
+        const format: ArtifactExportFormat =
+          rawFmt === 'html' || rawFmt === 'csv' || rawFmt === 'xls' || rawFmt === 'doc' || rawFmt === 'json'
+            ? rawFmt
+            : 'md';
+        const exported = engine.exportArtifactForUser(artId, sessionUser.id, format);
+        res.writeHead(200, {
+          'Content-Type': exported.contentType,
+          'Content-Disposition': `attachment; filename="${exported.filename}"`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(exported.body);
+        return;
+      }
+
+      // Artifact Versions
+      const artVersionsMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/versions$`));
+      if (artVersionsMatch && method === 'GET') {
+        const artId = decodeURIComponent(artVersionsMatch[1]!);
+        const detail = engine.getArtifactForUser(artId, sessionUser.id);
+        return sendJson(res, 200, { versions: detail.versions }, req);
+      }
+
+      // Artifact Comments
+      const artCommentsMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/comments$`));
+      if (artCommentsMatch && method === 'POST') {
+        const artId = decodeURIComponent(artCommentsMatch[1]!);
+        const body = await readJson(req);
+        const comment = engine.addArtifactComment(artId, sessionUser.id, String(body.content ?? ''));
+        return sendJson(res, 201, { comment }, req);
+      }
+
+      // Artifact Get / Patch
+      const artSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)$`));
+      if (artSingleMatch && method === 'GET') {
+        const artId = decodeURIComponent(artSingleMatch[1]!);
+        const detail = engine.getArtifactForUser(artId, sessionUser.id);
+        return sendJson(res, 200, detail, req);
+      }
+
+      if (artSingleMatch && method === 'PATCH') {
+        const artId = decodeURIComponent(artSingleMatch[1]!);
+        const body = await readJson(req);
+        const updated = engine.updateArtifact({
+          artifactId: artId,
+          actorId: sessionUser.id,
+          content: String(body.content ?? ''),
+          changeNote: body.changeNote ? String(body.changeNote) : undefined,
+          title: body.title ? String(body.title) : undefined,
+          summary: body.summary !== undefined ? String(body.summary) : undefined,
+        });
+        return sendJson(res, 200, { artifact: updated }, req);
+      }
+
+      // Computer 2.0 Interactive Input (strictly gated by single-holder Takeover Lock)
+      const compInputMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/computer/input$`));
+      if (compInputMatch && method === 'POST') {
+        const botId = decodeURIComponent(compInputMatch[1]!);
+        const body = await readJson(req);
+        const scopeKey = String(body.scopeKey ?? `user_${sessionUser.id}`);
+        const inputKind = String(body.inputKind ?? 'pointer_click') as
+          | 'pointer_click'
+          | 'key_press'
+          | 'type_text'
+          | 'scroll';
+        const result = await engine.interactiveComputerInput({
+          actorUserId: sessionUser.id,
+          botId,
+          scopeKey,
+          inputKind,
+          x: body.x !== undefined ? Number(body.x) : undefined,
+          y: body.y !== undefined ? Number(body.y) : undefined,
+          key: body.key !== undefined ? String(body.key) : undefined,
+          text: body.text !== undefined ? String(body.text) : undefined,
+          deltaY: body.deltaY !== undefined ? Number(body.deltaY) : undefined,
+        });
+        return sendJson(res, 200, result, req);
+      }
+
+      // Computer 2.0 Live Sandbox Files List & Read
+      const compFilesMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/computer/files$`));
+      if (compFilesMatch && method === 'GET') {
+        const botId = decodeURIComponent(compFilesMatch[1]!);
+        const scopeKey = url.searchParams.get('scopeKey') || `user_${sessionUser.id}`;
+        const dir = url.searchParams.get('dir') || '';
+        const files = engine.listComputerFiles(botId, scopeKey, sessionUser.id, dir);
+        return sendJson(res, 200, { botId, scopeKey, dir, files }, req);
+      }
+
+      const compFileMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/computer/file$`));
+      if (compFileMatch && method === 'GET') {
+        const botId = decodeURIComponent(compFileMatch[1]!);
+        const scopeKey = url.searchParams.get('scopeKey') || `user_${sessionUser.id}`;
+        const relPath = url.searchParams.get('path') || '';
+        if (!relPath) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'path query parameter is required.' });
+        }
+        const file = engine.readComputerFile(botId, scopeKey, relPath, sessionUser.id);
+        return sendJson(res, 200, file, req);
+      }
+
+      // Resolve Proactive Computer Takeover Request
+      const takeoverResolveMatch = pathname.match(new RegExp(`^${orgPrefix}/takeovers/([^/]+)/resolve$`));
+      if (takeoverResolveMatch && method === 'POST') {
+        const takeoverId = decodeURIComponent(takeoverResolveMatch[1]!);
+        const body = await readJson(req);
+        const takeover = engine.resolveComputerTakeoverRequest(takeoverId, sessionUser.id, {
+          releaseControl: body.releaseControl !== false,
+        });
+        return sendJson(res, 200, { takeover }, req);
+      }
+
+      // =========================================================================
+      // Wave 7: Skills Registry, Zero-Exposure Browser Login Vault & Remote AG-UI
+      // =========================================================================
+
+      // Skills Registry
+      if (pathname === `${orgPrefix}/skills` && method === 'GET') {
+        const botId = url.searchParams.get('botId') || undefined;
+        const skills = engine.listSkillsForUser(sessionUser.id, botId);
+        return sendJson(res, 200, { skills }, req);
+      }
+
+      if (pathname === `${orgPrefix}/skills` && method === 'POST') {
+        const body = await readJson(req);
+        const skill = engine.createSkill({
+          slug: String(body.slug ?? body.name ?? ''),
+          name: String(body.name ?? ''),
+          description: body.description ? String(body.description) : '',
+          instructions: String(body.instructions ?? ''),
+          scope: body.scope === 'org' || body.scope === 'bot' ? body.scope : 'personal',
+          botId: body.botId ? String(body.botId) : undefined,
+          ownerUserId: sessionUser.id,
+          proposedByBot: body.proposedByBot === true,
+        });
+        return sendJson(res, 201, { skill }, req);
+      }
+
+      const skillApproveMatch = pathname.match(new RegExp(`^${orgPrefix}/skills/([^/]+)/approve$`));
+      if (skillApproveMatch && method === 'POST') {
+        const skill = engine.approveSkill(decodeURIComponent(skillApproveMatch[1]!), sessionUser.id);
+        return sendJson(res, 200, { skill }, req);
+      }
+
+      const skillSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/skills/([^/]+)$`));
+      if (skillSingleMatch && method === 'PATCH') {
+        const body = await readJson(req);
+        const skill = engine.updateSkill(decodeURIComponent(skillSingleMatch[1]!), sessionUser.id, {
+          name: body.name !== undefined ? String(body.name) : undefined,
+          description: body.description !== undefined ? String(body.description) : undefined,
+          instructions: body.instructions !== undefined ? String(body.instructions) : undefined,
+          status:
+            body.status === 'active' || body.status === 'pending_review' || body.status === 'disabled'
+              ? body.status
+              : undefined,
+        });
+        return sendJson(res, 200, { skill }, req);
+      }
+
+      if (skillSingleMatch && method === 'DELETE') {
+        const removed = engine.deleteSkill(decodeURIComponent(skillSingleMatch[1]!), sessionUser.id);
+        return sendJson(res, 200, { removed }, req);
+      }
+
+      // Zero-Exposure Browser Login Vault (metadata only on GET; KMS-encrypted password on POST)
+      if (pathname === `${orgPrefix}/browser-logins` && method === 'GET') {
+        const browserLogins = engine.listBrowserLoginsForUser(sessionUser.id);
+        return sendJson(res, 200, { browserLogins }, req);
+      }
+
+      if (pathname === `${orgPrefix}/browser-logins` && method === 'POST') {
+        const body = await readJson(req);
+        const login = await engine.createBrowserLogin({
+          actorUserId: sessionUser.id,
+          label: String(body.label ?? ''),
+          hostname: String(body.hostname ?? ''),
+          username: String(body.username ?? ''),
+          password: String(body.password ?? ''),
+          botId: body.botId ? String(body.botId) : undefined,
+          usernameSelector: body.usernameSelector ? String(body.usernameSelector) : undefined,
+          passwordSelector: body.passwordSelector ? String(body.passwordSelector) : undefined,
+          submitSelector: body.submitSelector ? String(body.submitSelector) : undefined,
+        });
+        return sendJson(res, 201, { login }, req);
+      }
+
+      const loginFillMatch = pathname.match(new RegExp(`^${orgPrefix}/browser-logins/([^/]+)/fill$`));
+      if (loginFillMatch && method === 'POST') {
+        const body = await readJson(req);
+        const botId = String(body.botId ?? '').trim();
+        const scopeKey = String(body.scopeKey ?? `user_${sessionUser.id}`).trim();
+        if (!botId) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'botId is required.' });
+        }
+        const result = await engine.fillBrowserLogin({
+          loginId: decodeURIComponent(loginFillMatch[1]!),
+          botId,
+          scopeKey,
+          actorUserId: sessionUser.id,
+        });
+        return sendJson(res, 200, result, req);
+      }
+
+      const loginSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/browser-logins/([^/]+)$`));
+      if (loginSingleMatch && method === 'DELETE') {
+        const removed = engine.deleteBrowserLogin(decodeURIComponent(loginSingleMatch[1]!), sessionUser.id);
+        return sendJson(res, 200, { removed }, req);
+      }
+
+      // External AG-UI SSRF Preflight Check
+      if (pathname === `${orgPrefix}/remote-agui/test` && method === 'POST') {
+        const body = await readJson(req);
+        const result = engine.testRemoteAguiEndpoint({
+          endpointUrl: String(body.endpointUrl ?? ''),
+          allowPrivateLoopback: body.allowPrivateLoopback === true,
+        });
+        return sendJson(res, result.allowed ? 200 : 403, result, req);
+      }
+
       sendProblem(res, 404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
@@ -3253,7 +3778,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         msg.includes('MISMATCH') ||
         msg.includes('INVALID') ||
         msg.includes('PROTECTED') ||
-        msg.includes('OWNER_ROLE_REQUIRED')
+        msg.includes('OWNER_ROLE_REQUIRED') ||
+        msg.includes('TAKEOVER_REQUIRED') ||
+        msg.includes('SANDBOX_PATH_ESCAPE') ||
+        msg.includes('BOT_NOT_ACCESSIBLE') ||
+        msg.includes('SSRF_BLOCKED') ||
+        msg.includes('ADMIN_ONLY')
           ? 403
           : 400;
       sendProblem(res, status, 'REQUEST_ERROR', msg);
