@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { workforceApi } from '../api';
 import { formatNetworkEventKind, formatWebAccess } from '../friendly';
-import type { Checkpoint, ComputerFileEntry, ComputerSnapshot, User } from '../types';
+import type { BrowserLoginEntry, Checkpoint, ComputerFileEntry, ComputerSnapshot, User } from '../types';
 
 export interface ComputerPanelProps {
   computer?: ComputerSnapshot;
   checkpoints?: Checkpoint[];
+  browserLogins?: BrowserLoginEntry[];
   mobileHidden: boolean;
   userId: string;
   userById: Map<string, User>;
@@ -22,6 +23,7 @@ export function ComputerPanel(props: ComputerPanelProps) {
   const {
     computer,
     checkpoints = [],
+    browserLogins = [],
     mobileHidden,
     userId,
     userById,
@@ -54,6 +56,18 @@ export function ComputerPanel(props: ComputerPanelProps) {
   const [showUploadBox, setShowUploadBox] = useState(false);
 
   const isControlling = Boolean(computer && computer.controlledByUserId === userId);
+  const activePageHost = (() => {
+    try {
+      return computer?.page.url ? new URL(computer.page.url).hostname.toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  })();
+  const matchingLogins = computer && activePageHost
+    ? browserLogins.filter(
+        (l) => l.hostname.toLowerCase() === activePageHost && (!l.botId || l.botId === computer.botId),
+      )
+    : [];
 
   const scopedCheckpoints = computer
     ? checkpoints.filter((cp) => cp.botId === computer.botId && cp.scopeKey === computer.scopeKey).slice(0, 8)
@@ -468,6 +482,40 @@ export function ComputerPanel(props: ComputerPanelProps) {
                         border: '1px solid #cbd5e1',
                       }}
                     >
+                      {matchingLogins.length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span style={{ fontSize: 11, fontWeight: 600, color: '#334155' }}>Vault Login:</span>
+                          {matchingLogins.map((entry) => (
+                            <button
+                              key={entry.id}
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={actionBusy}
+                              style={{ padding: '3px 8px', fontSize: 11 }}
+                              onClick={async () => {
+                                setActionBusy(true);
+                                try {
+                                  const { ok, data } = await workforceApi.fillBrowserLogin(
+                                    entry.id,
+                                    computer.botId,
+                                    computer.scopeKey,
+                                  );
+                                  onNotify?.(
+                                    ok
+                                      ? `Zero-exposure autofill completed for "${entry.label}" (${entry.hostname}).`
+                                      : `Autofill blocked: ${(data as { detail?: string }).detail ?? 'Host mismatch'}`,
+                                  );
+                                  await onRefreshState?.();
+                                } finally {
+                                  setActionBusy(false);
+                                }
+                              }}
+                            >
+                              Auto-Fill {entry.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       <form
                         onSubmit={(e) => {
                           e.preventDefault();

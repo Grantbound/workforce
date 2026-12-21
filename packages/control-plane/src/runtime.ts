@@ -60,6 +60,7 @@ import { logStructured, WorkforceTracer } from './observability.js';
 import type { PostgresWorkforceStore } from './postgres-adapter.js';
 import { WebPushService, type PushSubscriptionRecord, type VapidKeyPair } from './push.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
+import { invokeRemoteAguiAgent, validateRemoteAguiUrl } from './remote-agui.js';
 import { RoutineScheduler } from './routines.js';
 import { S3WormArchiver, type S3ArchiveResult } from './s3-archiver.js';
 import { BotWorkspaceSandbox } from './sandbox.js';
@@ -80,6 +81,7 @@ import type {
   ArtifactVersion,
   BotProfile,
   BotShare,
+  BrowserLoginEntry,
   Channel,
   ChannelGuardrailState,
   ChannelMessage,
@@ -93,7 +95,9 @@ import type {
   MemoryItem,
   MemoryScope,
   PendingApproval,
+  RemoteAguiConfig,
   SignedRunAssertion,
+  SkillScope,
   SubagentLimitsConfig,
   SubagentRunRecord,
   VisibilityReport,
@@ -102,6 +106,7 @@ import type {
   WorkforceArtifact,
   WorkforceGroup,
   WorkforceRole,
+  WorkforceSkill,
   WorkforceTask,
   WorkforceTaskStep,
   WorkforceUser,
@@ -596,6 +601,30 @@ export class WorkforceEngine {
             status: req.takeover.status,
             messageId: req.message.id,
           };
+        },
+      },
+      ecosystemHandlers: {
+        proposeSkill: (input) => {
+          const skill = this.createSkill({
+            slug: input.slug,
+            name: input.name,
+            description: input.description,
+            instructions: input.instructions,
+            scope: input.scope,
+            botId: input.botId,
+            ownerUserId: input.actorUserId,
+            proposedByBot: true,
+          });
+          return { skillId: skill.id, slug: skill.slug, status: skill.status };
+        },
+        fillBrowserLogin: async (input) => {
+          return this.fillBrowserLogin({
+            loginId: input.loginId,
+            botId: input.botId,
+            scopeKey: input.scopeKey,
+            actorUserId: input.actorUserId,
+            fromCapability: true,
+          });
         },
       },
       setupHandlers: {
@@ -1592,6 +1621,8 @@ export class WorkforceEngine {
     dailyBudgetUsd?: number;
     dailyBudgetTokens?: number;
     modelEndpointId?: string;
+    runtimeKind?: 'native' | 'remote_agui';
+    remoteAguiConfig?: RemoteAguiConfig;
   }): BotProfile {
     const owner = this.store.getUser(input.ownerUserId, this.orgId);
     const ownerIsAdmin = owner ? this.kernel.isOrgAdmin(owner) : false;
@@ -1620,6 +1651,8 @@ export class WorkforceEngine {
       'artifact_create',
       'artifact_update',
       'artifact_export',
+      'skill_propose',
+      'vault_browser_fill',
     ];
     // Enforce privileged provisioning policy through @grantbound/core (`cp.bot.provision_privileged`)
     const ownerCanProvisionPrivileged = owner ? this.kernel.canProvisionPrivilegedBot(owner) : false;
@@ -1640,6 +1673,25 @@ export class WorkforceEngine {
       }
     }
 
+    const runtimeKind = input.runtimeKind === 'remote_agui' ? 'remote_agui' : 'native';
+    let remoteAguiConfig: RemoteAguiConfig | undefined;
+    if (runtimeKind === 'remote_agui') {
+      if (!input.remoteAguiConfig?.endpointUrl?.trim()) {
+        throw new Error('REMOTE_AGUI_ENDPOINT_REQUIRED: endpointUrl is required for remote_agui coworkers.');
+      }
+      const pre = validateRemoteAguiUrl(input.remoteAguiConfig.endpointUrl, {
+        allowPrivateLoopback: input.remoteAguiConfig.allowPrivateLoopback === true,
+      });
+      if (!pre.allowed) throw new Error(pre.reason ?? 'REMOTE_AGUI_SSRF_BLOCKED');
+      remoteAguiConfig = {
+        endpointUrl: pre.normalizedUrl!,
+        authSecretId: input.remoteAguiConfig.authSecretId?.trim() || undefined,
+        frameworkLabel: input.remoteAguiConfig.frameworkLabel?.trim() || 'External AG-UI',
+        timeoutMs: input.remoteAguiConfig.timeoutMs,
+        allowPrivateLoopback: input.remoteAguiConfig.allowPrivateLoopback === true,
+      };
+    }
+
     const bot: BotProfile = {
       id: input.id ?? `bot_${randomUUID()}`,
       orgId: this.orgId,
@@ -1656,6 +1708,8 @@ export class WorkforceEngine {
       dailyBudgetTokens: input.dailyBudgetTokens ?? 500_000,
       frozen: false,
       subagentLimits: { ...DEFAULT_SUBAGENT_LIMITS },
+      runtimeKind,
+      remoteAguiConfig,
       createdAt: new Date().toISOString(),
     };
     this.store.saveBot(bot);
@@ -1676,6 +1730,8 @@ export class WorkforceEngine {
       allowedCapabilities?: string[];
       dailyBudgetUsd?: number;
       dailyBudgetTokens?: number;
+      runtimeKind?: 'native' | 'remote_agui';
+      remoteAguiConfig?: RemoteAguiConfig | null;
     },
   ): BotProfile {
     const bot = this.store.getBot(botId, this.orgId);
@@ -1717,6 +1773,23 @@ export class WorkforceEngine {
       }
     }
 
+    const nextRuntimeKind = patch.runtimeKind ?? bot.runtimeKind ?? 'native';
+    let nextRemoteConfig = patch.remoteAguiConfig === null ? undefined : patch.remoteAguiConfig ?? bot.remoteAguiConfig;
+    if (nextRuntimeKind === 'remote_agui') {
+      if (!nextRemoteConfig?.endpointUrl?.trim()) {
+        throw new Error('REMOTE_AGUI_ENDPOINT_REQUIRED: endpointUrl is required for remote_agui coworkers.');
+      }
+      const pre = validateRemoteAguiUrl(nextRemoteConfig.endpointUrl, {
+        allowPrivateLoopback: nextRemoteConfig.allowPrivateLoopback === true,
+      });
+      if (!pre.allowed) throw new Error(pre.reason ?? 'REMOTE_AGUI_SSRF_BLOCKED');
+      nextRemoteConfig = {
+        ...nextRemoteConfig,
+        endpointUrl: pre.normalizedUrl!,
+        frameworkLabel: nextRemoteConfig.frameworkLabel?.trim() || 'External AG-UI',
+      };
+    }
+
     const nextName = patch.name?.trim() ? patch.name.trim() : bot.name;
     const updated: BotProfile = {
       ...bot,
@@ -1746,6 +1819,8 @@ export class WorkforceEngine {
         patch.dailyBudgetTokens !== undefined && Number.isFinite(patch.dailyBudgetTokens) && patch.dailyBudgetTokens > 0
           ? patch.dailyBudgetTokens
           : bot.dailyBudgetTokens,
+      runtimeKind: nextRuntimeKind,
+      remoteAguiConfig: nextRemoteConfig,
     };
 
     this.store.saveBot(updated);
@@ -2458,9 +2533,25 @@ export class WorkforceEngine {
         (bot.egressPolicy === 'deny_all' ? 'restricted' : 'confidential');
 
       let initialChatMessages: ChatMessage[];
+      let matchedSkill: WorkforceSkill | undefined;
       if (params.resumeMessages && params.resumeMessages.length > 0) {
         initialChatMessages = params.resumeMessages;
       } else {
+        matchedSkill = lastHumanMsg ? this.resolveActiveSkillForMessage(lastHumanMsg, actor.id, bot.id) : undefined;
+        if (matchedSkill) {
+          this.store.appendAuditEvent({
+            orgId: this.orgId,
+            channelId: channel.id,
+            botId: bot.id,
+            actorId: actor.id,
+            initiatorKind,
+            credentialKind,
+            guardrailTriggered: assertion.externalInputGuardrail,
+            capability: 'skill.invoke',
+            decision: 'allowed',
+            summary: `Applied skill /${matchedSkill.slug} (${matchedSkill.name})`,
+          });
+        }
         const permissionsContext = this.buildRuntimePermissionsContext({
           bot,
           actor,
@@ -2474,6 +2565,9 @@ export class WorkforceEngine {
 
         const systemParts = [
           `You are ${bot.name}. ${bot.rolePrompt}`,
+          matchedSkill
+            ? `Active Skill (/${matchedSkill.slug} — ${matchedSkill.name}):\n${matchedSkill.instructions}`
+            : '',
           permissionsContext,
           memories.length > 0 ? `Approved memories:\n${memories.map((m) => `- [${m.scope}] ${m.content}`).join('\n')}` : '',
         ].filter(Boolean);
@@ -2517,7 +2611,198 @@ export class WorkforceEngine {
         (capId.startsWith('workforce_admin_') && channelCapCeiling.includes(WORKFORCE_MANAGE_BUNDLE_ID));
 
       let currentStepLabel = 'Thinking';
-      const loopResult = await runWorkforceBotTurn({
+      const loopResult: { text: string; messages?: ChatMessage[]; provenance?: string[] } =
+        bot.runtimeKind === 'remote_agui' && bot.remoteAguiConfig
+          ? await (async () => {
+              const cfg = bot.remoteAguiConfig!;
+              let bearerToken: string | undefined;
+              if (cfg.authSecretId) {
+                try {
+                  bearerToken = this.vault.resolveSecretForTarget(
+                    this.orgId,
+                    cfg.authSecretId,
+                    `remote_agui:${bot.id}`,
+                  );
+                } catch {
+                  bearerToken = undefined;
+                }
+              }
+              const remoteRes = await invokeRemoteAguiAgent({
+                config: cfg,
+                threadId: channel.id,
+                runId,
+                botName: bot.name,
+                messages: [
+                  { role: 'system', content: `You are ${bot.name}. ${bot.rolePrompt}` },
+                  ...history.map((m) => ({
+                    role: m.authorType === 'human' ? ('user' as const) : ('assistant' as const),
+                    content: `[${m.authorName}]: ${m.content}`,
+                  })),
+                ],
+                availableTools: effectiveTools.tools.map((t) => ({ name: t.name, description: t.description })),
+                bearerToken,
+                externalInputGuardrail: assertion.externalInputGuardrail,
+                onTextDelta: (delta) => {
+                  const safeDelta = redactOutput(delta);
+                  if (!streamedLive) {
+                    streamedLive = true;
+                    this.emitAgUi({
+                      ...baseAgUi,
+                      type: 'TEXT_MESSAGE_START',
+                      messageId: replyId,
+                      role: 'assistant',
+                      timestamp: Date.now(),
+                    });
+                  }
+                  this.emitAgUi({
+                    ...baseAgUi,
+                    type: 'TEXT_MESSAGE_CONTENT',
+                    messageId: replyId,
+                    delta: safeDelta,
+                    timestamp: Date.now(),
+                  });
+                },
+                executeProxiedTool: async (toolName, args) => {
+                  if (!effectiveCapSet.has(toolName) || !isAllowedByChannelCeiling(toolName)) {
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'denied',
+                      summary: `Remote AG-UI Tool Proxy denied "${toolName}" (not in allowed capabilities / channel ceiling)`,
+                    });
+                    return { decision: 'denied', summary: `Capability "${toolName}" is not granted to ${bot.name}.` };
+                  }
+                  const execCtx = { ...this.kernel.buildExecutionContext(assertion, sandboxScope), runId };
+                  let prep: Awaited<ReturnType<typeof this.kernel.gb.prepare>>;
+                  try {
+                    prep = await this.kernel.gb.prepare({
+                      subject: botSub,
+                      capability: toolName,
+                      input: args,
+                      purpose: `${initiatorKind}_action`,
+                      context: execCtx,
+                    });
+                  } catch (err) {
+                    const reason = err instanceof Error ? err.message : String(err);
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'denied',
+                      summary: `Remote AG-UI Tool Proxy denied "${toolName}" (${reason})`,
+                    });
+                    return { decision: 'denied', summary: `Denied by Grantbound policy (${reason})` };
+                  }
+                  if (prep.requiresConfirmation) {
+                    if (initiatorKind !== 'person' && assertion.externalInputGuardrail) {
+                      haltedUnattendedMessage = `Halted unattended remote AG-UI action "${toolName}" under Priority-50 external-input guardrail.`;
+                      return { decision: 'denied', summary: haltedUnattendedMessage };
+                    }
+                    const reqId = prep.request.requestId ?? `req_${randomUUID()}`;
+                    const actionToken = this.kernel.mintActionToken(actor.id, reqId, prep.inputHash);
+                    const ap: PendingApproval = {
+                      requestId: reqId,
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      runId,
+                      botId: bot.id,
+                      actorUserId: actor.id,
+                      approverGroup:
+                        channel.permissions?.approverGroupId ?? (channel.kind !== 'direct' ? 'approvers' : undefined),
+                      capability: toolName,
+                      input: args,
+                      inputHash: prep.inputHash,
+                      actionToken,
+                      reason: `Remote AG-UI coworker (${cfg.frameworkLabel ?? 'external'}) requested "${toolName}"`,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      status: 'pending',
+                      createdAt: new Date().toISOString(),
+                    };
+                    ap.authorizedView = projectAuthorizedView({
+                      id: `view_${ap.requestId}`,
+                      capability: toolName,
+                      input: args,
+                      approval: ap,
+                    });
+                    this.store.savePendingApproval(ap);
+                    pendingApprovals.push(ap);
+                    approvalSummaries.push(`- **${toolName}** (awaiting your approval)`);
+                    this.realtime.publish(channel.id, 'approval_required', { approval: ap, capability: toolName });
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'pending_approval',
+                      summary: `Remote AG-UI Tool Proxy queued approval for "${toolName}"`,
+                    });
+                    return { decision: 'approval_required', summary: `Queued for human approval (${ap.requestId}).` };
+                  }
+                  const receipt = await this.kernel.gb.execute({
+                    requestId: prep.request.requestId,
+                    subject: botSub,
+                    capability: toolName,
+                    input: args,
+                    purpose: `${initiatorKind}_action`,
+                    context: execCtx,
+                  });
+                  if (receipt.status === 'denied') {
+                    this.store.appendAuditEvent({
+                      orgId: this.orgId,
+                      channelId: channel.id,
+                      botId: bot.id,
+                      actorId: actor.id,
+                      initiatorKind,
+                      credentialKind,
+                      guardrailTriggered: assertion.externalInputGuardrail,
+                      capability: toolName,
+                      decision: 'denied',
+                      receiptId: receipt.id,
+                      summary: `Remote AG-UI Tool Proxy denied "${toolName}" (${receipt.decision.reasonCode})`,
+                    });
+                    return {
+                      decision: 'denied',
+                      summary: `Denied by Grantbound policy (${receipt.decision.reasonCode})`,
+                    };
+                  }
+                  this.store.appendAuditEvent({
+                    orgId: this.orgId,
+                    channelId: channel.id,
+                    botId: bot.id,
+                    actorId: actor.id,
+                    initiatorKind,
+                    credentialKind,
+                    guardrailTriggered: assertion.externalInputGuardrail,
+                    capability: toolName,
+                    decision: 'allowed',
+                    receiptId: receipt.id,
+                    summary: redactOutput(`Remote AG-UI Tool Proxy executed "${toolName}" (receipt ${receipt.id})`),
+                  });
+                  return {
+                    decision: 'allowed',
+                    summary: `Executed via Grantbound (receipt ${receipt.id})`,
+                    output: receipt.resultSummary,
+                  };
+                },
+              });
+              return { text: remoteRes.text };
+            })()
+          : await runWorkforceBotTurn({
         grantbound: this.kernel.gb,
         botSubject: botSub,
         sandboxRoot,
@@ -5531,6 +5816,370 @@ export class WorkforceEngine {
     this.assertCanAccessWorkspaceScope(actor, bot.id, scopeKey, false);
     const content = this.sandbox.readFile(bot.id, scopeKey, relPath);
     return { path: relPath, content, sizeBytes: Buffer.byteLength(content, 'utf8') };
+  }
+
+  // =========================================================================
+  // Wave 7: Skills Registry, Zero-Exposure Browser Login Vault & Remote AG-UI
+  // =========================================================================
+
+  private normalizeSkillSlug(raw: string): string {
+    const slug = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^\/+/, '')
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    if (!slug) throw new Error('SKILL_SLUG_REQUIRED');
+    return slug;
+  }
+
+  createSkill(input: {
+    slug: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    scope?: SkillScope;
+    botId?: string;
+    ownerUserId: string;
+    proposedByBot?: boolean;
+  }): WorkforceSkill {
+    const actor = this.store.getUser(input.ownerUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.ownerUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot create skills.');
+    }
+    const scope: SkillScope = input.scope === 'org' || input.scope === 'bot' ? input.scope : 'personal';
+    if (scope === 'org' && !input.proposedByBot && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_ORG_ADMIN_ONLY: Only workspace admins may publish org-wide active skills.');
+    }
+    const slug = this.normalizeSkillSlug(input.slug || input.name);
+    const existing = this.store.getSkillBySlug(this.orgId, slug);
+    if (existing) {
+      throw new Error(`SKILL_SLUG_EXISTS: A skill with slug "/${slug}" already exists.`);
+    }
+    const now = new Date().toISOString();
+    const skill: WorkforceSkill = {
+      id: `skl_${randomUUID().slice(0, 12)}`,
+      orgId: this.orgId,
+      slug,
+      name: input.name.trim() || slug,
+      description: input.description?.trim() || '',
+      scope,
+      ownerUserId: actor.id,
+      botId: scope === 'bot' ? input.botId : undefined,
+      instructions: input.instructions.trim(),
+      status: input.proposedByBot ? 'pending_review' : 'active',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.saveSkill(skill);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: skill.botId,
+      actorId: actor.id,
+      initiatorKind: input.proposedByBot ? 'handoff' : 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'skill.create',
+      decision: 'allowed',
+      summary: `${input.proposedByBot ? 'Proposed' : 'Published'} skill /${skill.slug} (${skill.scope}, ${skill.status})`,
+    });
+    this.realtime.publish('*', 'skill_updated', { skill });
+    return skill;
+  }
+
+  updateSkill(
+    skillId: string,
+    actorUserId: string,
+    patch: { name?: string; description?: string; instructions?: string; status?: WorkforceSkill['status'] },
+  ): WorkforceSkill {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot edit skills.');
+    }
+    const existing = this.store.getSkill(skillId, this.orgId);
+    if (!existing) throw new Error(`SKILL_NOT_FOUND: ${skillId}`);
+    if (existing.ownerUserId !== actor.id && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_UPDATE_DENIED: Only the skill owner or an admin can edit this skill.');
+    }
+    const updated: WorkforceSkill = {
+      ...existing,
+      name: patch.name?.trim() || existing.name,
+      description: patch.description !== undefined ? patch.description.trim() : existing.description,
+      instructions: patch.instructions !== undefined ? patch.instructions.trim() : existing.instructions,
+      status: patch.status ?? existing.status,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.saveSkill(updated);
+    this.realtime.publish('*', 'skill_updated', { skill: updated });
+    return updated;
+  }
+
+  approveSkill(skillId: string, actorUserId: string): WorkforceSkill {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot approve skills.');
+    }
+    const existing = this.store.getSkill(skillId, this.orgId);
+    if (!existing) throw new Error(`SKILL_NOT_FOUND: ${skillId}`);
+    if (existing.scope === 'org' && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_ORG_ADMIN_ONLY: Only workspace admins may approve org-wide skills.');
+    }
+    if (existing.scope !== 'org' && existing.ownerUserId !== actor.id && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_APPROVE_DENIED: Only the skill owner or an admin can approve this skill.');
+    }
+    const approved: WorkforceSkill = {
+      ...existing,
+      status: 'active',
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.saveSkill(approved);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: approved.botId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'skill.approve',
+      decision: 'approved',
+      summary: `Approved skill /${approved.slug} (${approved.scope})`,
+    });
+    this.realtime.publish('*', 'skill_updated', { skill: approved });
+    return approved;
+  }
+
+  deleteSkill(skillId: string, actorUserId: string): boolean {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot delete skills.');
+    }
+    const existing = this.store.getSkill(skillId, this.orgId);
+    if (!existing) return false;
+    if (existing.ownerUserId !== actor.id && !this.kernel.isOrgAdmin(actor)) {
+      throw new Error('SKILL_DELETE_DENIED: Only the skill owner or an admin can delete this skill.');
+    }
+    const ok = this.store.deleteSkill(this.orgId, skillId);
+    if (ok) this.realtime.publish('*', 'skill_updated', { deletedId: skillId });
+    return ok;
+  }
+
+  listSkillsForUser(actorUserId: string, botId?: string): WorkforceSkill[] {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isAdmin = this.kernel.isOrgAdmin(actor);
+    return this.store.listSkills(this.orgId).filter((s) => {
+      if (botId && s.scope === 'bot' && s.botId && s.botId !== botId) return false;
+      if (s.scope === 'org') return true;
+      if (s.scope === 'bot') {
+        if (isAdmin || s.ownerUserId === actor.id) return true;
+        const b = s.botId ? this.store.getBot(s.botId, this.orgId) : undefined;
+        return Boolean(b && this.store.canUserAccessBot(actor, b));
+      }
+      return s.ownerUserId === actor.id || isAdmin;
+    });
+  }
+
+  resolveActiveSkillForMessage(message: string, actorUserId: string, botId: string): WorkforceSkill | undefined {
+    const m = message.trim().match(/^\/([a-z0-9_-]{1,48})(?:\s|$)/i);
+    if (!m) return undefined;
+    const slug = m[1]!.toLowerCase();
+    const visible = this.listSkillsForUser(actorUserId, botId);
+    return visible.find((s) => s.slug === slug && s.status === 'active');
+  }
+
+  async createBrowserLogin(input: {
+    actorUserId: string;
+    label: string;
+    hostname: string;
+    username: string;
+    password: string;
+    botId?: string;
+    usernameSelector?: string;
+    passwordSelector?: string;
+    submitSelector?: string;
+  }): Promise<BrowserLoginEntry> {
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot store browser logins.');
+    }
+    const rawHost = input.hostname.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] ?? '';
+    const hostname = rawHost.split(':')[0] ?? '';
+    if (!hostname || hostname.includes(' ') || !hostname.includes('.')) {
+      throw new Error('BROWSER_LOGIN_INVALID_HOST: Provide a valid website hostname (e.g. billing.acme.internal).');
+    }
+    if (!input.username.trim() || !input.password) {
+      throw new Error('BROWSER_LOGIN_CREDENTIALS_REQUIRED: username and password are required.');
+    }
+    const id = `blg_${randomUUID().slice(0, 12)}`;
+    const secretRef = `browser_login_pwd_${id}`;
+    await this.setVaultSecretAsync({
+      name: secretRef,
+      plaintext: input.password,
+      allowTargets: [`browser_login:${id}`],
+    });
+    const entry: BrowserLoginEntry = {
+      id,
+      orgId: this.orgId,
+      ownerUserId: actor.id,
+      botId: input.botId?.trim() || undefined,
+      label: input.label.trim() || `${hostname} (${input.username.trim()})`,
+      hostname,
+      username: input.username.trim(),
+      secretRef,
+      usernameSelector: input.usernameSelector?.trim() || 'input[type="email"], input[name="username"]',
+      passwordSelector: input.passwordSelector?.trim() || 'input[type="password"]',
+      submitSelector: input.submitSelector?.trim() || undefined,
+      createdAt: new Date().toISOString(),
+    };
+    this.store.saveBrowserLogin(entry);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: entry.botId,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'browser_login.create',
+      decision: 'allowed',
+      summary: `Stored zero-exposure browser login "${entry.label}" for ${entry.hostname} in KMS vault`,
+    });
+    this.realtime.publish('*', 'browser_login_updated', { login: entry });
+    return entry;
+  }
+
+  listBrowserLoginsForUser(actorUserId: string): BrowserLoginEntry[] {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const isSecurityAdmin = this.kernel.isSecurityAdmin(actor);
+    return this.store.listBrowserLogins(this.orgId).filter((e) => e.ownerUserId === actor.id || isSecurityAdmin);
+  }
+
+  deleteBrowserLogin(loginId: string, actorUserId: string): boolean {
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot delete browser logins.');
+    }
+    const existing = this.store.getBrowserLogin(loginId, this.orgId);
+    if (!existing) return false;
+    if (existing.ownerUserId !== actor.id && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('BROWSER_LOGIN_DELETE_DENIED: Only the login owner or a security admin can delete this entry.');
+    }
+    const ok = this.store.deleteBrowserLogin(this.orgId, loginId);
+    if (ok) this.realtime.publish('*', 'browser_login_updated', { deletedId: loginId });
+    return ok;
+  }
+
+  async fillBrowserLogin(input: {
+    loginId: string;
+    botId: string;
+    scopeKey: string;
+    actorUserId: string;
+    fromCapability?: boolean;
+  }): Promise<{ ok: true; hostname: string; username: string; submitted: boolean; zeroExposure: true }> {
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED');
+    }
+    const entry = this.store.getBrowserLogin(input.loginId, this.orgId);
+    if (!entry) throw new Error(`BROWSER_LOGIN_NOT_FOUND: ${input.loginId}`);
+    if (entry.ownerUserId !== actor.id && !this.kernel.isSecurityAdmin(actor)) {
+      throw new Error('BROWSER_LOGIN_ACCESS_DENIED: You do not own this browser login entry.');
+    }
+    if (entry.botId && entry.botId !== input.botId) {
+      throw new Error('BROWSER_LOGIN_BOT_MISMATCH_DENIED: This login entry is scoped to a different coworker.');
+    }
+    const bot = this.store.getBot(input.botId, this.orgId);
+    if (!bot || !this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_NOT_ACCESSIBLE: ${input.botId}`);
+    }
+    this.assertCanAccessWorkspaceScope(actor, bot.id, input.scopeKey, true);
+
+    const record = this.supervisor.ensure({
+      orgId: this.orgId,
+      botId: bot.id,
+      scopeKey: input.scopeKey,
+      sandboxDir: this.sandbox.sandboxRoot(bot.id, input.scopeKey),
+      egressPolicy: { mode: bot.egressPolicy, allowlistHosts: bot.egressAllowlist ?? [] },
+    });
+    if (!input.fromCapability && record.controlledByUserId !== actor.id) {
+      throw new Error('COMPUTER_TAKEOVER_REQUIRED: Click "Take Over Screen" before triggering manual vault autofill.');
+    }
+
+    const runtimeEntry = this.supervisor.getRuntime(this.orgId, bot.id, input.scopeKey);
+    if (!runtimeEntry) throw new Error(`COMPUTER_NOT_PROVISIONED:${bot.id}:${input.scopeKey}`);
+
+    // Zero-Exposure Hostname Binding: NEVER decrypt the password unless the active browser page matches entry.hostname!
+    const snap = this.supervisor
+      .listSnapshots(this.orgId)
+      .find((s) => s.botId === bot.id && s.scopeKey === input.scopeKey);
+    const activeUrl = snap?.page.url ?? '';
+    let activeHost = '';
+    try {
+      activeHost = new URL(activeUrl).hostname.toLowerCase();
+    } catch {
+      activeHost = '';
+    }
+    if (!activeHost || activeHost !== entry.hostname.toLowerCase()) {
+      this.store.appendAuditEvent({
+        orgId: this.orgId,
+        botId: bot.id,
+        actorId: actor.id,
+        initiatorKind: input.fromCapability ? 'handoff' : 'person',
+        credentialKind: 'local_session',
+        guardrailTriggered: false,
+        capability: 'vault_browser_fill',
+        decision: 'denied',
+        summary: `Blocked browser login fill "${entry.label}": active host "${activeHost || 'none'}" !== "${entry.hostname}"`,
+      });
+      throw new Error(
+        `BROWSER_LOGIN_HOST_MISMATCH_DENIED: Active browser host "${activeHost || 'none'}" does not match vaulted login hostname "${entry.hostname}".`,
+      );
+    }
+
+    // Transiently decrypt inside Control Plane ONLY — never returned, logged, or placed in prompts/env
+    const plaintextPassword = this.vault.resolveSecretForTarget(
+      this.orgId,
+      entry.secretRef,
+      `browser_login:${entry.id}`,
+    );
+    const token = this.supervisor.tokenFor(this.orgId, bot.id, input.scopeKey);
+    await runtimeEntry.runtime.typeAsync(token, entry.usernameSelector, entry.username);
+    await runtimeEntry.runtime.typeAsync(token, entry.passwordSelector, plaintextPassword);
+    let submitted = false;
+    if (entry.submitSelector) {
+      await runtimeEntry.runtime.clickAsync(token, entry.submitSelector);
+      submitted = true;
+    }
+
+    const updatedEntry: BrowserLoginEntry = { ...entry, lastUsedAt: new Date().toISOString() };
+    this.store.saveBrowserLogin(updatedEntry);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      botId: bot.id,
+      actorId: actor.id,
+      initiatorKind: input.fromCapability ? 'handoff' : 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'vault_browser_fill',
+      decision: 'allowed',
+      summary: `Zero-exposure browser login fill for "${entry.label}" on ${entry.hostname} (password redacted)`,
+    });
+    this.realtime.publish('*', 'computer_updated', { botId: bot.id, scopeKey: input.scopeKey });
+    return { ok: true, hostname: entry.hostname, username: entry.username, submitted, zeroExposure: true };
+  }
+
+  testRemoteAguiEndpoint(input: { endpointUrl: string; allowPrivateLoopback?: boolean }) {
+    return validateRemoteAguiUrl(input.endpointUrl, {
+      allowPrivateLoopback: input.allowPrivateLoopback === true,
+    });
   }
 }
 

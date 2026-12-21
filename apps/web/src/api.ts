@@ -581,6 +581,87 @@ export const workforceApi = {
       orgApiPath(`/takeovers/${encodeURIComponent(takeoverId)}/resolve`),
       { method: 'POST', body: { releaseControl } },
     ),
+
+  // Wave 7: Skills Registry, Zero-Exposure Browser Login Vault & External AG-UI Agents
+  createSkill: (payload: {
+    slug: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    scope: 'personal' | 'bot' | 'org';
+    botId?: string;
+  }) =>
+    apiJson<{ skill: import('./types').WorkforceSkill }>(orgApiPath('/skills'), {
+      method: 'POST',
+      body: payload,
+    }),
+
+  approveSkill: (skillId: string) =>
+    apiJson<{ skill: import('./types').WorkforceSkill }>(
+      orgApiPath(`/skills/${encodeURIComponent(skillId)}/approve`),
+      { method: 'POST', body: {} },
+    ),
+
+  deleteSkill: (skillId: string) =>
+    apiJson<{ removed: boolean }>(orgApiPath(`/skills/${encodeURIComponent(skillId)}`), {
+      method: 'DELETE',
+    }),
+
+  createBrowserLogin: (payload: {
+    label: string;
+    hostname: string;
+    username: string;
+    password: string;
+    botId?: string;
+    usernameSelector?: string;
+    passwordSelector?: string;
+    submitSelector?: string;
+  }) =>
+    apiJson<{ login: import('./types').BrowserLoginEntry }>(orgApiPath('/browser-logins'), {
+      method: 'POST',
+      body: payload,
+    }),
+
+  deleteBrowserLogin: (loginId: string) =>
+    apiJson<{ removed: boolean }>(orgApiPath(`/browser-logins/${encodeURIComponent(loginId)}`), {
+      method: 'DELETE',
+    }),
+
+  fillBrowserLogin: (loginId: string, botId: string, scopeKey: string) =>
+    apiJson<{ ok: boolean; hostname: string; username: string; submitted: boolean; zeroExposure: boolean }>(
+      orgApiPath(`/browser-logins/${encodeURIComponent(loginId)}/fill`),
+      { method: 'POST', body: { botId, scopeKey } },
+    ),
+
+  testRemoteAgui: (endpointUrl: string, allowPrivateLoopback = false) =>
+    apiJson<{ allowed: boolean; reason?: string; normalizedUrl?: string; hostname?: string }>(
+      orgApiPath('/remote-agui/test'),
+      { method: 'POST', body: { endpointUrl, allowPrivateLoopback } },
+    ),
+
+  registerRemoteAguiBot: (payload: {
+    name: string;
+    rolePrompt: string;
+    endpointUrl: string;
+    frameworkLabel?: string;
+    allowPrivateLoopback?: boolean;
+    dailyBudgetUsd?: number;
+  }) =>
+    apiJson<{ bot: Bot; channel?: Channel }>(orgApiPath('/bots'), {
+      method: 'POST',
+      body: {
+        name: payload.name,
+        rolePrompt: payload.rolePrompt,
+        kind: 'personal',
+        dailyBudgetUsd: payload.dailyBudgetUsd ?? 5,
+        runtimeKind: 'remote_agui',
+        remoteAguiConfig: {
+          endpointUrl: payload.endpointUrl,
+          frameworkLabel: payload.frameworkLabel || 'External AG-UI',
+          allowPrivateLoopback: payload.allowPrivateLoopback === true,
+        },
+      },
+    }),
 };
 
 /** Pure state transition for incoming AG-UI wire events per channel. */

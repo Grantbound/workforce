@@ -189,6 +189,14 @@ export interface SubagentLimitsConfig {
   allowedCapabilities?: string[];
 }
 
+export interface RemoteAguiConfig {
+  endpointUrl: string;
+  authSecretId?: string;
+  frameworkLabel?: string;
+  timeoutMs?: number;
+  allowPrivateLoopback?: boolean;
+}
+
 export interface BotProfile {
   id: string;
   orgId: string;
@@ -206,6 +214,8 @@ export interface BotProfile {
   frozen: boolean;
   defaultWatchtowerVisibility?: WatchtowerVisibility;
   subagentLimits?: SubagentLimitsConfig;
+  runtimeKind?: 'native' | 'remote_agui';
+  remoteAguiConfig?: RemoteAguiConfig;
   createdAt: string;
 }
 
@@ -392,7 +402,9 @@ export interface WorkforceEvent {
     | 'artifact_created'
     | 'artifact_updated'
     | 'takeover_required'
-    | 'takeover_resolved';
+    | 'takeover_resolved'
+    | 'skill_updated'
+    | 'browser_login_updated';
   payload: Record<string, unknown>;
   at: string;
 }
@@ -759,6 +771,54 @@ export interface ComputerTakeoverRequest {
   resolvedByUserId?: string;
   resolvedAt?: string;
   createdAt: string;
+}
+
+// =========================================================================
+// Wave 7: External AG-UI, Skills Registry, Conditional Routines & Login Vault
+// =========================================================================
+
+export type SkillScope = 'personal' | 'bot' | 'org';
+export type SkillStatus = 'active' | 'pending_review' | 'disabled';
+
+export interface WorkforceSkill {
+  id: string;
+  orgId: string;
+  slug: string;
+  name: string;
+  description: string;
+  scope: SkillScope;
+  ownerUserId: string;
+  botId?: string;
+  instructions: string;
+  status: SkillStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RoutineMode = 'act' | 'notify_only';
+export type RoutineThreadRouting = 'same_thread' | 'new_per_run' | 'per_event_key';
+
+export interface RoutineOnlyIfRule {
+  field: string;
+  operator: 'contains' | 'not_contains' | 'equals' | 'gt' | 'lt' | 'regex';
+  value: string;
+  failClosedTimeoutMs?: number;
+}
+
+export interface BrowserLoginEntry {
+  id: string;
+  orgId: string;
+  ownerUserId: string;
+  botId?: string;
+  label: string;
+  hostname: string;
+  username: string;
+  secretRef: string;
+  usernameSelector: string;
+  passwordSelector: string;
+  submitSelector?: string;
+  createdAt: string;
+  lastUsedAt?: string;
 }
 
 

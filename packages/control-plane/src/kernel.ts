@@ -141,6 +141,24 @@ export interface ArtifactCapabilityHandlers {
   }) => Record<string, unknown>;
 }
 
+export interface EcosystemCapabilityHandlers {
+  proposeSkill: (input: {
+    slug: string;
+    name: string;
+    description: string;
+    instructions: string;
+    scope: 'personal' | 'bot' | 'org';
+    botId: string;
+    actorUserId: string;
+  }) => Record<string, unknown>;
+  fillBrowserLogin: (input: {
+    loginId: string;
+    botId: string;
+    scopeKey: string;
+    actorUserId: string;
+  }) => Promise<Record<string, unknown>>;
+}
+
 export interface SetupCapabilityHandlers {
   createBot: (input: {
     name: string;
@@ -272,6 +290,7 @@ export interface KernelOptions {
   memoryHandlers?: MemoryCapabilityHandlers;
   taskHandlers?: TaskCapabilityHandlers;
   artifactHandlers?: ArtifactCapabilityHandlers;
+  ecosystemHandlers?: EcosystemCapabilityHandlers;
   allowSimulated?: boolean;
   tracer?: WorkforceTracer;
 }
@@ -329,6 +348,8 @@ export const CORE_CAPABILITY_IDS = [
   'artifact_create',
   'artifact_update',
   'artifact_export',
+  'skill_propose',
+  'vault_browser_fill',
 ] as const;
 
 export const SETUP_CAPABILITY_IDS = [
@@ -374,6 +395,8 @@ const GUARDRAIL_ESCALATED_CAPS = new Set([
   'bot_handoff',
   'subagent_run',
   'propose_memory',
+  'skill_propose',
+  'vault_browser_fill',
   'workforce_admin_routine',
   'workforce_admin_high_risk',
   ...SETUP_CAPABILITY_IDS,
@@ -399,6 +422,7 @@ export class GrantboundKernel {
   private readonly memoryHandlers?: MemoryCapabilityHandlers;
   private readonly taskHandlers?: TaskCapabilityHandlers;
   private readonly artifactHandlers?: ArtifactCapabilityHandlers;
+  private readonly ecosystemHandlers?: EcosystemCapabilityHandlers;
   private readonly allowSimulated: boolean;
   private readonly tracer?: WorkforceTracer;
 
@@ -413,6 +437,7 @@ export class GrantboundKernel {
     this.memoryHandlers = options.memoryHandlers;
     this.taskHandlers = options.taskHandlers;
     this.artifactHandlers = options.artifactHandlers;
+    this.ecosystemHandlers = options.ecosystemHandlers;
     this.allowSimulated = options.allowSimulated ?? (process.env.GRANTBOUND_ALLOW_SIMULATED !== 'false');
     this.tracer = options.tracer;
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
@@ -1725,6 +1750,83 @@ export class GrantboundKernel {
             actorUserId: String(ctx.actorUserId ?? ''),
             reason: String(args.reason ?? 'Human screen interaction required'),
             url: args.url ? String(args.url) : undefined,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'skill_propose',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Propose a reusable SKILL.md instruction bundle into pending_review until approved by a human teammate.',
+        inputSchema: {
+          type: 'object',
+          required: ['slug', 'name', 'instructions'],
+          properties: {
+            slug: { type: 'string', description: 'Short slash-command slug (e.g. deal-review).' },
+            name: { type: 'string' },
+            description: { type: 'string' },
+            instructions: { type: 'string', description: 'Markdown SKILL.md instructions.' },
+            scope: { type: 'string', enum: ['personal', 'bot', 'org'] },
+          },
+        },
+        outputSchema: { type: 'object', properties: { skillId: { type: 'string' }, status: { type: 'string' } } },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          if (!this.ecosystemHandlers) throw new Error('ECOSYSTEM_HANDLERS_UNAVAILABLE');
+          const args = input as {
+            slug: string;
+            name: string;
+            description?: string;
+            instructions: string;
+            scope?: 'personal' | 'bot' | 'org';
+          };
+          return this.ecosystemHandlers.proposeSkill({
+            slug: String(args.slug ?? ''),
+            name: String(args.name ?? ''),
+            description: String(args.description ?? ''),
+            instructions: String(args.instructions ?? ''),
+            scope: args.scope === 'org' || args.scope === 'bot' ? args.scope : 'personal',
+            botId: String(ctx.botId ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
+          });
+        },
+      }),
+      defineCapability({
+        id: 'vault_browser_fill',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Zero-exposure KMS-brokered browser login autofill: verifies the active browser page hostname matches the stored entry and injects credentials directly without exposing passwords to prompts or logs.',
+        inputSchema: {
+          type: 'object',
+          required: ['loginId'],
+          properties: {
+            loginId: { type: 'string', description: 'Browser Login Vault entry ID.' },
+          },
+        },
+        outputSchema: { type: 'object', properties: { ok: { type: 'boolean' }, hostname: { type: 'string' } } },
+        sensitivity: 'restricted',
+        sideEffects: ['external_write'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'irreversible',
+        handler: async (input, ctx) => {
+          if (!this.ecosystemHandlers) throw new Error('ECOSYSTEM_HANDLERS_UNAVAILABLE');
+          const args = input as { loginId: string };
+          return this.ecosystemHandlers.fillBrowserLogin({
+            loginId: String(args.loginId ?? ''),
+            botId: String(ctx.botId ?? ''),
+            scopeKey: String(ctx.sandboxScope ?? 'default'),
+            actorUserId: String(ctx.actorUserId ?? ''),
           });
         },
       }),

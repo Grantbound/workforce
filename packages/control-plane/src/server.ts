@@ -1794,6 +1794,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const artifacts = engine.listArtifactsForUser(activeUser.id, { limit: 200 });
         const takeoverRequests = engine.listComputerTakeoverRequestsForUser(activeUser.id);
 
+        // Wave 7: Skills Registry & Zero-Exposure Browser Login Vault (metadata only)
+        const skills = engine.listSkillsForUser(activeUser.id);
+        const browserLogins = engine.listBrowserLoginsForUser(activeUser.id);
+
         // Scope spend/token usage strictly to bots visible to the caller
         const rawUsage = engine.modelRouter.circuitBreaker.snapshot();
         const usage = canReadOrgAudit
@@ -1856,6 +1860,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             watchtower,
             artifacts,
             takeoverRequests,
+            skills,
+            browserLogins,
           },
           req,
         );
@@ -1977,6 +1983,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           egressAllowlist: Array.isArray(body.egressAllowlist) ? (body.egressAllowlist as string[]) : undefined,
           allowedCapabilities: Array.isArray(body.allowedCapabilities) ? (body.allowedCapabilities as string[]) : undefined,
           dailyBudgetUsd: body.dailyBudgetUsd ? Number(body.dailyBudgetUsd) : undefined,
+          runtimeKind: body.runtimeKind === 'remote_agui' ? 'remote_agui' : 'native',
+          remoteAguiConfig:
+            body.remoteAguiConfig && typeof body.remoteAguiConfig === 'object'
+              ? (body.remoteAguiConfig as import('./types.js').RemoteAguiConfig)
+              : undefined,
         });
         let channel;
         if (body.createDirectChannel !== false) {
@@ -2052,6 +2063,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           allowedCapabilities: Array.isArray(body.allowedCapabilities) ? (body.allowedCapabilities as string[]) : undefined,
           dailyBudgetUsd: body.dailyBudgetUsd !== undefined ? Number(body.dailyBudgetUsd) : undefined,
           dailyBudgetTokens: body.dailyBudgetTokens !== undefined ? Number(body.dailyBudgetTokens) : undefined,
+          runtimeKind:
+            body.runtimeKind === 'remote_agui' || body.runtimeKind === 'native' ? body.runtimeKind : undefined,
+          remoteAguiConfig:
+            body.remoteAguiConfig === null
+              ? null
+              : body.remoteAguiConfig && typeof body.remoteAguiConfig === 'object'
+                ? (body.remoteAguiConfig as import('./types.js').RemoteAguiConfig)
+                : undefined,
         });
         return sendJson(res, 200, { bot });
       }
@@ -2206,6 +2225,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           webhookSecret: body.webhookSecret ? String(body.webhookSecret).trim() : undefined,
           prompt: String(body.prompt),
           maxDailyUsd: body.maxDailyUsd ? Number(body.maxDailyUsd) : 2.0,
+          mode: body.mode === 'notify_only' ? 'notify_only' : 'act',
+          untilCriteria: body.untilCriteria ? String(body.untilCriteria).trim() : undefined,
+          onlyIf:
+            body.onlyIf && typeof body.onlyIf === 'object'
+              ? (body.onlyIf as import('./types.js').RoutineOnlyIfRule)
+              : undefined,
+          threadRouting:
+            body.threadRouting === 'new_per_run' || body.threadRouting === 'per_event_key'
+              ? body.threadRouting
+              : 'same_thread',
         });
         return sendJson(res, 201, {
           routine,
@@ -2238,6 +2267,20 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           timezone: body.timezone !== undefined ? String(body.timezone) : undefined,
           maxDailyUsd: body.maxDailyUsd !== undefined ? Number(body.maxDailyUsd) : undefined,
           enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+          mode: body.mode === 'notify_only' || body.mode === 'act' ? body.mode : undefined,
+          untilCriteria: body.untilCriteria !== undefined ? String(body.untilCriteria) : undefined,
+          onlyIf:
+            body.onlyIf === null
+              ? null
+              : body.onlyIf && typeof body.onlyIf === 'object'
+                ? (body.onlyIf as import('./types.js').RoutineOnlyIfRule)
+                : undefined,
+          threadRouting:
+            body.threadRouting === 'same_thread' ||
+            body.threadRouting === 'new_per_run' ||
+            body.threadRouting === 'per_event_key'
+              ? body.threadRouting
+              : undefined,
         });
         return sendJson(res, 200, { routine: updated });
       }
@@ -3612,6 +3655,113 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { takeover }, req);
       }
 
+      // =========================================================================
+      // Wave 7: Skills Registry, Zero-Exposure Browser Login Vault & Remote AG-UI
+      // =========================================================================
+
+      // Skills Registry
+      if (pathname === `${orgPrefix}/skills` && method === 'GET') {
+        const botId = url.searchParams.get('botId') || undefined;
+        const skills = engine.listSkillsForUser(sessionUser.id, botId);
+        return sendJson(res, 200, { skills }, req);
+      }
+
+      if (pathname === `${orgPrefix}/skills` && method === 'POST') {
+        const body = await readJson(req);
+        const skill = engine.createSkill({
+          slug: String(body.slug ?? body.name ?? ''),
+          name: String(body.name ?? ''),
+          description: body.description ? String(body.description) : '',
+          instructions: String(body.instructions ?? ''),
+          scope: body.scope === 'org' || body.scope === 'bot' ? body.scope : 'personal',
+          botId: body.botId ? String(body.botId) : undefined,
+          ownerUserId: sessionUser.id,
+          proposedByBot: body.proposedByBot === true,
+        });
+        return sendJson(res, 201, { skill }, req);
+      }
+
+      const skillApproveMatch = pathname.match(new RegExp(`^${orgPrefix}/skills/([^/]+)/approve$`));
+      if (skillApproveMatch && method === 'POST') {
+        const skill = engine.approveSkill(decodeURIComponent(skillApproveMatch[1]!), sessionUser.id);
+        return sendJson(res, 200, { skill }, req);
+      }
+
+      const skillSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/skills/([^/]+)$`));
+      if (skillSingleMatch && method === 'PATCH') {
+        const body = await readJson(req);
+        const skill = engine.updateSkill(decodeURIComponent(skillSingleMatch[1]!), sessionUser.id, {
+          name: body.name !== undefined ? String(body.name) : undefined,
+          description: body.description !== undefined ? String(body.description) : undefined,
+          instructions: body.instructions !== undefined ? String(body.instructions) : undefined,
+          status:
+            body.status === 'active' || body.status === 'pending_review' || body.status === 'disabled'
+              ? body.status
+              : undefined,
+        });
+        return sendJson(res, 200, { skill }, req);
+      }
+
+      if (skillSingleMatch && method === 'DELETE') {
+        const removed = engine.deleteSkill(decodeURIComponent(skillSingleMatch[1]!), sessionUser.id);
+        return sendJson(res, 200, { removed }, req);
+      }
+
+      // Zero-Exposure Browser Login Vault (metadata only on GET; KMS-encrypted password on POST)
+      if (pathname === `${orgPrefix}/browser-logins` && method === 'GET') {
+        const browserLogins = engine.listBrowserLoginsForUser(sessionUser.id);
+        return sendJson(res, 200, { browserLogins }, req);
+      }
+
+      if (pathname === `${orgPrefix}/browser-logins` && method === 'POST') {
+        const body = await readJson(req);
+        const login = await engine.createBrowserLogin({
+          actorUserId: sessionUser.id,
+          label: String(body.label ?? ''),
+          hostname: String(body.hostname ?? ''),
+          username: String(body.username ?? ''),
+          password: String(body.password ?? ''),
+          botId: body.botId ? String(body.botId) : undefined,
+          usernameSelector: body.usernameSelector ? String(body.usernameSelector) : undefined,
+          passwordSelector: body.passwordSelector ? String(body.passwordSelector) : undefined,
+          submitSelector: body.submitSelector ? String(body.submitSelector) : undefined,
+        });
+        return sendJson(res, 201, { login }, req);
+      }
+
+      const loginFillMatch = pathname.match(new RegExp(`^${orgPrefix}/browser-logins/([^/]+)/fill$`));
+      if (loginFillMatch && method === 'POST') {
+        const body = await readJson(req);
+        const botId = String(body.botId ?? '').trim();
+        const scopeKey = String(body.scopeKey ?? `user_${sessionUser.id}`).trim();
+        if (!botId) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'botId is required.' });
+        }
+        const result = await engine.fillBrowserLogin({
+          loginId: decodeURIComponent(loginFillMatch[1]!),
+          botId,
+          scopeKey,
+          actorUserId: sessionUser.id,
+        });
+        return sendJson(res, 200, result, req);
+      }
+
+      const loginSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/browser-logins/([^/]+)$`));
+      if (loginSingleMatch && method === 'DELETE') {
+        const removed = engine.deleteBrowserLogin(decodeURIComponent(loginSingleMatch[1]!), sessionUser.id);
+        return sendJson(res, 200, { removed }, req);
+      }
+
+      // External AG-UI SSRF Preflight Check
+      if (pathname === `${orgPrefix}/remote-agui/test` && method === 'POST') {
+        const body = await readJson(req);
+        const result = engine.testRemoteAguiEndpoint({
+          endpointUrl: String(body.endpointUrl ?? ''),
+          allowPrivateLoopback: body.allowPrivateLoopback === true,
+        });
+        return sendJson(res, result.allowed ? 200 : 403, result, req);
+      }
+
       sendProblem(res, 404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
@@ -3631,7 +3781,9 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         msg.includes('OWNER_ROLE_REQUIRED') ||
         msg.includes('TAKEOVER_REQUIRED') ||
         msg.includes('SANDBOX_PATH_ESCAPE') ||
-        msg.includes('BOT_NOT_ACCESSIBLE')
+        msg.includes('BOT_NOT_ACCESSIBLE') ||
+        msg.includes('SSRF_BLOCKED') ||
+        msg.includes('ADMIN_ONLY')
           ? 403
           : 400;
       sendProblem(res, status, 'REQUEST_ERROR', msg);

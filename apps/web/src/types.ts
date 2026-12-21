@@ -21,6 +21,14 @@ export interface SubagentLimitsConfig {
   allowedCapabilities?: string[];
 }
 
+export interface RemoteAguiConfig {
+  endpointUrl: string;
+  authSecretId?: string;
+  frameworkLabel?: string;
+  timeoutMs?: number;
+  allowPrivateLoopback?: boolean;
+}
+
 export interface Bot {
   id: string;
   name: string;
@@ -37,6 +45,8 @@ export interface Bot {
   dailyBudgetTokens: number;
   defaultWatchtowerVisibility?: WatchtowerVisibility;
   subagentLimits?: SubagentLimitsConfig;
+  runtimeKind?: 'native' | 'remote_agui';
+  remoteAguiConfig?: RemoteAguiConfig;
 }
 
 export interface BotShare {
@@ -234,6 +244,11 @@ export interface Routine {
   prompt: string;
   enabled: boolean;
   maxDailyUsd: number;
+  mode?: 'act' | 'notify_only';
+  untilCriteria?: string;
+  goalCompletedAt?: string;
+  onlyIf?: RoutineOnlyIfRule;
+  threadRouting?: 'same_thread' | 'new_per_run' | 'per_event_key';
   lastRunAt?: string;
   nextRunAt?: string;
   lastStatus?: string;
@@ -669,6 +684,44 @@ export interface ComputerFileEntry {
   modifiedAt: string;
 }
 
+export interface WorkforceSkill {
+  id: string;
+  orgId: string;
+  slug: string;
+  name: string;
+  description: string;
+  scope: 'personal' | 'bot' | 'org';
+  ownerUserId: string;
+  botId?: string;
+  instructions: string;
+  status: 'active' | 'pending_review' | 'disabled';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoutineOnlyIfRule {
+  field: string;
+  operator: 'contains' | 'not_contains' | 'equals' | 'gt' | 'lt' | 'regex';
+  value: string;
+  failClosedTimeoutMs?: number;
+}
+
+export interface BrowserLoginEntry {
+  id: string;
+  orgId: string;
+  ownerUserId: string;
+  botId?: string;
+  label: string;
+  hostname: string;
+  username: string;
+  secretRef: string;
+  usernameSelector: string;
+  passwordSelector: string;
+  submitSelector?: string;
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
 export interface WatchtowerRunningItem {
   kind: 'run' | 'task';
   id: string;
@@ -768,6 +821,8 @@ export interface WorkspaceState {
   watchtower?: WatchtowerSnapshot;
   artifacts?: WorkforceArtifact[];
   takeoverRequests?: ComputerTakeoverRequest[];
+  skills?: WorkforceSkill[];
+  browserLogins?: BrowserLoginEntry[];
 }
 
 export type NavTab =
@@ -805,6 +860,8 @@ export const ALL_COWORKER_CAPABILITIES = [
   'artifact_create',
   'artifact_update',
   'artifact_export',
+  'skill_propose',
+  'vault_browser_fill',
 ];
 
 export const SETUP_COWORKER_CAPABILITIES = [

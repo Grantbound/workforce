@@ -198,6 +198,8 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
       'artifact_updated',
       'takeover_required',
       'takeover_resolved',
+      'skill_updated',
+      'browser_login_updated',
     ]) {
       es.addEventListener(t, onWorkspaceEvent);
     }

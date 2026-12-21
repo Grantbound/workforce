@@ -11,6 +11,7 @@ import type {
   ArchivedWorkspaceFile,
   BotProfile,
   BotShare,
+  BrowserLoginEntry,
   Channel,
   ChannelGuardrailState,
   ChannelMessage,
@@ -26,12 +27,17 @@ import type {
   MessagingBridgeProvider,
   PendingApproval,
   PersistedCheckpoint,
+  RemoteAguiConfig,
+  RoutineMode,
+  RoutineOnlyIfRule,
+  RoutineThreadRouting,
   SubagentLimitsConfig,
   SubagentRunRecord,
   UserSessionInfo,
   WatchtowerVisibility,
   WorkforceArtifact,
   WorkforceGroup,
+  WorkforceSkill,
   WorkforceTask,
   WorkforceTaskStep,
   WorkforceUser,
@@ -53,9 +59,14 @@ export interface PersistedRoutineRecord {
   prompt: string;
   enabled: boolean;
   maxDailyUsd: number;
+  mode?: RoutineMode;
+  untilCriteria?: string;
+  goalCompletedAt?: string;
+  onlyIf?: RoutineOnlyIfRule;
+  threadRouting?: RoutineThreadRouting;
   lastRunAt?: string;
   nextRunAt?: string;
-  lastStatus?: 'ok' | 'error' | 'blocked';
+  lastStatus?: 'ok' | 'error' | 'blocked' | 'skipped';
   lastError?: string;
   runCount?: number;
   createdAt: string;
@@ -652,11 +663,48 @@ export class WorkforceStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ws_takeovers_org_status ON ws_computer_takeover_requests (org_id, status, created_at DESC);
+
+      -- Wave 7: Skills Registry & Zero-Exposure Browser Login Vault
+      CREATE TABLE IF NOT EXISTS ws_skills (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'personal',
+        owner_user_id TEXT NOT NULL,
+        bot_id TEXT,
+        instructions TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (org_id, slug)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_skills_org_status ON ws_skills (org_id, status, slug);
+
+      CREATE TABLE IF NOT EXISTS ws_browser_logins (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        bot_id TEXT,
+        label TEXT NOT NULL,
+        hostname TEXT NOT NULL,
+        username TEXT NOT NULL,
+        secret_ref TEXT NOT NULL,
+        username_selector TEXT NOT NULL,
+        password_selector TEXT NOT NULL,
+        submit_selector TEXT,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_browser_logins_org_host ON ws_browser_logins (org_id, hostname);
     `);
     this.ensureColumn('ws_users', 'password_hash', 'TEXT');
     this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('ws_bots', 'default_watchtower_visibility', 'TEXT');
     this.ensureColumn('ws_bots', 'subagent_limits_json', 'TEXT');
+    this.ensureColumn('ws_bots', 'runtime_kind', "TEXT NOT NULL DEFAULT 'native'");
+    this.ensureColumn('ws_bots', 'remote_agui_json', 'TEXT');
     this.ensureColumn('ws_audit_events', 'checkpoint_id', 'TEXT');
     this.ensureColumn('ws_channels', 'description', 'TEXT');
     this.ensureColumn('ws_channels', 'permissions_json', "TEXT NOT NULL DEFAULT '{}'");
@@ -669,6 +717,11 @@ export class WorkforceStore {
     this.ensureColumn('ws_routines', 'last_status', 'TEXT');
     this.ensureColumn('ws_routines', 'last_error', 'TEXT');
     this.ensureColumn('ws_routines', 'run_count', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('ws_routines', 'mode', "TEXT NOT NULL DEFAULT 'act'");
+    this.ensureColumn('ws_routines', 'until_criteria', 'TEXT');
+    this.ensureColumn('ws_routines', 'goal_completed_at', 'TEXT');
+    this.ensureColumn('ws_routines', 'only_if_json', 'TEXT');
+    this.ensureColumn('ws_routines', 'thread_routing', "TEXT NOT NULL DEFAULT 'same_thread'");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -885,8 +938,8 @@ export class WorkforceStore {
       .prepare(
         `INSERT OR REPLACE INTO ws_bots
          (id, org_id, name, slug, kind, owner_user_id, role_prompt, model_endpoint_id, egress_policy, egress_allowlist_json,
-          allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, default_watchtower_visibility, subagent_limits_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, default_watchtower_visibility, subagent_limits_json, runtime_kind, remote_agui_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         bot.id,
@@ -905,6 +958,8 @@ export class WorkforceStore {
         bot.frozen ? 1 : 0,
         bot.defaultWatchtowerVisibility ?? null,
         bot.subagentLimits ? JSON.stringify(bot.subagentLimits) : null,
+        bot.runtimeKind ?? 'native',
+        bot.remoteAguiConfig ? JSON.stringify(bot.remoteAguiConfig) : null,
         bot.createdAt,
       );
   }
@@ -952,6 +1007,16 @@ export class WorkforceStore {
     const rawVis = r.default_watchtower_visibility ? String(r.default_watchtower_visibility) : undefined;
     const defaultWatchtowerVisibility: WatchtowerVisibility | undefined =
       rawVis === 'none' || rawVis === 'metadata' || rawVis === 'read' || rawVis === 'read_reply' ? rawVis : undefined;
+    const rawRuntime = r.runtime_kind ? String(r.runtime_kind) : 'native';
+    const runtimeKind: BotProfile['runtimeKind'] = rawRuntime === 'remote_agui' ? 'remote_agui' : 'native';
+    let remoteAguiConfig: RemoteAguiConfig | undefined;
+    if (r.remote_agui_json) {
+      try {
+        remoteAguiConfig = JSON.parse(String(r.remote_agui_json)) as RemoteAguiConfig;
+      } catch {
+        // ignore malformed json
+      }
+    }
     return {
       id: String(r.id),
       orgId: String(r.org_id),
@@ -969,6 +1034,8 @@ export class WorkforceStore {
       frozen: Number(r.frozen) === 1,
       defaultWatchtowerVisibility,
       subagentLimits,
+      runtimeKind,
+      remoteAguiConfig,
       createdAt: String(r.created_at),
     };
   }
@@ -2098,8 +2165,9 @@ export class WorkforceStore {
     this.stmt(
       `INSERT OR REPLACE INTO ws_routines
        (id, org_id, name, bot_id, channel_id, owner_user_id, trigger_kind, interval_ms, cron_expression, timezone, webhook_secret,
-        prompt, enabled, max_daily_usd, last_run_at, next_run_at, last_status, last_error, run_count, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        prompt, enabled, max_daily_usd, mode, until_criteria, goal_completed_at, only_if_json, thread_routing,
+        last_run_at, next_run_at, last_status, last_error, run_count, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       r.id,
       r.orgId,
@@ -2115,6 +2183,11 @@ export class WorkforceStore {
       r.prompt,
       r.enabled ? 1 : 0,
       r.maxDailyUsd,
+      r.mode ?? 'act',
+      r.untilCriteria ?? null,
+      r.goalCompletedAt ?? null,
+      r.onlyIf ? JSON.stringify(r.onlyIf) : null,
+      r.threadRouting ?? 'same_thread',
       r.lastRunAt ?? null,
       r.nextRunAt ?? null,
       r.lastStatus ?? null,
@@ -2129,31 +2202,52 @@ export class WorkforceStore {
       string,
       unknown
     >[];
-    return rows.map((r) => ({
-      id: String(r.id),
-      orgId: String(r.org_id),
-      name: String(r.name),
-      botId: String(r.bot_id),
-      channelId: String(r.channel_id),
-      ownerUserId: String(r.owner_user_id),
-      triggerKind: String(r.trigger_kind) as 'interval' | 'cron' | 'webhook',
-      intervalMs: r.interval_ms !== null && r.interval_ms !== undefined ? Number(r.interval_ms) : undefined,
-      cronExpression: r.cron_expression ? String(r.cron_expression) : undefined,
-      timezone: r.timezone ? String(r.timezone) : undefined,
-      webhookSecret: r.webhook_secret ? String(r.webhook_secret) : undefined,
-      prompt: String(r.prompt),
-      enabled: Number(r.enabled) === 1,
-      maxDailyUsd: Number(r.max_daily_usd),
-      lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
-      nextRunAt: r.next_run_at ? String(r.next_run_at) : undefined,
-      lastStatus:
-        r.last_status === 'ok' || r.last_status === 'error' || r.last_status === 'blocked'
-          ? r.last_status
-          : undefined,
-      lastError: r.last_error ? String(r.last_error) : undefined,
-      runCount: r.run_count !== null && r.run_count !== undefined ? Number(r.run_count) : 0,
-      createdAt: String(r.created_at),
-    }));
+    return rows.map((r) => {
+      let onlyIf: RoutineOnlyIfRule | undefined;
+      if (r.only_if_json) {
+        try {
+          onlyIf = JSON.parse(String(r.only_if_json)) as RoutineOnlyIfRule;
+        } catch {
+          onlyIf = undefined;
+        }
+      }
+      const rawMode = r.mode ? String(r.mode) : 'act';
+      const rawRouting = r.thread_routing ? String(r.thread_routing) : 'same_thread';
+      return {
+        id: String(r.id),
+        orgId: String(r.org_id),
+        name: String(r.name),
+        botId: String(r.bot_id),
+        channelId: String(r.channel_id),
+        ownerUserId: String(r.owner_user_id),
+        triggerKind: String(r.trigger_kind) as 'interval' | 'cron' | 'webhook',
+        intervalMs: r.interval_ms !== null && r.interval_ms !== undefined ? Number(r.interval_ms) : undefined,
+        cronExpression: r.cron_expression ? String(r.cron_expression) : undefined,
+        timezone: r.timezone ? String(r.timezone) : undefined,
+        webhookSecret: r.webhook_secret ? String(r.webhook_secret) : undefined,
+        prompt: String(r.prompt),
+        enabled: Number(r.enabled) === 1,
+        maxDailyUsd: Number(r.max_daily_usd),
+        mode: rawMode === 'notify_only' ? 'notify_only' : 'act',
+        untilCriteria: r.until_criteria ? String(r.until_criteria) : undefined,
+        goalCompletedAt: r.goal_completed_at ? String(r.goal_completed_at) : undefined,
+        onlyIf,
+        threadRouting:
+          rawRouting === 'new_per_run' || rawRouting === 'per_event_key' ? rawRouting : 'same_thread',
+        lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
+        nextRunAt: r.next_run_at ? String(r.next_run_at) : undefined,
+        lastStatus:
+          r.last_status === 'ok' ||
+          r.last_status === 'error' ||
+          r.last_status === 'blocked' ||
+          r.last_status === 'skipped'
+            ? r.last_status
+            : undefined,
+        lastError: r.last_error ? String(r.last_error) : undefined,
+        runCount: r.run_count !== null && r.run_count !== undefined ? Number(r.run_count) : 0,
+        createdAt: String(r.created_at),
+      };
+    });
   }
 
   deleteRoutine(orgId: string, routineId: string): void {
@@ -3224,6 +3318,138 @@ export class WorkforceStore {
       ).all(orgId) as Record<string, unknown>[];
     }
     return rows.map((r) => this.mapTakeoverRequest(r));
+  }
+
+  // =========================================================================
+  // Wave 7: Skills Registry & Zero-Exposure Browser Login Vault
+  // =========================================================================
+
+  saveSkill(skill: WorkforceSkill): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_skills
+       (id, org_id, slug, name, description, scope, owner_user_id, bot_id, instructions, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      skill.id,
+      skill.orgId,
+      skill.slug,
+      skill.name,
+      skill.description,
+      skill.scope,
+      skill.ownerUserId,
+      skill.botId ?? null,
+      skill.instructions,
+      skill.status,
+      skill.createdAt,
+      skill.updatedAt,
+    );
+  }
+
+  private mapSkill(r: Record<string, unknown>): WorkforceSkill {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      slug: String(r.slug),
+      name: String(r.name),
+      description: String(r.description),
+      scope: String(r.scope) as WorkforceSkill['scope'],
+      ownerUserId: String(r.owner_user_id),
+      botId: r.bot_id ? String(r.bot_id) : undefined,
+      instructions: String(r.instructions),
+      status: String(r.status) as WorkforceSkill['status'],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  getSkill(id: string, orgId?: string): WorkforceSkill | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_skills WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_skills WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapSkill(row) : undefined;
+  }
+
+  getSkillBySlug(orgId: string, slug: string): WorkforceSkill | undefined {
+    const row = this.stmt('SELECT * FROM ws_skills WHERE org_id = ? AND slug = ?').get(orgId, slug) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSkill(row) : undefined;
+  }
+
+  listSkills(orgId: string): WorkforceSkill[] {
+    const rows = this.stmt('SELECT * FROM ws_skills WHERE org_id = ? ORDER BY slug ASC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapSkill(r));
+  }
+
+  deleteSkill(orgId: string, id: string): boolean {
+    const info = this.stmt('DELETE FROM ws_skills WHERE org_id = ? AND id = ?').run(orgId, id);
+    return Number(info.changes) > 0;
+  }
+
+  saveBrowserLogin(entry: BrowserLoginEntry): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_browser_logins
+       (id, org_id, owner_user_id, bot_id, label, hostname, username, secret_ref, username_selector, password_selector, submit_selector, created_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      entry.id,
+      entry.orgId,
+      entry.ownerUserId,
+      entry.botId ?? null,
+      entry.label,
+      entry.hostname,
+      entry.username,
+      entry.secretRef,
+      entry.usernameSelector,
+      entry.passwordSelector,
+      entry.submitSelector ?? null,
+      entry.createdAt,
+      entry.lastUsedAt ?? null,
+    );
+  }
+
+  private mapBrowserLogin(r: Record<string, unknown>): BrowserLoginEntry {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      ownerUserId: String(r.owner_user_id),
+      botId: r.bot_id ? String(r.bot_id) : undefined,
+      label: String(r.label),
+      hostname: String(r.hostname),
+      username: String(r.username),
+      secretRef: String(r.secret_ref),
+      usernameSelector: String(r.username_selector),
+      passwordSelector: String(r.password_selector),
+      submitSelector: r.submit_selector ? String(r.submit_selector) : undefined,
+      createdAt: String(r.created_at),
+      lastUsedAt: r.last_used_at ? String(r.last_used_at) : undefined,
+    };
+  }
+
+  getBrowserLogin(id: string, orgId?: string): BrowserLoginEntry | undefined {
+    const row = (
+      orgId
+        ? this.stmt('SELECT * FROM ws_browser_logins WHERE id = ? AND org_id = ?').get(id, orgId)
+        : this.stmt('SELECT * FROM ws_browser_logins WHERE id = ?').get(id)
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapBrowserLogin(row) : undefined;
+  }
+
+  listBrowserLogins(orgId: string): BrowserLoginEntry[] {
+    const rows = this.stmt('SELECT * FROM ws_browser_logins WHERE org_id = ? ORDER BY created_at DESC').all(
+      orgId,
+    ) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBrowserLogin(r));
+  }
+
+  deleteBrowserLogin(orgId: string, id: string): boolean {
+    const info = this.stmt('DELETE FROM ws_browser_logins WHERE org_id = ? AND id = ?').run(orgId, id);
+    return Number(info.changes) > 0;
   }
 }
 

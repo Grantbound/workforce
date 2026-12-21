@@ -168,6 +168,18 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     category: 'Artifacts',
     description: 'Export an artifact into an offline downloadable format (.md, .html, .csv, .xls, .doc, .json).',
   },
+  skill_propose: {
+    title: 'Propose a reusable skill',
+    shortLabel: 'Propose Skill',
+    category: 'Skills',
+    description: 'Propose a SKILL.md instruction bundle into human review before it becomes active.',
+  },
+  vault_browser_fill: {
+    title: 'Zero-exposure browser login fill',
+    shortLabel: 'Auto-Fill Vault Login',
+    category: 'Browser',
+    description: 'Inject a KMS-vaulted website password into a matching hostname without exposing it to the model or logs.',
+  },
   workforce_manage: {
     title: 'Manage Grantbound Workforce',
     shortLabel: 'Manage Grantbound',

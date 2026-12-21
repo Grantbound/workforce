@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { WorkforceEngine } from './runtime.js';
+import type { RoutineMode, RoutineOnlyIfRule, RoutineThreadRouting } from './types.js';
 
 export type RoutineTriggerKind = 'interval' | 'cron' | 'webhook';
 
@@ -18,12 +19,121 @@ export interface RoutineDefinition {
   prompt: string;
   enabled: boolean;
   maxDailyUsd: number;
+  mode?: RoutineMode;
+  untilCriteria?: string;
+  goalCompletedAt?: string;
+  onlyIf?: RoutineOnlyIfRule;
+  threadRouting?: RoutineThreadRouting;
   lastRunAt?: string;
   nextRunAt?: string;
-  lastStatus?: 'ok' | 'error' | 'blocked';
+  lastStatus?: 'ok' | 'error' | 'blocked' | 'skipped';
   lastError?: string;
   runCount?: number;
   createdAt: string;
+}
+
+function extractFieldValue(payload: unknown, field: string): unknown {
+  if (!field || field === '*') {
+    return typeof payload === 'string' ? payload : JSON.stringify(payload ?? '');
+  }
+  let obj: unknown = payload;
+  if (typeof payload === 'string') {
+    try {
+      obj = JSON.parse(payload);
+    } catch {
+      return payload;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return undefined;
+  const parts = field.split('.').filter(Boolean);
+  let cur: unknown = obj;
+  for (const part of parts) {
+    if (cur && typeof cur === 'object' && part in (cur as Record<string, unknown>)) {
+      cur = (cur as Record<string, unknown>)[part];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}
+
+/**
+ * Deterministic `Only if` pre-execution gate with fail-closed timeout enforcement.
+ * If the rule does not match, or an async evaluator times out / throws, returns `{ matched: false }`.
+ */
+export async function evaluateRoutineOnlyIf(
+  rule: RoutineOnlyIfRule,
+  payload: unknown,
+  opts?: { asyncEvaluator?: () => Promise<boolean> },
+): Promise<{ matched: boolean; reason: string }> {
+  const timeoutMs = Math.max(50, Math.min(5_000, rule.failClosedTimeoutMs ?? 5_000));
+
+  if (opts?.asyncEvaluator) {
+    try {
+      const matched = await new Promise<boolean>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('ONLY_IF_TIMEOUT_FAIL_CLOSED')), timeoutMs);
+        opts
+          .asyncEvaluator!()
+          .then((res) => {
+            clearTimeout(timer);
+            resolve(Boolean(res));
+          })
+          .catch((err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+      });
+      return { matched, reason: matched ? 'ONLY_IF_MATCHED' : 'ONLY_IF_FALSE' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        matched: false,
+        reason: msg.includes('TIMEOUT') ? 'ONLY_IF_TIMEOUT_FAIL_CLOSED' : `ONLY_IF_ERROR_FAIL_CLOSED: ${msg}`,
+      };
+    }
+  }
+
+  const rawVal = extractFieldValue(payload, rule.field);
+  if (rawVal === undefined || rawVal === null) {
+    return { matched: false, reason: `ONLY_IF_FIELD_MISSING: ${rule.field}` };
+  }
+  const strVal = typeof rawVal === 'string' ? rawVal : String(rawVal);
+  const target = String(rule.value ?? '');
+
+  if (rule.operator === 'equals') {
+    const matched = strVal.toLowerCase() === target.toLowerCase();
+    return { matched, reason: matched ? 'ONLY_IF_MATCHED' : 'ONLY_IF_NOT_EQUAL' };
+  }
+  if (rule.operator === 'contains') {
+    const matched = strVal.toLowerCase().includes(target.toLowerCase());
+    return { matched, reason: matched ? 'ONLY_IF_MATCHED' : 'ONLY_IF_NOT_CONTAINS' };
+  }
+  if (rule.operator === 'not_contains') {
+    const matched = !strVal.toLowerCase().includes(target.toLowerCase());
+    return { matched, reason: matched ? 'ONLY_IF_MATCHED' : 'ONLY_IF_CONTAINED_EXCLUDED' };
+  }
+  if (rule.operator === 'gt' || rule.operator === 'lt') {
+    const a = Number(rawVal);
+    const b = Number(target);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) {
+      return { matched: false, reason: 'ONLY_IF_NON_NUMERIC_FAIL_CLOSED' };
+    }
+    const matched = rule.operator === 'gt' ? a > b : a < b;
+    return { matched, reason: matched ? 'ONLY_IF_MATCHED' : 'ONLY_IF_NUMERIC_FALSE' };
+  }
+  if (rule.operator === 'regex') {
+    if (target.length > 160) {
+      return { matched: false, reason: 'ONLY_IF_REGEX_TOO_LONG_FAIL_CLOSED' };
+    }
+    try {
+      const re = new RegExp(target, 'i');
+      const matched = re.test(strVal.slice(0, 8192));
+      return { matched, reason: matched ? 'ONLY_IF_MATCHED' : 'ONLY_IF_REGEX_FALSE' };
+    } catch {
+      return { matched: false, reason: 'ONLY_IF_INVALID_REGEX_FAIL_CLOSED' };
+    }
+  }
+  return { matched: false, reason: 'ONLY_IF_UNKNOWN_OPERATOR_FAIL_CLOSED' };
 }
 
 interface ParsedCron {
@@ -248,6 +358,10 @@ export class RoutineScheduler {
     webhookSecret?: string;
     prompt: string;
     maxDailyUsd?: number;
+    mode?: RoutineMode;
+    untilCriteria?: string;
+    onlyIf?: RoutineOnlyIfRule;
+    threadRouting?: RoutineThreadRouting;
   }): RoutineDefinition {
     const now = new Date();
     if (input.triggerKind === 'cron') {
@@ -276,6 +390,10 @@ export class RoutineScheduler {
       prompt: input.prompt,
       enabled: true,
       maxDailyUsd: Number.isFinite(input.maxDailyUsd) && (input.maxDailyUsd ?? 0) > 0 ? input.maxDailyUsd! : 2.0,
+      mode: input.mode ?? 'act',
+      untilCriteria: input.untilCriteria?.trim() || undefined,
+      onlyIf: input.onlyIf,
+      threadRouting: input.threadRouting ?? 'same_thread',
       nextRunAt: this.computeNextRun(input.triggerKind, now, input.intervalMs, input.cronExpression, input.timezone),
       runCount: 0,
       createdAt: now.toISOString(),
@@ -298,6 +416,10 @@ export class RoutineScheduler {
       prompt?: string;
       maxDailyUsd?: number;
       enabled?: boolean;
+      mode?: RoutineMode;
+      untilCriteria?: string;
+      onlyIf?: RoutineOnlyIfRule | null;
+      threadRouting?: RoutineThreadRouting;
     },
   ): RoutineDefinition {
     const existing = this.routines.get(routineId);
@@ -328,6 +450,11 @@ export class RoutineScheduler {
           ? patch.maxDailyUsd
           : existing.maxDailyUsd,
       enabled: patch.enabled !== undefined ? patch.enabled : existing.enabled,
+      mode: patch.mode ?? existing.mode ?? 'act',
+      untilCriteria:
+        patch.untilCriteria !== undefined ? patch.untilCriteria.trim() || undefined : existing.untilCriteria,
+      onlyIf: patch.onlyIf === null ? undefined : patch.onlyIf !== undefined ? patch.onlyIf : existing.onlyIf,
+      threadRouting: patch.threadRouting ?? existing.threadRouting ?? 'same_thread',
       nextRunAt: this.computeNextRun(nextTrigger, now, nextInterval, nextCron, nextTz),
     };
     this.routines.set(updated.id, updated);
@@ -414,7 +541,11 @@ export class RoutineScheduler {
     return removed;
   }
 
-  async fireRoutine(routineId: string, webhookPayload?: string): Promise<{ fired: boolean; reason?: string }> {
+  async fireRoutine(
+    routineId: string,
+    webhookPayload?: string,
+    opts?: { asyncOnlyIfEvaluator?: () => Promise<boolean> },
+  ): Promise<{ fired: boolean; reason?: string; skipped?: boolean; goalCompleted?: boolean }> {
     const r = this.routines.get(routineId);
     if (!r) throw new Error(`ROUTINE_NOT_FOUND: ${routineId}`);
     if (!r.enabled) return { fired: false, reason: 'ROUTINE_DISABLED' };
@@ -426,9 +557,51 @@ export class RoutineScheduler {
       return { fired: false, reason: 'BOT_FROZEN_BY_KILL_SWITCH' };
     }
 
+    // Wave 7: Conditional `Only if` pre-execution gate (fail-closed, zero LLM spend on skip)
+    if (r.onlyIf) {
+      const check = await evaluateRoutineOnlyIf(r.onlyIf, webhookPayload ?? r.prompt, {
+        asyncEvaluator: opts?.asyncOnlyIfEvaluator,
+      });
+      if (!check.matched) {
+        r.lastRunAt = new Date().toISOString();
+        r.lastStatus = 'skipped';
+        r.lastError = check.reason;
+        if (r.triggerKind === 'interval' || r.triggerKind === 'cron') {
+          r.nextRunAt = this.computeNextRun(r.triggerKind, new Date(), r.intervalMs, r.cronExpression, r.timezone);
+        }
+        this.engine.store.saveRoutine(r);
+        this.engine.store.appendAuditEvent({
+          orgId: r.orgId,
+          channelId: r.channelId,
+          botId: r.botId,
+          actorId: r.ownerUserId,
+          initiatorKind: r.triggerKind === 'webhook' ? 'webhook' : 'routine',
+          credentialKind: 'system',
+          guardrailTriggered: false,
+          capability: 'routine.only_if_gate',
+          decision: 'denied',
+          summary: `Skipped routine "${r.name}" (${check.reason})`,
+        });
+        return { fired: false, skipped: true, reason: check.reason };
+      }
+    }
+
+    // Determine target channel based on Wave 7 threadRouting
+    let targetChannelId = r.channelId;
+    if (r.threadRouting === 'new_per_run') {
+      const createdCh = this.engine.createChannel({
+        name: `${r.name} · ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`,
+        kind: 'direct',
+        createdByUserId: r.ownerUserId,
+        memberUserIds: [r.ownerUserId],
+        botIds: [r.botId],
+      });
+      targetChannelId = createdCh.id;
+    }
+
     // Invariant 2: Any webhook-triggered routine carries untrusted external input and MUST arm Priority-50 BEFORE execution.
     if (r.triggerKind === 'webhook' || webhookPayload !== undefined) {
-      this.engine.armChannelGuardrail(r.channelId, `webhook://${r.id}`);
+      this.engine.armChannelGuardrail(targetChannelId, `webhook://${r.id}`);
     }
 
     // Advance nextRunAt anchored on start time (zero schedule drift) and mark inFlight BEFORE awaiting sendMessage
@@ -446,9 +619,17 @@ export class RoutineScheduler {
       triggerKind: r.triggerKind,
     });
     try {
-      const content = webhookPayload ? `${r.prompt}\n\nWebhook payload:\n${webhookPayload}` : r.prompt;
-      await this.engine.sendMessage({
-        channelId: r.channelId,
+      const modeDirective =
+        r.mode === 'notify_only'
+          ? '[NOTIFY_ONLY MODE: Read and summarize only. Do NOT modify files, send emails, or invoke mutating actions.]\n\n'
+          : '';
+      const goalDirective = r.untilCriteria
+        ? `\n\n[Goal completion criterion: "${r.untilCriteria}". If satisfied, include [GOAL_MET] in your response.]`
+        : '';
+      const baseContent = webhookPayload ? `${r.prompt}\n\nWebhook payload:\n${webhookPayload}` : r.prompt;
+      const content = `${modeDirective}${baseContent}${goalDirective}`;
+      const res = await this.engine.sendMessage({
+        channelId: targetChannelId,
         actorUserId: r.ownerUserId,
         content,
         targetBotId: r.botId,
@@ -461,9 +642,20 @@ export class RoutineScheduler {
       r.lastStatus = 'ok';
       r.lastError = undefined;
       r.runCount = (r.runCount ?? 0) + 1;
+
+      let goalCompleted = false;
+      if (r.untilCriteria) {
+        const replyText = res.botReplies.map((m) => m.content).join('\n');
+        if (replyText.includes('[GOAL_MET]')) {
+          goalCompleted = true;
+          r.goalCompletedAt = new Date().toISOString();
+          r.enabled = false;
+        }
+      }
+
       this.engine.store.saveRoutine(r);
-      span.end('OK', { runCount: r.runCount });
-      return { fired: true };
+      span.end('OK', { runCount: r.runCount, goalCompleted });
+      return { fired: true, goalCompleted };
     } catch (err) {
       r.lastRunAt = new Date().toISOString();
       r.lastStatus = 'error';

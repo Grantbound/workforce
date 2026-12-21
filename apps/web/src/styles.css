@@ -3175,6 +3175,57 @@ textarea.composer-input {
   background: var(--bg-surface);
 }
 
+/* =========================================================================
+   Wave 7: Slash Skill Picker & File Dropzone
+   ========================================================================= */
+
+.w7-drop-active {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+
+.w7-skill-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+}
+
+.w7-skill-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.w7-skill-picker-item:hover {
+  background: var(--bg-subtle);
+}
+
+.w7-skill-picker-name {
+  font-weight: 600;
+}
+
+.w7-skill-picker-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 
 
 

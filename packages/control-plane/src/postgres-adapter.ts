@@ -445,6 +445,40 @@ CREATE TABLE IF NOT EXISTS ws_computer_takeover_requests (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_takeovers_org_status ON ws_computer_takeover_requests (org_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ws_skills (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'personal',
+  owner_user_id TEXT NOT NULL,
+  bot_id TEXT,
+  instructions TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (org_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_ws_skills_org_status ON ws_skills (org_id, status, slug);
+
+CREATE TABLE IF NOT EXISTS ws_browser_logins (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  bot_id TEXT,
+  label TEXT NOT NULL,
+  hostname TEXT NOT NULL,
+  username TEXT NOT NULL,
+  secret_ref TEXT NOT NULL,
+  username_selector TEXT NOT NULL,
+  password_selector TEXT NOT NULL,
+  submit_selector TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ws_browser_logins_org_host ON ws_browser_logins (org_id, hostname);
 `;
 
 export interface ClaimedWorkItem {

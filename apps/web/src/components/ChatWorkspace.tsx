@@ -4,6 +4,7 @@ import { MarkdownText } from '../MarkdownText';
 import type {
   Approval,
   Bot,
+  BrowserLoginEntry,
   Channel,
   ChannelGuardrail,
   Checkpoint,
@@ -16,6 +17,7 @@ import type {
   SubagentRunRecord,
   User,
   WorkforceArtifact,
+  WorkforceSkill,
   WorkforceTask,
 } from '../types';
 import { ApprovalCard } from './ApprovalCard';
@@ -39,6 +41,8 @@ export interface ChatWorkspaceProps {
   channelArtifacts: WorkforceArtifact[];
   channelPendingTakeovers: ComputerTakeoverRequest[];
   checkpoints: Checkpoint[];
+  skills: WorkforceSkill[];
+  browserLogins: BrowserLoginEntry[];
   activeComputer?: ComputerSnapshot;
   messages: Message[];
   channelPendingApprovals: Approval[];
@@ -79,6 +83,7 @@ export interface ChatWorkspaceProps {
   onOpenCreateChannel: () => void;
   onSelectTab: (tab: NavTab) => void;
   onSendMessage: (text: string) => Promise<void>;
+  onAttachFile?: (file: { name: string; content: string }) => Promise<void>;
   onResolveApproval: (ap: Approval, decision: 'approve' | 'deny') => void;
   onApproveTaskPlan: (taskId: string) => Promise<void>;
   onStopTask: (taskId: string) => Promise<void>;
@@ -106,6 +111,8 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     channelArtifacts,
     channelPendingTakeovers,
     checkpoints,
+    skills,
+    browserLogins,
     activeComputer,
     messages,
     channelPendingApprovals,
@@ -146,6 +153,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     onOpenCreateChannel,
     onSelectTab,
     onSendMessage,
+    onAttachFile,
     onResolveApproval,
     onApproveTaskPlan,
     onStopTask,
@@ -706,10 +714,12 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
           activeChannel={activeChannel}
           activeChatTitle={activeChatTitle}
           channelBots={activeChannelBots}
+          skills={skills}
           canWriteWorkspace={canWriteWorkspace && !isChannelReadOnly}
           isChannelSending={isChannelSending}
           orgFrozen={orgFrozen}
           onSend={onSendMessage}
+          onAttachFile={onAttachFile}
         />
       </section>
 
@@ -743,6 +753,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
         <ComputerPanel
           computer={activeComputer}
           checkpoints={checkpoints}
+          browserLogins={browserLogins}
           mobileHidden={mobilePane === 'chat'}
           userId={userId}
           userById={userById}

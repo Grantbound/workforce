@@ -808,6 +808,8 @@ export function App() {
             channelArtifacts={channelArtifacts}
             channelPendingTakeovers={channelPendingTakeovers}
             checkpoints={state.checkpoints}
+            skills={state.skills ?? []}
+            browserLogins={state.browserLogins ?? []}
             activeComputer={activeComputer}
             messages={messages}
             channelPendingApprovals={channelPendingApprovals}
@@ -848,6 +850,25 @@ export function App() {
             onOpenCreateChannel={() => setChannelModal({ mode: 'create' })}
             onSelectTab={selectTab}
             onSendMessage={sendMessage}
+            onAttachFile={async (file) => {
+              if (!activeChannel) return;
+              const targetBotId = activeDirectBot?.id ?? activeChannel.botIds[0];
+              if (!targetBotId) return;
+              const scopeKey = activeChannel.kind === 'direct' ? `user_${userId}` : `channel_${activeChannel.id}`;
+              const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+              const { ok, data } = await workforceApi.uploadWorkspaceFile({
+                botId: targetBotId,
+                scopeKey,
+                path: `uploads/${safeName}`,
+                content: file.content,
+              });
+              notify(
+                ok
+                  ? `Uploaded "${safeName}" into isolated coworker sandbox.`
+                  : `Could not upload file: ${data.detail ?? 'Permission denied'}`,
+              );
+              await refreshState(userId);
+            }}
             onResolveApproval={(ap, decision) => void resolveApproval(ap, decision)}
             onApproveTaskPlan={handleApproveTaskPlan}
             onStopTask={handleStopTask}

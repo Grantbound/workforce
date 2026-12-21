@@ -1,4 +1,5 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import type { WorkforceSkill } from '../types';
 
 interface ComposerBot {
   id: string;
@@ -17,10 +18,12 @@ interface Props {
   activeChannel?: ComposerChannel;
   activeChatTitle: string;
   channelBots: ComposerBot[];
+  skills?: WorkforceSkill[];
   canWriteWorkspace: boolean;
   isChannelSending: boolean;
   orgFrozen?: boolean;
   onSend: (text: string) => Promise<void>;
+  onAttachFile?: (file: { name: string; content: string }) => Promise<void>;
 }
 
 function ChatComposerInner(props: Props) {
@@ -28,14 +31,31 @@ function ChatComposerInner(props: Props) {
     activeChannel,
     activeChatTitle,
     channelBots,
+    skills = [],
     canWriteWorkspace,
     isChannelSending,
     orgFrozen,
     onSend,
+    onAttachFile,
   } = props;
 
   const [draft, setDraft] = useState('');
+  const [dragging, setDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeSkills = useMemo(() => skills.filter((s) => s.status === 'active'), [skills]);
+  const slashQuery = draft.startsWith('/') && !draft.includes(' ') ? draft.slice(1).toLowerCase() : null;
+  const matchingSkills = useMemo(() => {
+    if (slashQuery === null) return [];
+    return activeSkills
+      .filter(
+        (s) =>
+          s.slug.toLowerCase().includes(slashQuery) ||
+          s.name.toLowerCase().includes(slashQuery),
+      )
+      .slice(0, 6);
+  }, [activeSkills, slashQuery]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -54,6 +74,15 @@ function ChatComposerInner(props: Props) {
     await onSend(text);
   }
 
+  async function handleFileList(list: FileList | null) {
+    if (!list || list.length === 0 || !onAttachFile) return;
+    const f = list[0]!;
+    const content = await f.text();
+    await onAttachFile({ name: f.name, content });
+    setDraft((prev) => `${prev ? `${prev}\n` : ''}Attached file: \`uploads/${f.name}\` `);
+    textareaRef.current?.focus();
+  }
+
   if (!canWriteWorkspace) {
     return (
       <div className="composer-wrap">
@@ -65,12 +94,47 @@ function ChatComposerInner(props: Props) {
   }
 
   return (
-    <div className="composer-wrap">
+    <div
+      className={`composer-wrap ${dragging ? 'w7-drop-active' : ''}`}
+      onDragOver={(e) => {
+        if (!onAttachFile) return;
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        if (!onAttachFile) return;
+        e.preventDefault();
+        setDragging(false);
+        void handleFileList(e.dataTransfer.files);
+      }}
+    >
       {orgFrozen && (
         <div className="readonly-banner warn" role="alert">
           <strong>Emergency Pause Active:</strong> All coworkers are paused by an administrator. Resume from Settings → Workspace &amp; Security.
         </div>
       )}
+
+      {matchingSkills.length > 0 && (
+        <div className="w7-skill-picker" role="listbox" aria-label="Skills">
+          {matchingSkills.map((sk) => (
+            <button
+              key={sk.id}
+              type="button"
+              className="w7-skill-picker-item"
+              onClick={() => {
+                setDraft(`/${sk.slug} `);
+                textareaRef.current?.focus();
+              }}
+            >
+              <code>/{sk.slug}</code>
+              <span className="w7-skill-picker-name">{sk.name}</span>
+              {sk.description && <span className="w7-skill-picker-desc">{sk.description}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="quick-chips">
         {activeChannel?.name.toLowerCase().includes('setup architect') ? (
           <>
@@ -117,8 +181,43 @@ function ChatComposerInner(props: Props) {
             </button>
           </>
         )}
+        {activeSkills.length > 0 && (
+          <button
+            type="button"
+            className="chip"
+            onClick={() => {
+              setDraft('/');
+              textareaRef.current?.focus();
+            }}
+            title="Pick a reusable skill playbook"
+          >
+            / Skills ({activeSkills.length})
+          </button>
+        )}
       </div>
       <div className="composer-row">
+        {onAttachFile && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                void handleFileList(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={isChannelSending || !activeChannel}
+              onClick={() => fileInputRef.current?.click()}
+              title="Attach a file to this coworker's isolated sandbox"
+            >
+              Attach
+            </button>
+          </>
+        )}
         <textarea
           ref={textareaRef}
           rows={1}
@@ -134,8 +233,8 @@ function ChatComposerInner(props: Props) {
           }}
           placeholder={
             activeChannel?.kind === 'group_multi_bot'
-              ? `Message ${activeChannel.name} (use @coworker to address someone; Shift+Enter for newline)…`
-              : `Message ${activeChatTitle} (Shift+Enter for newline)…`
+              ? `Message ${activeChannel.name} (use @coworker or /skill; Shift+Enter for newline)…`
+              : `Message ${activeChatTitle} (type / for skills; Shift+Enter for newline)…`
           }
         />
         <button
