@@ -19,6 +19,13 @@ import type { ComputerSupervisor } from '@grantbound/workforce-computer-supervis
 import { invokeCustomMcpTool, type ConnectorRegistry, type KmsSecretBroker } from '@grantbound/workforce-connectors';
 import { assertSafeOutboundUrl } from '@grantbound/workforce-model-router';
 import type { BotWorkspaceSandbox } from './sandbox.js';
+import type { WorkforceTracer } from './observability.js';
+import {
+  fetchMailViaImap,
+  loadImapConfigFromEnv,
+  loadSmtpConfigFromEnv,
+  sendMailViaSmtp,
+} from './mail.js';
 import type {
   BotProfile,
   BotShare,
@@ -181,6 +188,8 @@ export interface KernelOptions {
   handoffHandlers?: HandoffCapabilityHandlers;
   adminHandlers?: WorkforceAdminHandlers;
   memoryHandlers?: MemoryCapabilityHandlers;
+  allowSimulated?: boolean;
+  tracer?: WorkforceTracer;
 }
 
 export interface PolicyMatrixRow {
@@ -296,6 +305,8 @@ export class GrantboundKernel {
   private readonly handoffHandlers?: HandoffCapabilityHandlers;
   readonly adminHandlers?: WorkforceAdminHandlers;
   private readonly memoryHandlers?: MemoryCapabilityHandlers;
+  private readonly allowSimulated: boolean;
+  private readonly tracer?: WorkforceTracer;
 
   constructor(options: KernelOptions) {
     this.sandbox = options.sandbox;
@@ -306,6 +317,8 @@ export class GrantboundKernel {
     this.handoffHandlers = options.handoffHandlers;
     this.adminHandlers = options.adminHandlers;
     this.memoryHandlers = options.memoryHandlers;
+    this.allowSimulated = options.allowSimulated ?? (process.env.GRANTBOUND_ALLOW_SIMULATED !== 'false');
+    this.tracer = options.tracer;
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
     this.assertionSigningKey = options.assertionSigningKey ?? randomBytes(32).toString('hex');
 
@@ -550,6 +563,34 @@ export class GrantboundKernel {
         metadata: { trust: 'untrusted' },
         handler: async (input) => {
           const { messageId } = input as { messageId: string };
+          const inboxWebhook = process.env.GRANTBOUND_INBOX_WEBHOOK_URL?.trim();
+          if (inboxWebhook) {
+            await assertSafeOutboundUrl(inboxWebhook, { allowHttpLoopback: true, allowPrivateVpc: true });
+            const headers: Record<string, string> = { Accept: 'application/json' };
+            if (process.env.GRANTBOUND_INBOX_WEBHOOK_TOKEN) {
+              headers['Authorization'] = `Bearer ${process.env.GRANTBOUND_INBOX_WEBHOOK_TOKEN}`;
+            }
+            const url = `${inboxWebhook}${inboxWebhook.includes('?') ? '&' : '?'}messageId=${encodeURIComponent(messageId)}`;
+            const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+            if (!res.ok) throw new Error(`INBOX_FETCH_HTTP_${res.status}`);
+            const data = (await res.json()) as Record<string, unknown>;
+            return {
+              messageId,
+              trust: 'untrusted',
+              simulated: false,
+              from: String(data.from ?? 'unknown@external'),
+              subject: String(data.subject ?? '(no subject)'),
+              body: String(data.body ?? ''),
+            };
+          }
+          const imapConfig = loadImapConfigFromEnv();
+          if (imapConfig) {
+            const fetched = await fetchMailViaImap(imapConfig, messageId);
+            return { ...fetched, trust: 'untrusted', simulated: false };
+          }
+          if (!this.allowSimulated) {
+            throw new Error('INBOX_NOT_CONFIGURED: Configure GRANTBOUND_IMAP_HOST or GRANTBOUND_INBOX_WEBHOOK_URL.');
+          }
           return {
             messageId,
             trust: 'untrusted',
@@ -580,7 +621,7 @@ export class GrantboundKernel {
         reversibility: 'irreversible',
         handler: async (input) => {
           const { to, subject, body } = input as { to: string; subject: string; body: string };
-          const mailWebhook = process.env.GRANTBOUND_MAIL_WEBHOOK_URL;
+          const mailWebhook = process.env.GRANTBOUND_MAIL_WEBHOOK_URL?.trim();
           if (mailWebhook) {
             await assertSafeOutboundUrl(mailWebhook, { allowHttpLoopback: true, allowPrivateVpc: true });
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -596,6 +637,21 @@ export class GrantboundKernel {
             });
             if (!res.ok) throw new Error(`MAIL_RELAY_HTTP_${res.status}`);
             return { sent: true, simulated: false, to, subject, deliveredAt: new Date().toISOString() };
+          }
+          const smtpConfig = loadSmtpConfigFromEnv();
+          if (smtpConfig) {
+            const res = await sendMailViaSmtp(smtpConfig, { to, subject, body });
+            return {
+              sent: res.sent,
+              simulated: false,
+              to,
+              subject,
+              messageId: res.messageId,
+              deliveredAt: new Date().toISOString(),
+            };
+          }
+          if (!this.allowSimulated) {
+            throw new Error('MAIL_NOT_CONFIGURED: Configure GRANTBOUND_SMTP_HOST or GRANTBOUND_MAIL_WEBHOOK_URL.');
           }
           return { sent: true, simulated: true, to, subject, deliveredAt: new Date().toISOString() };
         },
@@ -711,6 +767,7 @@ export class GrantboundKernel {
             toolName: string;
             payload?: Record<string, unknown>;
           };
+          const orgId = String(ctx.orgId ?? 'default');
           const botId = String(ctx.botId ?? 'default');
           const actorUserId = String(ctx.actorUserId ?? 'unknown');
           const connDef = this.connectors?.getConnector(connectorId);
@@ -720,11 +777,10 @@ export class GrantboundKernel {
               throw new Error(`CONNECTOR_NOT_READY:${connectorId}:${access}`);
             }
           }
-          // Broker credential resolution via KMS/Vault if a secret is registered for this connector
+          // Broker credential resolution via KMS/Vault (supports local-aes256 and remote AWS/GCP/Azure/Vault KMS)
           let credentialBrokered = false;
           let brokeredToken: string | undefined;
           if (this.vault) {
-            const orgId = String(ctx.orgId ?? 'default');
             const targetName = connectorId.startsWith('mcp:') ? connectorId : `mcp:${connectorId}`;
             const meta = this.vault.listMetadata(orgId);
             const secretMatch = meta.find(
@@ -732,7 +788,10 @@ export class GrantboundKernel {
             );
             if (secretMatch) {
               const matchedTarget = secretMatch.allowTargets.includes(targetName) ? targetName : connectorId;
-              brokeredToken = this.vault.resolveSecretForTarget(orgId, secretMatch.name, matchedTarget);
+              brokeredToken =
+                secretMatch.provider === 'local-aes256'
+                  ? this.vault.resolveSecretForTarget(orgId, secretMatch.name, matchedTarget)
+                  : await this.vault.resolveSecretForTargetAsync(orgId, secretMatch.name, matchedTarget);
               credentialBrokered = true;
             }
           }
@@ -753,6 +812,27 @@ export class GrantboundKernel {
               result: upstream,
               executedAt: new Date().toISOString(),
             };
+          }
+          // Built-in enterprise SaaS connectors execute live REST API calls via ConnectorRegistry.invoke()
+          // when credentials exist, and only return simulated: true when allowSimulated is enabled.
+          if (this.connectors && !process.env.GRANTBOUND_DISABLE_CONNECTOR_OUTBOUND) {
+            const invoked = await this.connectors.invoke({
+              orgId,
+              userId: actorUserId,
+              botId,
+              connectorId,
+              toolName,
+              args: payload ?? {},
+              bearerToken: brokeredToken,
+              allowSimulated: this.allowSimulated,
+            });
+            return {
+              ...invoked,
+              credentialBrokered: credentialBrokered || !invoked.simulated,
+            };
+          }
+          if (!this.allowSimulated) {
+            throw new Error(`CONNECTOR_NOT_CONNECTED:${connectorId}`);
           }
           return {
             ok: true,

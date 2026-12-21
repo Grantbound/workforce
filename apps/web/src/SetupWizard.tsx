@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { orgApiPath } from './api';
 
 export type ProviderPreset =
   | 'openai-compat'
@@ -125,7 +126,7 @@ export function ModelProviderForm(props: {
   async function detectLocal() {
     setDetecting(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/models/detect-local');
+      const res = await fetch(orgApiPath('/models/detect-local'));
       if (res.ok) {
         const data = (await res.json()) as LocalDetection;
         setDetected(data);
@@ -150,7 +151,7 @@ export function ModelProviderForm(props: {
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await fetch('/api/v1/orgs/default/models/test', {
+      const res = await fetch(orgApiPath('/models/test'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -360,7 +361,7 @@ export function SetupWizard(props: {
       // 1. Create initial Owner/Admin user (sets HttpOnly session cookie automatically for first user)
       let user = createdUser;
       if (!user) {
-        const uRes = await fetch('/api/v1/orgs/default/users', {
+        const uRes = await fetch(orgApiPath('/users'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -382,7 +383,7 @@ export function SetupWizard(props: {
 
       // 2. Save encrypted model endpoint (if not skipped and not already saved)
       if (!skipModel && !modelSaved && providerDraft.model.trim()) {
-        const mRes = await fetch('/api/v1/orgs/default/models', {
+        const mRes = await fetch(orgApiPath('/models'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -406,7 +407,7 @@ export function SetupWizard(props: {
       let channelId: string | undefined;
       let msg = `Workspace ready for ${user.displayName}.`;
       if (setupMode === 'architect') {
-        const aRes = await fetch('/api/v1/orgs/default/setup/architect', {
+        const aRes = await fetch(orgApiPath('/setup/architect'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ownerUserId: user.id }),
@@ -419,7 +420,7 @@ export function SetupWizard(props: {
         channelId = provisioned.channel.id;
         msg = 'Setup Architect is ready — describe your team and approve any suggested changes below.';
       } else if (manualBotName.trim()) {
-        const bRes = await fetch('/api/v1/orgs/default/bots', {
+        const bRes = await fetch(orgApiPath('/bots'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

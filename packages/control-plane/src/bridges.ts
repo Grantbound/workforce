@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { verifyJwtWithJwks } from '@grantbound/workforce-identity';
+import { loadSmtpConfigFromEnv, sendMailViaSmtp } from './mail.js';
 import type { WorkforceEngine } from './runtime.js';
 import type {
   ExternalSenderPolicy,
@@ -21,11 +22,12 @@ export interface CreateBridgeInput {
   enabled?: boolean;
   externalSenderPolicy?: ExternalSenderPolicy;
   externalChannelAllowlist?: string[];
+  /** Teams Azure App ID or WhatsApp Cloud API Phone Number ID */
   appId?: string;
   tenantId?: string;
-  /** Slack Bot Token (xoxb-...) or Microsoft Teams Azure App Client Secret */
+  /** Slack Bot Token (xoxb-...), Teams Azure App Client Secret, Telegram Bot Token, or WhatsApp Cloud API Access Token */
   botToken?: string;
-  /** Slack Signing Secret or Teams Webhook Shared Secret */
+  /** Slack Signing Secret, Teams Webhook Shared Secret, Email Inbound Secret, Telegram Secret Token, or WhatsApp App Secret / Verify Token */
   signingSecret?: string;
   /** Slack App-Level Token (xapp-...) for firewall-friendly Socket Mode */
   appToken?: string;
@@ -96,6 +98,316 @@ export function verifySlackSignature(params: {
   if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
 }
+
+function timingSafeCompareUtf8(expected: string, provided?: string): boolean {
+  if (!expected || !provided) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * Verifies an inbound Email bridge webhook shared secret using timing-safe UTF-8 byte comparison.
+ */
+export function verifyEmailWebhookSecret(params: {
+  signingSecret: string;
+  providedSecret?: string;
+}): boolean {
+  return timingSafeCompareUtf8(params.signingSecret, params.providedSecret);
+}
+
+/**
+ * Verifies the Telegram Bot API `X-Telegram-Bot-Api-Secret-Token` header using timing-safe comparison.
+ */
+export function verifyTelegramSecretToken(params: {
+  signingSecret: string;
+  secretTokenHeader?: string;
+}): boolean {
+  return timingSafeCompareUtf8(params.signingSecret, params.secretTokenHeader);
+}
+
+/**
+ * Verifies Meta WhatsApp Cloud API `X-Hub-Signature-256: sha256=<hex>` HMAC-SHA256 signature.
+ */
+export function verifyWhatsAppSignature(params: {
+  signingSecret: string;
+  rawBody: string;
+  signatureHeader?: string;
+}): boolean {
+  const { signingSecret, rawBody, signatureHeader } = params;
+  if (!signingSecret || !signatureHeader || !signatureHeader.startsWith('sha256=')) return false;
+  const expected = `sha256=${createHmac('sha256', signingSecret).update(rawBody, 'utf8').digest('hex')}`;
+  return timingSafeCompareUtf8(expected, signatureHeader.toLowerCase());
+}
+
+function providerDisplayName(provider: MessagingBridgeProvider): string {
+  switch (provider) {
+    case 'slack':
+      return 'Slack';
+    case 'teams':
+      return 'Microsoft Teams';
+    case 'email':
+      return 'Email';
+    case 'telegram':
+      return 'Telegram';
+    case 'whatsapp':
+      return 'WhatsApp';
+  }
+}
+
+function providerShortName(provider: MessagingBridgeProvider): string {
+  switch (provider) {
+    case 'slack':
+      return 'Slack';
+    case 'teams':
+      return 'Teams';
+    case 'email':
+      return 'Email';
+    case 'telegram':
+      return 'Telegram';
+    case 'whatsapp':
+      return 'WhatsApp';
+  }
+}
+
+export function defaultModeForBridge(
+  provider: MessagingBridgeProvider,
+  hasAppToken = false,
+): MessagingBridgeMode {
+  switch (provider) {
+    case 'slack':
+      return hasAppToken ? 'socket_mode' : 'events_api';
+    case 'teams':
+      return 'bot_framework';
+    case 'email':
+      return 'webhook';
+    case 'telegram':
+      return 'webhook';
+    case 'whatsapp':
+      return 'webhook';
+  }
+}
+
+export function bridgeWebhookPath(
+  orgId: string,
+  bridge: Pick<MessagingBridgeConfig, 'id' | 'provider'>,
+): string {
+  const base = `/api/v1/orgs/${orgId}/bridges`;
+  switch (bridge.provider) {
+    case 'slack':
+      return `${base}/slack/${bridge.id}/events`;
+    case 'teams':
+      return `${base}/teams/${bridge.id}/messages`;
+    case 'email':
+      return `${base}/email/${bridge.id}/inbound`;
+    case 'telegram':
+      return `${base}/telegram/${bridge.id}/webhook`;
+    case 'whatsapp':
+      return `${base}/whatsapp/${bridge.id}/webhook`;
+  }
+}
+
+export function bridgeInteractivePath(
+  orgId: string,
+  bridge: Pick<MessagingBridgeConfig, 'id' | 'provider'>,
+): string | undefined {
+  if (bridge.provider === 'slack') {
+    return `/api/v1/orgs/${orgId}/bridges/slack/${bridge.id}/interactions`;
+  }
+  return undefined;
+}
+
+function getHeader(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string | undefined {
+  const lower = name.toLowerCase();
+  const direct = headers[lower] ?? headers[name];
+  if (typeof direct === 'string') return direct;
+  if (Array.isArray(direct)) return direct[0];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) {
+      return typeof v === 'string' ? v : Array.isArray(v) ? v[0] : undefined;
+    }
+  }
+  return undefined;
+}
+
+function getQueryParam(
+  query: Record<string, string | undefined> | URLSearchParams | undefined,
+  key: string,
+): string | undefined {
+  if (!query) return undefined;
+  if (query instanceof URLSearchParams) {
+    const val = query.get(key);
+    return val === null ? undefined : val;
+  }
+  const val = query[key];
+  return typeof val === 'string' ? val : undefined;
+}
+
+function extractEmailAddress(raw: string): string {
+  const trimmed = raw.trim();
+  const angleMatch = /<([^<>@\s]+@[^<>@\s]+)>/.exec(trimmed);
+  if (angleMatch?.[1]) return angleMatch[1].trim().toLowerCase();
+  return trimmed.toLowerCase();
+}
+
+function matchesEmailAllowlist(senderEmail: string, allowlist: string[]): boolean {
+  if (allowlist.length === 0) return true;
+  const normalized = senderEmail.trim().toLowerCase();
+  const atIdx = normalized.indexOf('@');
+  const domain = atIdx !== -1 ? normalized.slice(atIdx + 1) : '';
+  return allowlist.some((rawEntry) => {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) return false;
+    if (entry === normalized) return true;
+    const normalizedDomain = entry.startsWith('@') ? entry.slice(1) : entry;
+    return Boolean(domain && normalizedDomain && domain === normalizedDomain);
+  });
+}
+
+function matchesWhatsAppAllowlist(senderWaId: string, allowlist: string[]): boolean {
+  if (allowlist.length === 0) return true;
+  const normalized = senderWaId.trim().replace(/^\+/, '');
+  return allowlist.some((rawEntry) => {
+    const entry = rawEntry.trim();
+    if (!entry) return false;
+    return entry === senderWaId || entry.replace(/^\+/, '') === normalized;
+  });
+}
+
+interface ParsedApprovalCallback {
+  decision: 'approve' | 'deny';
+  requestId: string;
+  cardBinding: string;
+  inputHash?: string;
+}
+
+function parseApprovalCallbackData(raw: string): ParsedApprovalCallback | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const act = String(obj.action ?? obj.grantboundAction ?? '').toLowerCase();
+      const decision: 'approve' | 'deny' | undefined =
+        act === 'approve' || act === 'a' ? 'approve' : act === 'deny' || act === 'd' ? 'deny' : undefined;
+      const requestId = typeof obj.requestId === 'string' ? obj.requestId.trim() : '';
+      const cardBinding = typeof obj.cardBinding === 'string' ? obj.cardBinding.trim() : '';
+      const inputHash = typeof obj.inputHash === 'string' ? obj.inputHash.trim() : undefined;
+      if (decision && requestId && cardBinding) {
+        return { decision, requestId, cardBinding, inputHash };
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  const parts = trimmed.split(':');
+  let actionPart = '';
+  let requestId = '';
+  let cardBinding = '';
+  if (parts[0] === 'gb' && parts.length >= 4) {
+    actionPart = parts[1] ?? '';
+    requestId = parts[2] ?? '';
+    cardBinding = parts.slice(3).join(':');
+  } else if (parts.length >= 3) {
+    actionPart = parts[0] ?? '';
+    requestId = parts[1] ?? '';
+    cardBinding = parts.slice(2).join(':');
+  }
+  const lowerAct = actionPart.toLowerCase();
+  const decision: 'approve' | 'deny' | undefined =
+    lowerAct === 'approve' || lowerAct === 'a'
+      ? 'approve'
+      : lowerAct === 'deny' || lowerAct === 'd'
+        ? 'deny'
+        : undefined;
+  if (!decision || !requestId || !cardBinding) return undefined;
+  return { decision, requestId, cardBinding };
+}
+
+/**
+ * Formats pending Grantbound approvals into a Telegram InlineKeyboardMarkup using HMAC card binding
+ * tokens (never raw `actionToken`) constrained to Telegram's 64-byte `callback_data` limit.
+ */
+export function buildTelegramInlineKeyboard(
+  approvals: PendingApproval[],
+  mintCardBinding: (ap: PendingApproval) => string,
+): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined {
+  if (approvals.length === 0) return undefined;
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (const ap of approvals) {
+    const binding = mintCardBinding(ap);
+    const shortBinding = binding.slice(0, 16);
+    const gbApprove = `gb:a:${ap.requestId}:${shortBinding}`;
+    const gbDeny = `gb:d:${ap.requestId}:${shortBinding}`;
+    const approveData = gbApprove.length <= 64 ? gbApprove : `a:${ap.requestId}:${shortBinding}`;
+    const denyData = gbDeny.length <= 64 ? gbDeny : `d:${ap.requestId}:${shortBinding}`;
+    rows.push([
+      { text: `✓ Approve (${ap.capability.slice(0, 24)})`, callback_data: approveData },
+      { text: '✕ Deny', callback_data: denyData },
+    ]);
+  }
+  return { inline_keyboard: rows };
+}
+
+/**
+ * Formats a coworker reply (and any pending Grantbound approval with HMAC card binding tokens)
+ * into a Meta WhatsApp Cloud API v21.0 outbound message payload.
+ */
+export function buildWhatsAppReplyPayload(
+  to: string,
+  replyText: string,
+  approvals: PendingApproval[],
+  mintCardBinding: (ap: PendingApproval) => string,
+): Record<string, unknown> {
+  if (approvals.length === 0) {
+    return {
+      messaging_product: 'whatsapp',
+      to,
+      type: 'text',
+      text: { body: (replyText || 'Done.').slice(0, 4096) },
+    };
+  }
+  const first = approvals[0]!;
+  const binding = mintCardBinding(first);
+  const bodyText = `${replyText || 'Approval required.'}\n\nApproval Required (${first.capability}): ${first.reason}`.slice(
+    0,
+    1024,
+  );
+  return {
+    messaging_product: 'whatsapp',
+    to,
+    type: 'interactive',
+    interactive: {
+      type: 'button',
+      body: { text: bodyText },
+      action: {
+        buttons: [
+          {
+            type: 'reply',
+            reply: {
+              id: `gb:approve:${first.requestId}:${binding}`,
+              title: 'Approve',
+            },
+          },
+          {
+            type: 'reply',
+            reply: {
+              id: `gb:deny:${first.requestId}:${binding}`,
+              title: 'Deny',
+            },
+          },
+        ],
+      },
+    },
+  };
+}
+
 
 /**
  * Formats a coworker reply and any Grantbound approval cards into Slack Block Kit blocks.
@@ -433,6 +745,18 @@ export class MessagingBridgeManager {
     return this.engine.kernel.verifyActionToken(candidate, `bridge_card:${bridgeId}`, requestId, inputHash);
   }
 
+  private verifyCompactCardBinding(
+    bridgeId: string,
+    requestId: string,
+    inputHash: string,
+    candidate?: string,
+  ): boolean {
+    if (!candidate || !/^[0-9a-f]+$/i.test(candidate)) return false;
+    const expected = this.mintCardBinding(bridgeId, requestId, inputHash);
+    if (candidate.length < 16 || candidate.length > expected.length) return false;
+    return timingSafeCompareUtf8(expected.slice(0, candidate.length), candidate.toLowerCase());
+  }
+
   private recordSlackDedup(key: string): boolean {
     const now = Date.now();
     if (this.seenSlackEvents.size > SLACK_DEDUP_MAX_ENTRIES) {
@@ -455,7 +779,6 @@ export class MessagingBridgeManager {
     return this.engine.store.listMessagingBridges(this.engine.orgId).map((cfg) => {
       const st = this.getStats(cfg.id);
       const bot = botsById.get(cfg.botId);
-      const base = `/api/v1/orgs/${this.engine.orgId}/bridges`;
       return {
         id: cfg.id,
         orgId: cfg.orgId,
@@ -478,12 +801,16 @@ export class MessagingBridgeManager {
         eventsProcessed: st.eventsProcessed,
         lastEventAt: st.lastEventAt,
         lastError: st.lastError,
-        webhookPath: cfg.provider === 'slack' ? `${base}/slack/${cfg.id}/events` : `${base}/teams/${cfg.id}/messages`,
-        interactivePath: cfg.provider === 'slack' ? `${base}/slack/${cfg.id}/interactions` : undefined,
+        webhookPath: bridgeWebhookPath(this.engine.orgId, cfg),
+        interactivePath: bridgeInteractivePath(this.engine.orgId, cfg),
         createdAt: cfg.createdAt,
         updatedAt: cfg.updatedAt,
       };
     });
+  }
+
+  createBridge(input: CreateBridgeInput): MessagingBridgeSnapshot {
+    return this.configureBridge(input);
   }
 
   configureBridge(input: CreateBridgeInput): MessagingBridgeSnapshot {
@@ -516,13 +843,13 @@ export class MessagingBridgeManager {
     }
 
     const mode: MessagingBridgeMode =
-      input.mode ?? (input.provider === 'teams' ? 'bot_framework' : appTokenSecretName ? 'socket_mode' : 'events_api');
+      input.mode ?? defaultModeForBridge(input.provider, Boolean(appTokenSecretName));
 
     const cfg: MessagingBridgeConfig = {
       id,
       orgId: this.engine.orgId,
       provider: input.provider,
-      name: input.name?.trim() || `${bot.name} (${input.provider === 'slack' ? 'Slack' : 'Microsoft Teams'})`,
+      name: input.name?.trim() || `${bot.name} (${providerDisplayName(input.provider)})`,
       botId: bot.id,
       targetChannelId: input.targetChannelId ?? existing?.targetChannelId,
       mode,
@@ -548,9 +875,15 @@ export class MessagingBridgeManager {
       enabled?: boolean;
       botId?: string;
       name?: string;
+      mode?: MessagingBridgeMode;
       externalSenderPolicy?: ExternalSenderPolicy;
       externalChannelAllowlist?: string[];
       targetChannelId?: string;
+      appId?: string;
+      tenantId?: string;
+      botToken?: string;
+      signingSecret?: string;
+      appToken?: string;
     },
   ): MessagingBridgeSnapshot {
     const existing = this.engine.store.getMessagingBridge(id, this.engine.orgId);
@@ -559,14 +892,36 @@ export class MessagingBridgeManager {
       const bot = this.engine.store.getBot(patch.botId, this.engine.orgId);
       if (!bot) throw new Error(`BOT_NOT_FOUND: ${patch.botId}`);
     }
+    const target = `bridge:${id}`;
+    let botTokenSecretName = existing.botTokenSecretName;
+    if (patch.botToken && patch.botToken.trim()) {
+      botTokenSecretName = `BRIDGE_${existing.provider.toUpperCase()}_TOKEN_${id.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
+      this.engine.setVaultSecret(botTokenSecretName, patch.botToken.trim(), [target]);
+    }
+    let signingSecretName = existing.signingSecretName;
+    if (patch.signingSecret && patch.signingSecret.trim()) {
+      signingSecretName = `BRIDGE_${existing.provider.toUpperCase()}_SIGNING_${id.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
+      this.engine.setVaultSecret(signingSecretName, patch.signingSecret.trim(), [target]);
+    }
+    let appTokenSecretName = existing.appTokenSecretName;
+    if (patch.appToken && patch.appToken.trim()) {
+      appTokenSecretName = `BRIDGE_${existing.provider.toUpperCase()}_APP_${id.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
+      this.engine.setVaultSecret(appTokenSecretName, patch.appToken.trim(), [target]);
+    }
     const updated: MessagingBridgeConfig = {
       ...existing,
       enabled: patch.enabled !== undefined ? patch.enabled : existing.enabled,
       botId: patch.botId ?? existing.botId,
       name: patch.name ?? existing.name,
+      mode: patch.mode ?? existing.mode,
       targetChannelId: patch.targetChannelId !== undefined ? patch.targetChannelId || undefined : existing.targetChannelId,
       externalSenderPolicy: patch.externalSenderPolicy ?? existing.externalSenderPolicy,
       externalChannelAllowlist: patch.externalChannelAllowlist ?? existing.externalChannelAllowlist,
+      appId: patch.appId !== undefined ? patch.appId.trim() || undefined : existing.appId,
+      tenantId: patch.tenantId !== undefined ? patch.tenantId.trim() || undefined : existing.tenantId,
+      botTokenSecretName,
+      signingSecretName,
+      appTokenSecretName,
       updatedAt: new Date().toISOString(),
     };
     this.engine.store.saveMessagingBridge(updated);
@@ -595,7 +950,7 @@ export class MessagingBridgeManager {
   }
 
   /**
-   * Tests a configured Slack or Teams bridge connection using its encrypted vault credentials.
+   * Tests a configured messaging bridge connection using its encrypted vault credentials.
    */
   async testBridge(id: string): Promise<{ ok: boolean; provider: MessagingBridgeProvider; detail: string; metadata?: Record<string, unknown> }> {
     const cfg = this.engine.store.getMessagingBridge(id, this.engine.orgId);
@@ -633,6 +988,82 @@ export class MessagingBridgeManager {
         };
       } catch (err) {
         return { ok: false, provider: 'slack', detail: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    if (cfg.provider === 'email') {
+      const smtp = loadSmtpConfigFromEnv();
+      const hasSigningSecret = Boolean(cfg.signingSecretName);
+      if (!hasSigningSecret) {
+        return {
+          ok: false,
+          provider: 'email',
+          detail: 'Missing Email inbound webhook signing secret.',
+          metadata: { smtpConfigured: Boolean(smtp), hasSigningSecret },
+        };
+      }
+      return {
+        ok: true,
+        provider: 'email',
+        detail: smtp
+          ? `Email bridge ready (inbound webhook secret configured; SMTP outbound via ${smtp.host}:${smtp.port}).`
+          : 'Email bridge inbound webhook secret configured (SMTP outbound not configured).',
+        metadata: { smtpConfigured: Boolean(smtp), hasSigningSecret },
+      };
+    }
+
+    if (cfg.provider === 'telegram') {
+      const botToken = this.resolveSecret(id, cfg.botTokenSecretName);
+      if (!botToken || !/^[0-9A-Za-z:_-]+$/.test(botToken)) {
+        return { ok: false, provider: 'telegram', detail: 'Missing or invalid Telegram Bot Token.' };
+      }
+      try {
+        const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, { redirect: 'error' });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          description?: string;
+          result?: { id?: number; username?: string; first_name?: string };
+        };
+        if (!data.ok) {
+          return { ok: false, provider: 'telegram', detail: `Telegram getMe failed: ${data.description ?? 'unknown_error'}` };
+        }
+        return {
+          ok: true,
+          provider: 'telegram',
+          detail: `Connected to Telegram bot @${data.result?.username ?? data.result?.first_name ?? 'bot'}.`,
+          metadata: { id: data.result?.id, username: data.result?.username },
+        };
+      } catch (err) {
+        return { ok: false, provider: 'telegram', detail: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    if (cfg.provider === 'whatsapp') {
+      const botToken = this.resolveSecret(id, cfg.botTokenSecretName);
+      if (!botToken || !cfg.appId) {
+        return {
+          ok: false,
+          provider: 'whatsapp',
+          detail: 'Missing WhatsApp Cloud API access token (botToken) or Phone Number ID (appId).',
+        };
+      }
+      try {
+        const res = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(cfg.appId)}`, {
+          headers: { Authorization: `Bearer ${botToken}` },
+          redirect: 'error',
+        });
+        if (!res.ok) {
+          return { ok: false, provider: 'whatsapp', detail: `WhatsApp Graph API check failed with HTTP ${res.status}.` };
+        }
+        const data = (await res.json()) as { id?: string; display_phone_number?: string; verified_name?: string };
+        return {
+          ok: true,
+          provider: 'whatsapp',
+          detail: `Connected to WhatsApp Cloud API phone ${data.display_phone_number ?? cfg.appId}.`,
+          metadata: { phoneNumberId: data.id ?? cfg.appId, displayPhoneNumber: data.display_phone_number, verifiedName: data.verified_name },
+        };
+      } catch (err) {
+        return { ok: false, provider: 'whatsapp', detail: err instanceof Error ? err.message : String(err) };
       }
     }
 
@@ -873,7 +1304,7 @@ export class MessagingBridgeManager {
       if (direct) return direct.id;
       const bot = this.engine.store.getBot(cfg.botId, this.engine.orgId);
       const created = this.engine.createChannel({
-        name: `${bot?.name ?? 'Coworker'} (${cfg.provider === 'slack' ? 'Slack' : 'Teams'} DM)`,
+        name: `${bot?.name ?? 'Coworker'} (${providerShortName(cfg.provider)} DM)`,
         kind: 'direct',
         createdByUserId: actor.id,
         memberUserIds: [actor.id],
@@ -882,7 +1313,7 @@ export class MessagingBridgeManager {
       return created.id;
     }
 
-    // Shared Slack/Teams channels & external intake ALWAYS map to an isolated bridge room with memoryScope: 'none'
+    // Shared Slack/Teams/Email/Telegram/WhatsApp channels & external intake ALWAYS map to an isolated bridge room with memoryScope: 'none'
     const sanitizedExt = externalChannelId.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 40) || 'ext';
     const bridgeRoomId = `ch_bridge_${cfg.id.slice(0, 24)}_${sanitizedExt}`;
     const existingRoom = this.engine.store.getChannel(bridgeRoomId, this.engine.orgId);
@@ -900,7 +1331,7 @@ export class MessagingBridgeManager {
     const isolatedRoom = {
       id: bridgeRoomId,
       orgId: this.engine.orgId,
-      name: `${bot?.name ?? 'Coworker'} · ${cfg.provider === 'slack' ? 'Slack' : 'Teams'} ${externalChannelId.slice(0, 16)}`,
+      name: `${bot?.name ?? 'Coworker'} · ${providerShortName(cfg.provider)} ${externalChannelId.slice(0, 16)}`,
       description: `Isolated ${cfg.provider} bridge room for ${externalChannelId} (personal memories disabled)`,
       kind: 'group_multi_bot' as const,
       createdByUserId: actor.id,
@@ -1598,6 +2029,642 @@ export class MessagingBridgeManager {
         replyText,
         activity: replyActivity,
         pendingApprovals: sanitizedApprovals,
+      },
+    };
+  }
+
+  // --- Email Inbound Webhook Handler (with optional SMTP reply) ---
+  async handleEmailInbound(
+    bridgeId: string,
+    rawBody: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<BridgeActionResult> {
+    const cfg = this.engine.store.getMessagingBridge(bridgeId, this.engine.orgId);
+    if (!cfg || cfg.provider !== 'email') return { status: 404, body: { error: 'bridge_not_found' } };
+    if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
+
+    // Fail-closed: Email inbound webhooks MUST have a configured signing secret
+    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    if (!signingSecret) {
+      return {
+        status: 403,
+        body: { error: 'bridge_signing_secret_required', detail: 'Email bridge signing secret is not configured.' },
+      };
+    }
+
+    const secretHeader = getHeader(headers, 'x-grantbound-bridge-secret');
+    const sigHeader = getHeader(headers, 'x-webhook-signature');
+    let authOk = false;
+    if (secretHeader !== undefined) {
+      authOk = verifyEmailWebhookSecret({ signingSecret, providedSecret: secretHeader });
+    } else if (sigHeader !== undefined) {
+      const normalizedHmac = sigHeader.startsWith('sha256=') ? sigHeader : `sha256=${sigHeader}`;
+      authOk =
+        verifyEmailWebhookSecret({ signingSecret, providedSecret: sigHeader }) ||
+        verifyWhatsAppSignature({ signingSecret, rawBody, signatureHeader: normalizedHmac });
+    }
+    if (!authOk) {
+      return { status: 403, body: { error: 'invalid_email_webhook_secret' } };
+    }
+
+    let payload: {
+      from?: string;
+      subject?: string;
+      text?: string;
+      body?: string;
+      messageId?: string;
+      inReplyTo?: string;
+    };
+    try {
+      payload = JSON.parse(rawBody) as typeof payload;
+    } catch {
+      return { status: 400, body: { error: 'invalid_json' } };
+    }
+
+    const fromRaw = typeof payload.from === 'string' ? payload.from.trim() : '';
+    const senderEmail = fromRaw ? extractEmailAddress(fromRaw) : '';
+    if (!senderEmail) {
+      return { status: 400, body: { error: 'missing_sender' } };
+    }
+
+    if (
+      cfg.externalChannelAllowlist &&
+      cfg.externalChannelAllowlist.length > 0 &&
+      !matchesEmailAllowlist(senderEmail, cfg.externalChannelAllowlist)
+    ) {
+      return { status: 200, body: { ok: true, ignored: 'channel_not_allowlisted' } };
+    }
+
+    const subject = typeof payload.subject === 'string' ? payload.subject.trim() : '';
+    const rawText = typeof payload.text === 'string' ? payload.text : typeof payload.body === 'string' ? payload.body : '';
+    const cleanedBody = rawText.trim();
+    const content = subject && cleanedBody ? `Subject: ${subject}\n\n${cleanedBody}` : subject || cleanedBody;
+    if (!content) {
+      return { status: 200, body: { ok: true, ignored: 'empty_message' } };
+    }
+
+    const resolved = this.resolveSenderIdentity(cfg, senderEmail, fromRaw);
+    if ('deniedReason' in resolved) {
+      return { status: 403, body: { ok: false, error: 'sender_denied', detail: resolved.deniedReason } };
+    }
+
+    const messageId = typeof payload.messageId === 'string' ? payload.messageId.trim() : undefined;
+    const inReplyTo = typeof payload.inReplyTo === 'string' ? payload.inReplyTo.trim() : undefined;
+    const externalRoomKey = inReplyTo ? `${senderEmail}_${inReplyTo}` : senderEmail;
+    const targetChannelId = this.resolveTargetChannel(cfg, resolved.user, externalRoomKey, {
+      isExternal: resolved.isExternal,
+      isDirectMessage: !resolved.isExternal,
+    });
+    if (resolved.isExternal) {
+      this.engine.armChannelGuardrail(
+        targetChannelId,
+        `email://${senderEmail}${messageId ? `/${messageId}` : ''}`,
+      );
+    }
+
+    const result = await this.engine.sendMessage({
+      channelId: targetChannelId,
+      actorUserId: resolved.user.id,
+      content,
+      initiatorKind: 'webhook',
+      targetBotId: cfg.botId,
+    });
+
+    const st = this.getStats(bridgeId);
+    st.eventsProcessed += 1;
+    st.lastEventAt = new Date().toISOString();
+    st.lastError = undefined;
+
+    const replyText = result.botReplies.map((r) => r.content).join('\n\n') || 'Done.';
+    const sanitizedApprovals = result.pendingApprovals.map((ap) => ({ ...ap, actionToken: '' }));
+
+    const smtp = loadSmtpConfigFromEnv();
+    if (smtp && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+      const replySubject = subject ? (/^re:/i.test(subject) ? subject : `Re: ${subject}`) : 'Re: Grantbound Workforce';
+      const approvalNote =
+        sanitizedApprovals.length > 0
+          ? `\n\n---\nPending Grantbound approvals (${sanitizedApprovals.length}):\n${sanitizedApprovals
+              .map((ap) => `• ${ap.capability}: ${ap.reason}`)
+              .join('\n')}`
+          : '';
+      try {
+        await sendMailViaSmtp(smtp, {
+          to: senderEmail,
+          subject: replySubject,
+          body: `${replyText}${approvalNote}`,
+        });
+      } catch (err) {
+        st.lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        channelId: targetChannelId,
+        reply: replyText,
+        replyText,
+        approvals: sanitizedApprovals,
+        pendingApprovals: sanitizedApprovals,
+      },
+    };
+  }
+
+  private async postTelegramApi(
+    botToken: string,
+    method: 'sendMessage' | 'answerCallbackQuery',
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!/^[0-9A-Za-z:_-]+$/.test(botToken)) {
+      throw new Error('Invalid Telegram bot token format');
+    }
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      redirect: 'error',
+    });
+    const data = (await res.json()) as { ok?: boolean; description?: string };
+    if (!res.ok || !data.ok) {
+      throw new Error(`Telegram ${method} error: ${data.description ?? `HTTP ${res.status}`}`);
+    }
+  }
+
+  // --- Telegram Bot Webhook Handler (Messages + Callback Query Approvals) ---
+  async handleTelegramWebhook(
+    bridgeId: string,
+    rawBody: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<BridgeActionResult> {
+    const cfg = this.engine.store.getMessagingBridge(bridgeId, this.engine.orgId);
+    if (!cfg || cfg.provider !== 'telegram') return { status: 404, body: { error: 'bridge_not_found' } };
+    if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
+
+    // Fail-closed: Telegram webhooks MUST have a configured secret token
+    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    if (!signingSecret) {
+      return {
+        status: 403,
+        body: { error: 'bridge_signing_secret_required', detail: 'Telegram bridge signing secret is not configured.' },
+      };
+    }
+    const secretTokenHeader = getHeader(headers, 'x-telegram-bot-api-secret-token');
+    if (!verifyTelegramSecretToken({ signingSecret, secretTokenHeader })) {
+      return { status: 403, body: { error: 'invalid_telegram_secret_token' } };
+    }
+
+    let update: {
+      update_id?: number;
+      message?: {
+        message_id?: number;
+        text?: string;
+        chat?: { id?: number | string; type?: string };
+        from?: { id?: number | string; username?: string; first_name?: string; email?: string; is_bot?: boolean };
+      };
+      callback_query?: {
+        id?: string;
+        data?: string;
+        from?: { id?: number | string; username?: string; first_name?: string; email?: string; is_bot?: boolean };
+        message?: { message_id?: number; chat?: { id?: number | string; type?: string } };
+      };
+    };
+    try {
+      update = JSON.parse(rawBody) as typeof update;
+    } catch {
+      return { status: 400, body: { error: 'invalid_json' } };
+    }
+
+    const st = this.getStats(bridgeId);
+    const botToken = this.resolveSecret(bridgeId, cfg.botTokenSecretName);
+
+    // 1. Handle Inline Keyboard Approve / Deny callback_query
+    if (update.callback_query) {
+      const cb = update.callback_query;
+      const chatId = cb.message?.chat?.id !== undefined ? String(cb.message.chat.id) : undefined;
+      if (
+        chatId &&
+        cfg.externalChannelAllowlist &&
+        cfg.externalChannelAllowlist.length > 0 &&
+        !cfg.externalChannelAllowlist.includes(chatId)
+      ) {
+        return { status: 403, body: { error: 'channel_not_allowlisted' } };
+      }
+
+      const parsed = typeof cb.data === 'string' ? parseApprovalCallbackData(cb.data) : undefined;
+      if (!parsed) {
+        return { status: 400, body: { error: 'invalid_callback_payload' } };
+      }
+
+      const senderName = cb.from?.username ? `@${cb.from.username}` : String(cb.from?.id ?? 'telegram-user');
+      const resolved = this.resolveSenderIdentity(cfg, cb.from?.email, senderName);
+      if ('deniedReason' in resolved || resolved.isExternal) {
+        return {
+          status: 403,
+          body: { error: 'approver_unauthorized', detail: 'Only registered workspace members can approve actions.' },
+        };
+      }
+
+      const pending = this.engine.store.getPendingApproval(parsed.requestId, this.engine.orgId);
+      if (!pending) {
+        return { status: 404, body: { error: 'approval_not_found' } };
+      }
+      const effectiveInputHash = parsed.inputHash || pending.inputHash;
+      if (!this.verifyCompactCardBinding(bridgeId, pending.requestId, effectiveInputHash, parsed.cardBinding)) {
+        return { status: 403, body: { error: 'invalid_card_binding' } };
+      }
+      const effectiveToken = this.engine.kernel.mintActionToken(resolved.user.id, pending.requestId, effectiveInputHash);
+
+      const res = await this.engine.resolveApproval({
+        requestId: pending.requestId,
+        approverUserId: resolved.user.id,
+        decision: parsed.decision,
+        actionToken: effectiveToken,
+        inputHash: effectiveInputHash,
+      });
+
+      st.eventsProcessed += 1;
+      st.lastEventAt = new Date().toISOString();
+      st.lastError = undefined;
+
+      const confirmText =
+        res.status === 'approved'
+          ? `✓ Approved by ${resolved.user.displayName}`
+          : `✕ Denied by ${resolved.user.displayName}`;
+
+      if (botToken && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+        try {
+          if (cb.id) {
+            await this.postTelegramApi(botToken, 'answerCallbackQuery', {
+              callback_query_id: cb.id,
+              text: confirmText,
+            });
+          }
+          if (chatId) {
+            await this.postTelegramApi(botToken, 'sendMessage', {
+              chat_id: chatId,
+              text: confirmText,
+            });
+          }
+        } catch (err) {
+          st.lastError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          status: res.status,
+          text: confirmText,
+        },
+      };
+    }
+
+    // 2. Handle standard Telegram message update
+    const msg = update.message;
+    if (!msg) {
+      return { status: 200, body: { ok: true, ignored: 'non_message_update' } };
+    }
+    if (msg.from?.is_bot) {
+      return { status: 200, body: { ok: true, ignored: 'bot_message' } };
+    }
+
+    const chatId = msg.chat?.id !== undefined ? String(msg.chat.id) : '';
+    if (!chatId) {
+      return { status: 400, body: { error: 'missing_chat_id' } };
+    }
+
+    if (
+      cfg.externalChannelAllowlist &&
+      cfg.externalChannelAllowlist.length > 0 &&
+      !cfg.externalChannelAllowlist.includes(chatId)
+    ) {
+      return { status: 200, body: { ok: true, ignored: 'channel_not_allowlisted' } };
+    }
+
+    const text = stripMentions(String(msg.text ?? ''));
+    if (!text) {
+      return { status: 200, body: { ok: true, ignored: 'empty_message' } };
+    }
+
+    const senderName = msg.from?.username ? `@${msg.from.username}` : String(msg.from?.id ?? 'telegram-user');
+    const resolved = this.resolveSenderIdentity(cfg, msg.from?.email, senderName);
+    if ('deniedReason' in resolved) {
+      return { status: 403, body: { ok: false, error: 'sender_denied', detail: resolved.deniedReason } };
+    }
+
+    const isDirectMessage = msg.chat?.type === 'private';
+    const targetChannelId = this.resolveTargetChannel(cfg, resolved.user, chatId, {
+      isExternal: resolved.isExternal,
+      isDirectMessage,
+    });
+    if (resolved.isExternal) {
+      this.engine.armChannelGuardrail(
+        targetChannelId,
+        `telegram://${chatId}/${String(msg.from?.id ?? msg.from?.username ?? 'external')}`,
+      );
+    }
+
+    const result = await this.engine.sendMessage({
+      channelId: targetChannelId,
+      actorUserId: resolved.user.id,
+      content: text,
+      initiatorKind: resolved.isExternal ? 'webhook' : 'person',
+      targetBotId: cfg.botId,
+    });
+
+    st.eventsProcessed += 1;
+    st.lastEventAt = new Date().toISOString();
+    st.lastError = undefined;
+
+    const replyText = result.botReplies.map((r) => r.content).join('\n\n') || 'Done.';
+    const replyMarkup = buildTelegramInlineKeyboard(result.pendingApprovals, (ap) =>
+      this.mintCardBinding(bridgeId, ap.requestId, ap.inputHash),
+    );
+
+    if (botToken && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+      try {
+        await this.postTelegramApi(botToken, 'sendMessage', {
+          chat_id: chatId,
+          text: replyText.slice(0, 4096),
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        });
+      } catch (err) {
+        st.lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const sanitizedApprovals = result.pendingApprovals.map((ap) => ({ ...ap, actionToken: '' }));
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        channelId: targetChannelId,
+        reply: replyText,
+        replyText,
+        ...(replyMarkup ? { replyMarkup } : {}),
+        approvals: sanitizedApprovals,
+        pendingApprovals: sanitizedApprovals,
+      },
+    };
+  }
+
+  private async postWhatsAppMessage(
+    phoneNumberId: string,
+    accessToken: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const res = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      redirect: 'error',
+    });
+    if (!res.ok) {
+      throw new Error(`WhatsApp Graph API HTTP ${res.status}`);
+    }
+  }
+
+  // --- Meta WhatsApp Cloud API Webhook Handler (Challenge + Messages + Button Approvals) ---
+  async handleWhatsAppWebhook(
+    bridgeId: string,
+    rawBody: string,
+    headers: Record<string, string | string[] | undefined>,
+    query?: Record<string, string | undefined> | URLSearchParams,
+  ): Promise<BridgeActionResult> {
+    const cfg = this.engine.store.getMessagingBridge(bridgeId, this.engine.orgId);
+    if (!cfg || cfg.provider !== 'whatsapp') return { status: 404, body: { error: 'bridge_not_found' } };
+    if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
+
+    // Fail-closed: WhatsApp bridges MUST have a configured signing/verify secret
+    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    if (!signingSecret) {
+      return {
+        status: 403,
+        body: { error: 'bridge_signing_secret_required', detail: 'WhatsApp bridge signing secret is not configured.' },
+      };
+    }
+
+    // 1. Meta webhook verification challenge (GET)
+    const hubMode = getQueryParam(query, 'hub.mode');
+    const hubVerifyToken = getQueryParam(query, 'hub.verify_token');
+    const hubChallenge = getQueryParam(query, 'hub.challenge');
+    if (hubMode !== undefined || hubVerifyToken !== undefined || hubChallenge !== undefined) {
+      if (hubMode === 'subscribe' && hubChallenge && timingSafeCompareUtf8(signingSecret, hubVerifyToken)) {
+        return { status: 200, body: { challenge: hubChallenge } };
+      }
+      return { status: 403, body: { error: 'invalid_whatsapp_verify_token' } };
+    }
+
+    // 2. Fail-closed HMAC-SHA256 verification on POST
+    const sigHeader = getHeader(headers, 'x-hub-signature-256');
+    if (!verifyWhatsAppSignature({ signingSecret, rawBody, signatureHeader: sigHeader })) {
+      return { status: 403, body: { error: 'invalid_whatsapp_signature' } };
+    }
+
+    let payload: {
+      entry?: Array<{
+        changes?: Array<{
+          value?: {
+            contacts?: Array<{ wa_id?: string; profile?: { name?: string }; email?: string }>;
+            messages?: Array<{
+              id?: string;
+              from?: string;
+              from_email?: string;
+              type?: string;
+              text?: { body?: string };
+              interactive?: {
+                type?: string;
+                button_reply?: { id?: string; title?: string };
+              };
+            }>;
+          };
+        }>;
+      }>;
+    };
+    try {
+      payload = JSON.parse(rawBody) as typeof payload;
+    } catch {
+      return { status: 400, body: { error: 'invalid_json' } };
+    }
+
+    const st = this.getStats(bridgeId);
+    const botToken = this.resolveSecret(bridgeId, cfg.botTokenSecretName);
+    const entries = Array.isArray(payload.entry) ? payload.entry : [];
+    const results: Array<Record<string, unknown>> = [];
+    let ignoredReason: string | undefined;
+
+    for (const entry of entries) {
+      const changes = Array.isArray(entry.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const value = change.value;
+        if (!value || !Array.isArray(value.messages) || value.messages.length === 0) continue;
+
+        const contactsByWaId = new Map<string, { name?: string; email?: string }>();
+        for (const contact of value.contacts ?? []) {
+          if (contact.wa_id) {
+            contactsByWaId.set(contact.wa_id, { name: contact.profile?.name, email: contact.email });
+          }
+        }
+
+        for (const msg of value.messages) {
+          const senderWaId = typeof msg.from === 'string' ? msg.from.trim() : '';
+          if (!senderWaId) {
+            ignoredReason = 'missing_sender';
+            continue;
+          }
+
+          const contact = contactsByWaId.get(senderWaId);
+          const senderEmail = msg.from_email ?? contact?.email;
+          const senderName = contact?.name || senderWaId;
+          const buttonReplyId = msg.interactive?.button_reply?.id;
+
+          if (
+            cfg.externalChannelAllowlist &&
+            cfg.externalChannelAllowlist.length > 0 &&
+            !matchesWhatsAppAllowlist(senderWaId, cfg.externalChannelAllowlist)
+          ) {
+            if (buttonReplyId) {
+              return { status: 403, body: { error: 'channel_not_allowlisted' } };
+            }
+            ignoredReason = 'channel_not_allowlisted';
+            continue;
+          }
+
+          const resolved = this.resolveSenderIdentity(cfg, senderEmail, senderName);
+          if ('deniedReason' in resolved) {
+            return { status: 403, body: { ok: false, error: 'sender_denied', detail: resolved.deniedReason } };
+          }
+
+          // Interactive Approve / Deny button reply
+          if (typeof buttonReplyId === 'string' && buttonReplyId.trim()) {
+            if (resolved.isExternal) {
+              return {
+                status: 403,
+                body: { error: 'approver_unauthorized', detail: 'Only registered workspace members can approve actions.' },
+              };
+            }
+            const parsed = parseApprovalCallbackData(buttonReplyId);
+            if (!parsed) {
+              return { status: 400, body: { error: 'invalid_button_payload' } };
+            }
+            const pending = this.engine.store.getPendingApproval(parsed.requestId, this.engine.orgId);
+            if (!pending) {
+              return { status: 404, body: { error: 'approval_not_found' } };
+            }
+            const effectiveInputHash = parsed.inputHash || pending.inputHash;
+            if (!this.verifyCompactCardBinding(bridgeId, pending.requestId, effectiveInputHash, parsed.cardBinding)) {
+              return { status: 403, body: { error: 'invalid_card_binding' } };
+            }
+            const effectiveToken = this.engine.kernel.mintActionToken(
+              resolved.user.id,
+              pending.requestId,
+              effectiveInputHash,
+            );
+
+            const res = await this.engine.resolveApproval({
+              requestId: pending.requestId,
+              approverUserId: resolved.user.id,
+              decision: parsed.decision,
+              actionToken: effectiveToken,
+              inputHash: effectiveInputHash,
+            });
+
+            st.eventsProcessed += 1;
+            st.lastEventAt = new Date().toISOString();
+            st.lastError = undefined;
+
+            const confirmText =
+              res.status === 'approved'
+                ? `✓ Approved by ${resolved.user.displayName}`
+                : `✕ Denied by ${resolved.user.displayName}`;
+
+            if (botToken && cfg.appId && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+              try {
+                await this.postWhatsAppMessage(cfg.appId, botToken, {
+                  messaging_product: 'whatsapp',
+                  to: senderWaId,
+                  type: 'text',
+                  text: { body: confirmText },
+                });
+              } catch (err) {
+                st.lastError = err instanceof Error ? err.message : String(err);
+              }
+            }
+
+            results.push({ type: 'approval', status: res.status, text: confirmText });
+            continue;
+          }
+
+          // Text message
+          const text = stripMentions(String(msg.text?.body ?? ''));
+          if (!text) {
+            ignoredReason = 'empty_message';
+            continue;
+          }
+
+          const targetChannelId = this.resolveTargetChannel(cfg, resolved.user, senderWaId, {
+            isExternal: resolved.isExternal,
+            isDirectMessage: !resolved.isExternal,
+          });
+          if (resolved.isExternal) {
+            this.engine.armChannelGuardrail(targetChannelId, `whatsapp://${senderWaId}`);
+          }
+
+          const result = await this.engine.sendMessage({
+            channelId: targetChannelId,
+            actorUserId: resolved.user.id,
+            content: text,
+            initiatorKind: resolved.isExternal ? 'webhook' : 'person',
+            targetBotId: cfg.botId,
+          });
+
+          st.eventsProcessed += 1;
+          st.lastEventAt = new Date().toISOString();
+          st.lastError = undefined;
+
+          const replyText = result.botReplies.map((r) => r.content).join('\n\n') || 'Done.';
+          const outboundPayload = buildWhatsAppReplyPayload(senderWaId, replyText, result.pendingApprovals, (ap) =>
+            this.mintCardBinding(bridgeId, ap.requestId, ap.inputHash),
+          );
+
+          if (botToken && cfg.appId && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
+            try {
+              await this.postWhatsAppMessage(cfg.appId, botToken, outboundPayload);
+            } catch (err) {
+              st.lastError = err instanceof Error ? err.message : String(err);
+            }
+          }
+
+          const sanitizedApprovals = result.pendingApprovals.map((ap) => ({ ...ap, actionToken: '' }));
+          results.push({
+            type: 'message',
+            channelId: targetChannelId,
+            reply: replyText,
+            replyText,
+            outboundPayload,
+            approvals: sanitizedApprovals,
+            pendingApprovals: sanitizedApprovals,
+          });
+        }
+      }
+    }
+
+    if (results.length === 0) {
+      return { status: 200, body: { ok: true, ignored: ignoredReason ?? 'no_messages' } };
+    }
+
+    const last = results[results.length - 1]!;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        ...last,
+        results,
       },
     };
   }

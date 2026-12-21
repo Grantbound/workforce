@@ -82,15 +82,24 @@ INCLUDE_PATHS=(
   deploy/docker
 )
 
-# Include vendored @grantbound runtime package if installed in node_modules
-if [ -d "node_modules/@grantbound" ]; then
-  INCLUDE_PATHS+=(node_modules/@grantbound)
+# Include full production runtime dependencies (e.g. @grantbound/*, pg, and transitive runtime deps)
+# Exclude dev-only tooling such as playwright, typescript, vite, and esbuild from the offline runtime tarball.
+if [ -d "node_modules" ]; then
+  INCLUDE_PATHS+=(node_modules)
 fi
 
 tar -czf "$ABS_OUT_DIR/$ARCHIVE_NAME" \
   --exclude='*.map' \
   --exclude='packages/*/test' \
   --exclude='.DS_Store' \
+  --exclude='node_modules/@playwright' \
+  --exclude='node_modules/playwright*' \
+  --exclude='node_modules/typescript' \
+  --exclude='node_modules/vite' \
+  --exclude='node_modules/@vitejs' \
+  --exclude='node_modules/esbuild' \
+  --exclude='node_modules/@esbuild' \
+  --exclude='node_modules/@types' \
   "${INCLUDE_PATHS[@]}"
 
 CHECKSUM_FILES=("$ARCHIVE_NAME")

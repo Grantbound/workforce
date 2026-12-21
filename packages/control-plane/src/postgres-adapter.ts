@@ -506,6 +506,55 @@ CREATE TABLE IF NOT EXISTS ws_workspace_archives (
 );
 CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_archived ON ws_workspace_archives (org_id, archived_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_bot ON ws_workspace_archives (org_id, bot_id);
+
+CREATE TABLE IF NOT EXISTS ws_kv (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ws_push_subscriptions (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  user_agent TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_push_subs_org_user ON ws_push_subscriptions (org_id, user_id);
+
+CREATE TABLE IF NOT EXISTS ws_state_snapshots (
+  org_id TEXT PRIMARY KEY,
+  snapshot_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- @grantbound/core durable tables for multi-replica policy/receipt/confirmation synchronization
+CREATE TABLE IF NOT EXISTS gb_grants (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL DEFAULT 'default',
+  payload_json JSONB NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS gb_receipts (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL DEFAULT 'default',
+  capability TEXT NOT NULL,
+  payload_json JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS gb_confirmations (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL DEFAULT 'default',
+  payload_json JSONB NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;
 
 export interface PgPoolLike {
@@ -516,14 +565,18 @@ export interface PgPoolLike {
 /**
  * Production PostgreSQL 16 + pgvector Workforce Store adapter.
  * Connects via `pg.Pool` when `DATABASE_URL` is configured, applies both core and extended
- * schemas, supports durable AG-UI `ws_run_events` replay and `ws_run_checkpoints`, and ALWAYS
- * fails closed (`POSTGRES_CONNECTION_FAILED`) rather than silently falling back to SQLite.
+ * schemas (including `@grantbound/core` tables), supports durable AG-UI `ws_run_events` replay,
+ * KV/push subscriptions, multi-replica state snapshots, `FOR UPDATE SKIP LOCKED` routine claims,
+ * and `LISTEN/NOTIFY` realtime fan-out. ALWAYS fails closed (`POSTGRES_CONNECTION_FAILED`).
  */
 export class PostgresWorkforceStore {
   private readonly pool: PgPoolLike;
+  private readonly databaseUrl?: string;
+  private notifyClient?: { end: () => Promise<void> };
 
-  constructor(pool: PgPoolLike) {
+  constructor(pool: PgPoolLike, databaseUrl?: string) {
     this.pool = pool;
+    this.databaseUrl = databaseUrl;
   }
 
   static async connect(
@@ -545,7 +598,7 @@ export class PostgresWorkforceStore {
         connectionTimeoutMillis: options?.connectionTimeoutMillis ?? 5000,
         ...(options?.ssl !== undefined ? { ssl: options.ssl } : {}),
       });
-      const store = new PostgresWorkforceStore(pool);
+      const store = new PostgresWorkforceStore(pool, databaseUrl);
       await store.healthCheck();
       return store;
     } catch (err) {
@@ -566,6 +619,147 @@ export class PostgresWorkforceStore {
   async migrate(): Promise<void> {
     await this.pool.query(WORKFORCE_POSTGRES_SCHEMA);
     await this.pool.query(WORKFORCE_POSTGRES_EXTENDED_SCHEMA);
+  }
+
+  async getKv(key: string): Promise<string | undefined> {
+    const res = await this.pool.query<{ value: string }>('SELECT value FROM ws_kv WHERE key = $1', [key]);
+    return res.rows[0]?.value;
+  }
+
+  async setKv(key: string, value: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO ws_kv (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [key, value],
+    );
+  }
+
+  async saveOrgStateSnapshot(orgId: string, snapshot: Record<string, unknown>): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO ws_state_snapshots (org_id, snapshot_json, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (org_id) DO UPDATE SET snapshot_json = EXCLUDED.snapshot_json, updated_at = NOW()`,
+      [orgId, JSON.stringify(snapshot)],
+    );
+  }
+
+  async loadOrgStateSnapshot(orgId: string): Promise<Record<string, unknown> | undefined> {
+    const res = await this.pool.query<{ snapshot_json: Record<string, unknown> }>(
+      'SELECT snapshot_json FROM ws_state_snapshots WHERE org_id = $1',
+      [orgId],
+    );
+    return res.rows[0]?.snapshot_json;
+  }
+
+  async enqueueRoutineWorkItem(item: {
+    id: string;
+    orgId: string;
+    kind: string;
+    payload: Record<string, unknown>;
+    runAfterIso?: string;
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO ws_work_items (id, org_id, kind, payload, status, available_at)
+       VALUES ($1, $2, $3, $4::jsonb, 'queued', COALESCE($5::timestamptz, NOW()))
+       ON CONFLICT (id) DO NOTHING`,
+      [item.id, item.orgId, item.kind, JSON.stringify(item.payload), item.runAfterIso ?? null],
+    );
+  }
+
+  async claimNextRoutineWorkItem(_workerId?: string, leaseSeconds = 120): Promise<ClaimedWorkItem | null> {
+    const client: PgSqlClient = {
+      query: <T = Record<string, unknown>>(text: string, values?: unknown[]) => this.pool.query<T>(text, values),
+    };
+    return claimNextWorkItem(client, leaseSeconds);
+  }
+
+  async completeRoutineWorkItem(workItemId: string, status: 'done' | 'failed'): Promise<void> {
+    await this.pool.query('UPDATE ws_work_items SET status = $2 WHERE id = $1', [workItemId, status]);
+  }
+
+  async savePushSubscription(sub: {
+    id: string;
+    orgId: string;
+    userId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent?: string;
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO ws_push_subscriptions (id, org_id, user_id, endpoint, p256dh, auth, user_agent)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (endpoint) DO UPDATE SET
+         org_id = EXCLUDED.org_id,
+         user_id = EXCLUDED.user_id,
+         p256dh = EXCLUDED.p256dh,
+         auth = EXCLUDED.auth,
+         user_agent = EXCLUDED.user_agent`,
+      [sub.id, sub.orgId, sub.userId, sub.endpoint, sub.p256dh, sub.auth, sub.userAgent ?? null],
+    );
+  }
+
+  async listPushSubscriptions(orgId: string, userIds?: string[]): Promise<Array<{
+    id: string;
+    orgId: string;
+    userId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent?: string;
+    createdAt: string;
+  }>> {
+    const res =
+      userIds && userIds.length > 0
+        ? await this.pool.query<Record<string, unknown>>(
+            'SELECT * FROM ws_push_subscriptions WHERE org_id = $1 AND user_id = ANY($2::text[])',
+            [orgId, userIds],
+          )
+        : await this.pool.query<Record<string, unknown>>(
+            'SELECT * FROM ws_push_subscriptions WHERE org_id = $1',
+            [orgId],
+          );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      userId: String(r.user_id),
+      endpoint: String(r.endpoint),
+      p256dh: String(r.p256dh),
+      auth: String(r.auth),
+      userAgent: r.user_agent ? String(r.user_agent) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  async deletePushSubscription(endpoint: string): Promise<void> {
+    await this.pool.query('DELETE FROM ws_push_subscriptions WHERE endpoint = $1', [endpoint]);
+  }
+
+  /**
+   * Creates a live cross-replica `PostgresNotifyRealtimeBus` backed by a dedicated `pg.Client` listening on `LISTEN`.
+   */
+  async createNotifyRealtimeBus(): Promise<PostgresNotifyRealtimeBus | undefined> {
+    if (!this.databaseUrl) return undefined;
+    try {
+      const pgMod = await import('pg');
+      const ClientCtor = pgMod.Client ?? pgMod.default?.Client;
+      if (!ClientCtor) return undefined;
+      const subscriber = new ClientCtor({ connectionString: this.databaseUrl });
+      await subscriber.connect();
+      this.notifyClient = subscriber;
+      const sqlClient: PgSqlClient = {
+        query: <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
+          subscriber.query(text, values) as unknown as Promise<{ rows: T[] }>,
+        on: (event, listener) => {
+          subscriber.on(event, listener);
+        },
+      };
+      const bus = new PostgresNotifyRealtimeBus(sqlClient);
+      await bus.startListening();
+      return bus;
+    } catch {
+      return undefined;
+    }
   }
 
   async appendRunEvent(event: {
@@ -622,6 +816,10 @@ export class PostgresWorkforceStore {
   }
 
   async close(): Promise<void> {
+    if (this.notifyClient) {
+      await this.notifyClient.end().catch(() => {});
+      this.notifyClient = undefined;
+    }
     await this.pool.end();
   }
 }

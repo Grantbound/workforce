@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { orgApiPath } from '../api';
 import type { IdpMeta, User } from '../types';
 
 export interface AuthViewProps {
@@ -19,7 +20,7 @@ export function AuthView(props: AuthViewProps) {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/v1/orgs/default/auth/login', {
+      const res = await fetch(orgApiPath('/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim(), password }),
@@ -112,35 +113,28 @@ export function AuthView(props: AuthViewProps) {
               Single Sign-On (SSO)
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {idpProviders.map((idp) =>
-                idp.protocol === 'oidc' ? (
+              {idpProviders.map((idp) => {
+                const isSaml = idp.protocol === 'saml2' || idp.protocol === 'saml';
+                const href = isSaml
+                  ? orgApiPath(`/auth/saml/${encodeURIComponent(idp.id)}/login`)
+                  : orgApiPath(`/auth/oidc/${encodeURIComponent(idp.id)}/start`);
+                return (
                   <a
                     key={idp.id}
-                    href={`/api/v1/orgs/default/auth/oidc/${encodeURIComponent(idp.id)}/start`}
+                    href={href}
                     className="btn btn-secondary"
                     style={{ width: '100%', justifyContent: 'space-between', fontSize: 12 }}
                   >
                     <span>
                       Continue with <strong>{idp.name}</strong>
                     </span>
-                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>({idp.emailDomains.join(', ')})</span>
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {isSaml ? 'SAML 2.0' : 'OIDC'}
+                      {idp.emailDomains.length > 0 ? ` · ${idp.emailDomains.join(', ')}` : ''}
+                    </span>
                   </a>
-                ) : (
-                  <div
-                    key={idp.id}
-                    style={{
-                      fontSize: 12,
-                      padding: '6px 10px',
-                      borderRadius: 7,
-                      background: '#eff6ff',
-                      border: '1px solid #bfdbfe',
-                      color: '#1e40af',
-                    }}
-                  >
-                    <strong>{idp.name}</strong> ({idp.emailDomains.join(', ')})
-                  </div>
-                ),
-              )}
+                );
+              })}
             </div>
           </div>
         )}

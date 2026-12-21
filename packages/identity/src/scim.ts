@@ -20,6 +20,11 @@ export interface ScimUserResource {
   externalId?: string;
   userName: string;
   displayName: string;
+  name?: {
+    formatted?: string;
+    givenName?: string;
+    familyName?: string;
+  };
   active: boolean;
   groups: string[];
   createdAt?: string;
@@ -245,7 +250,11 @@ export function buildScimUserResource(user: ScimUserResource, baseUrl?: string):
     ...(user.externalId ? { externalId: user.externalId } : {}),
     userName: user.userName,
     displayName: user.displayName,
-    name: { formatted: user.displayName },
+    name: {
+      formatted: user.name?.formatted ?? user.displayName,
+      ...(user.name?.givenName ? { givenName: user.name.givenName } : {}),
+      ...(user.name?.familyName ? { familyName: user.name.familyName } : {}),
+    },
     emails: [{ value: user.userName, primary: true, type: 'work' }],
     active: user.active,
     groups: user.groups.map((g) => ({ value: g, display: g })),
@@ -303,12 +312,21 @@ export function parseScimUserPayload(
     payload.name && typeof payload.name === 'object'
       ? (payload.name as { formatted?: unknown; givenName?: unknown; familyName?: unknown })
       : undefined;
-  const composedName = [nameObj?.givenName, nameObj?.familyName]
-    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    .join(' ');
+  const givenName = typeof nameObj?.givenName === 'string' && nameObj.givenName.trim() ? nameObj.givenName.trim() : undefined;
+  const familyName = typeof nameObj?.familyName === 'string' && nameObj.familyName.trim() ? nameObj.familyName.trim() : undefined;
+  const formattedName = typeof nameObj?.formatted === 'string' && nameObj.formatted.trim() ? nameObj.formatted.trim() : undefined;
+  const composedName = [givenName, familyName].filter((v): v is string => Boolean(v)).join(' ');
   const displayName = String(
-    payload.displayName ?? nameObj?.formatted ?? (composedName || userName.split('@')[0] || userName),
+    payload.displayName ?? formattedName ?? (composedName || userName.split('@')[0] || userName),
   ).trim();
+  const structuredName =
+    givenName || familyName || formattedName
+      ? {
+          ...(formattedName ? { formatted: formattedName } : {}),
+          ...(givenName ? { givenName } : {}),
+          ...(familyName ? { familyName } : {}),
+        }
+      : undefined;
 
   const rawGroups = Array.isArray(payload.groups) ? payload.groups : [];
   const groups = rawGroups
@@ -331,6 +349,7 @@ export function parseScimUserPayload(
     ...(externalId ? { externalId } : {}),
     userName,
     displayName,
+    ...(structuredName ? { name: structuredName } : {}),
     active,
     groups: [...new Set(groups)],
   };
@@ -568,33 +587,439 @@ export function applyScimGroupPatch(group: ScimGroupResource, patch: ScimPatchRe
   return next;
 }
 
+type ScimFilterToken =
+  | { type: 'lparen' }
+  | { type: 'rparen' }
+  | { type: 'lbracket' }
+  | { type: 'rbracket' }
+  | { type: 'string'; value: string }
+  | { type: 'word'; value: string };
+
+type ScimFilterValue =
+  | { kind: 'string'; value: string }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'number'; value: number }
+  | { kind: 'null'; value: null };
+
+type ScimComparisonOp = 'eq' | 'ne' | 'co' | 'sw' | 'ew' | 'gt' | 'ge' | 'lt' | 'le';
+
+type ScimFilterAst =
+  | { kind: 'and'; left: ScimFilterAst; right: ScimFilterAst }
+  | { kind: 'or'; left: ScimFilterAst; right: ScimFilterAst }
+  | { kind: 'not'; expr: ScimFilterAst }
+  | { kind: 'present'; path: string; valueFilter?: ScimFilterAst; subPath?: string }
+  | { kind: 'compare'; path: string; valueFilter?: ScimFilterAst; subPath?: string; op: ScimComparisonOp; value: ScimFilterValue }
+  | { kind: 'valuePath'; path: string; filter: ScimFilterAst };
+
+const SCIM_COMPARISON_OPS = new Set<string>(['eq', 'ne', 'co', 'sw', 'ew', 'gt', 'ge', 'lt', 'le']);
+const SCIM_RESERVED_KEYWORDS = new Set<string>(['and', 'or', 'not', 'pr', ...SCIM_COMPARISON_OPS]);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function tokenizeScimFilter(filter: string): ScimFilterToken[] {
+  const tokens: ScimFilterToken[] = [];
+  let i = 0;
+  const len = filter.length;
+
+  while (i < len) {
+    const ch = filter[i]!;
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ type: 'lparen' });
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ type: 'rparen' });
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      tokens.push({ type: 'lbracket' });
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      tokens.push({ type: 'rbracket' });
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      let val = '';
+      let closed = false;
+      while (i < len) {
+        const c = filter[i]!;
+        if (c === '\\' && i + 1 < len) {
+          const next = filter[i + 1]!;
+          if (next === 'n') val += '\n';
+          else if (next === 'r') val += '\r';
+          else if (next === 't') val += '\t';
+          else val += next;
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          i++;
+          break;
+        }
+        val += c;
+        i++;
+      }
+      if (!closed) {
+        throw new Error(`SCIM_INVALID_FILTER: Unterminated string literal in filter "${filter}".`);
+      }
+      tokens.push({ type: 'string', value: val });
+      continue;
+    }
+
+    const start = i;
+    while (i < len && !/[\s()[\]"']/.test(filter[i]!)) {
+      i++;
+    }
+    tokens.push({ type: 'word', value: filter.slice(start, i) });
+  }
+
+  return tokens;
+}
+
+function parseScimFilterAst(filter: string): ScimFilterAst {
+  const tokens = tokenizeScimFilter(filter);
+  let pos = 0;
+
+  const peek = (): ScimFilterToken | undefined => tokens[pos];
+  const consume = (): ScimFilterToken | undefined => tokens[pos++];
+
+  const isKeyword = (tok: ScimFilterToken | undefined, kw: string): boolean =>
+    tok?.type === 'word' && tok.value.toLowerCase() === kw;
+
+  function parseOr(): ScimFilterAst {
+    let left = parseAnd();
+    while (isKeyword(peek(), 'or')) {
+      consume();
+      const right = parseAnd();
+      left = { kind: 'or', left, right };
+    }
+    return left;
+  }
+
+  function parseAnd(): ScimFilterAst {
+    let left = parseNot();
+    while (isKeyword(peek(), 'and')) {
+      consume();
+      const right = parseNot();
+      left = { kind: 'and', left, right };
+    }
+    return left;
+  }
+
+  function parseNot(): ScimFilterAst {
+    if (isKeyword(peek(), 'not')) {
+      consume();
+      return { kind: 'not', expr: parseNot() };
+    }
+    return parsePrimary();
+  }
+
+  function parseValue(): ScimFilterValue {
+    const tok = consume();
+    if (!tok) {
+      throw new Error(`SCIM_INVALID_FILTER: Missing comparison value in filter "${filter}".`);
+    }
+    if (tok.type === 'string') {
+      return { kind: 'string', value: tok.value };
+    }
+    if (tok.type === 'word') {
+      const lower = tok.value.toLowerCase();
+      if (lower === 'true') return { kind: 'boolean', value: true };
+      if (lower === 'false') return { kind: 'boolean', value: false };
+      if (lower === 'null') return { kind: 'null', value: null };
+      if (/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(tok.value)) {
+        return { kind: 'number', value: Number(tok.value) };
+      }
+    }
+    throw new Error(`SCIM_INVALID_FILTER: Invalid comparison value in filter "${filter}".`);
+  }
+
+  function parsePrimary(): ScimFilterAst {
+    const tok = peek();
+    if (!tok) {
+      throw new Error(`SCIM_INVALID_FILTER: Unexpected end of filter "${filter}".`);
+    }
+    if (tok.type === 'lparen') {
+      consume();
+      const inner = parseOr();
+      const close = consume();
+      if (close?.type !== 'rparen') {
+        throw new Error(`SCIM_INVALID_FILTER: Missing closing parenthesis in filter "${filter}".`);
+      }
+      return inner;
+    }
+
+    if (tok.type !== 'word') {
+      throw new Error(`SCIM_INVALID_FILTER: Expected attribute path in filter "${filter}".`);
+    }
+    const pathTok = consume() as { type: 'word'; value: string };
+    const path = pathTok.value;
+    if (SCIM_RESERVED_KEYWORDS.has(path.toLowerCase()) || !/^[A-Za-z_$][A-Za-z0-9_.:$-]*$/.test(path)) {
+      throw new Error(`SCIM_INVALID_FILTER: Invalid attribute path "${path}" in filter "${filter}".`);
+    }
+
+    // Optional RFC 7644 valuePath bracket expression: attr[subFilter] or attr[subFilter].subAttr op val
+    let valueFilter: ScimFilterAst | undefined;
+    let subPath: string | undefined;
+    if (peek()?.type === 'lbracket') {
+      consume();
+      valueFilter = parseOr();
+      const closeBracket = consume();
+      if (closeBracket?.type !== 'rbracket') {
+        throw new Error(`SCIM_INVALID_FILTER: Missing closing bracket in filter "${filter}".`);
+      }
+      const afterBracket = peek();
+      if (afterBracket?.type === 'word' && afterBracket.value.startsWith('.')) {
+        consume();
+        subPath = afterBracket.value.slice(1);
+        if (!subPath || !/^[A-Za-z_$][A-Za-z0-9_.-]*$/.test(subPath)) {
+          throw new Error(`SCIM_INVALID_FILTER: Invalid sub-attribute path "${afterBracket.value}" in filter "${filter}".`);
+        }
+      } else {
+        // Standalone valuePath filter (e.g., emails[type eq "work" and value co "@acme"])
+        const maybeOp = peek();
+        const isOuterOp =
+          maybeOp?.type === 'word' &&
+          (maybeOp.value.toLowerCase() === 'pr' || SCIM_COMPARISON_OPS.has(maybeOp.value.toLowerCase()));
+        if (!isOuterOp) {
+          return { kind: 'valuePath', path, filter: valueFilter };
+        }
+      }
+    }
+
+    const opTok = consume();
+    if (!opTok || opTok.type !== 'word') {
+      throw new Error(`SCIM_INVALID_FILTER: Missing comparison operator after "${path}" in filter "${filter}".`);
+    }
+    const opLower = opTok.value.toLowerCase();
+    if (opLower === 'pr') {
+      return { kind: 'present', path, ...(valueFilter ? { valueFilter } : {}), ...(subPath ? { subPath } : {}) };
+    }
+    if (!SCIM_COMPARISON_OPS.has(opLower)) {
+      throw new Error(`SCIM_INVALID_FILTER: Unsupported SCIM operator "${opTok.value}" in filter "${filter}".`);
+    }
+
+    const value = parseValue();
+    return {
+      kind: 'compare',
+      path,
+      ...(valueFilter ? { valueFilter } : {}),
+      ...(subPath ? { subPath } : {}),
+      op: opLower as ScimComparisonOp,
+      value,
+    };
+  }
+
+  const ast = parseOr();
+  if (pos < tokens.length) {
+    throw new Error(`SCIM_INVALID_FILTER: Unexpected trailing tokens in filter "${filter}".`);
+  }
+  return ast;
+}
+
+function getPropertyCaseInsensitive(obj: Record<string, unknown>, seg: string): { found: boolean; value: unknown } {
+  if (Object.prototype.hasOwnProperty.call(obj, seg)) {
+    return { found: true, value: obj[seg] };
+  }
+  const lower = seg.toLowerCase();
+  for (const key of Object.keys(obj)) {
+    if (key.toLowerCase() === lower) {
+      return { found: true, value: obj[key] };
+    }
+  }
+  return { found: false, value: undefined };
+}
+
+function resolveAttrPath(root: unknown, rawPath: string): unknown[] {
+  let effectivePath = rawPath;
+  // Handle optional SCIM schema URN prefix (e.g. urn:ietf:params:scim:schemas:core:2.0:User:userName)
+  if (effectivePath.toLowerCase().startsWith('urn:')) {
+    const lastColon = effectivePath.lastIndexOf(':');
+    if (lastColon !== -1 && root && typeof root === 'object' && !Array.isArray(root)) {
+      const fullLookup = getPropertyCaseInsensitive(root as Record<string, unknown>, effectivePath);
+      if (fullLookup.found) {
+        return Array.isArray(fullLookup.value) ? [...fullLookup.value] : [fullLookup.value];
+      }
+      effectivePath = effectivePath.slice(lastColon + 1);
+    }
+  }
+
+  const segments = effectivePath.split('.').filter(Boolean);
+  let current: unknown[] = [root];
+
+  for (const seg of segments) {
+    const next: unknown[] = [];
+    for (const item of current) {
+      if (item === null || item === undefined) continue;
+      if (Array.isArray(item)) {
+        for (const el of item) {
+          if (el && typeof el === 'object' && !Array.isArray(el)) {
+            const prop = getPropertyCaseInsensitive(el as Record<string, unknown>, seg);
+            if (prop.found && prop.value !== undefined) {
+              if (Array.isArray(prop.value)) next.push(...prop.value);
+              else next.push(prop.value);
+            }
+          }
+        }
+      } else if (typeof item === 'object') {
+        const prop = getPropertyCaseInsensitive(item as Record<string, unknown>, seg);
+        if (prop.found && prop.value !== undefined) {
+          if (Array.isArray(prop.value)) next.push(...prop.value);
+          else next.push(prop.value);
+        }
+      }
+    }
+    current = next;
+    if (current.length === 0) break;
+  }
+
+  return current;
+}
+
+function equalsScimValue(actual: unknown, expected: ScimFilterValue): boolean {
+  if (expected.kind === 'null') {
+    return actual === null || actual === undefined;
+  }
+  if (actual === null || actual === undefined) return false;
+  if (expected.kind === 'boolean') {
+    return typeof actual === 'boolean' && actual === expected.value;
+  }
+  if (expected.kind === 'number') {
+    if (typeof actual === 'number') return actual === expected.value;
+    if (typeof actual === 'string' && actual.trim() !== '') {
+      const parsed = Number(actual);
+      return Number.isFinite(parsed) && parsed === expected.value;
+    }
+    return false;
+  }
+  // string comparison (RFC 7644 default: case-insensitive)
+  if (typeof actual === 'boolean') {
+    return String(actual) === expected.value.toLowerCase();
+  }
+  if (typeof actual === 'object') return false;
+  return String(actual).toLowerCase() === expected.value.toLowerCase();
+}
+
+function compareOrderedScimValue(
+  actual: unknown,
+  expected: ScimFilterValue,
+  op: 'gt' | 'ge' | 'lt' | 'le',
+): boolean {
+  if (actual === null || actual === undefined || typeof actual === 'boolean' || typeof actual === 'object') {
+    return false;
+  }
+  if (expected.kind === 'boolean' || expected.kind === 'null') {
+    return false;
+  }
+
+  const cmp = (diff: number): boolean => {
+    if (op === 'gt') return diff > 0;
+    if (op === 'ge') return diff >= 0;
+    if (op === 'lt') return diff < 0;
+    return diff <= 0;
+  };
+
+  if (expected.kind === 'number') {
+    const num = typeof actual === 'number' ? actual : typeof actual === 'string' && actual.trim() !== '' ? Number(actual) : NaN;
+    if (!Number.isFinite(num)) return false;
+    return cmp(num - expected.value);
+  }
+
+  // expected.kind === 'string'
+  const actualStr = String(actual);
+  const expStr = expected.value;
+  if (ISO_DATE_RE.test(actualStr) && ISO_DATE_RE.test(expStr)) {
+    const aMs = Date.parse(actualStr);
+    const bMs = Date.parse(expStr);
+    if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+      return cmp(aMs - bMs);
+    }
+  }
+  const aLower = actualStr.toLowerCase();
+  const bLower = expStr.toLowerCase();
+  return cmp(aLower < bLower ? -1 : aLower > bLower ? 1 : 0);
+}
+
+function evaluateScimFilterAst(ast: ScimFilterAst, target: unknown): boolean {
+  switch (ast.kind) {
+    case 'and':
+      return evaluateScimFilterAst(ast.left, target) && evaluateScimFilterAst(ast.right, target);
+    case 'or':
+      return evaluateScimFilterAst(ast.left, target) || evaluateScimFilterAst(ast.right, target);
+    case 'not':
+      return !evaluateScimFilterAst(ast.expr, target);
+    case 'valuePath': {
+      const elements = resolveAttrPath(target, ast.path);
+      return elements.some((el) => evaluateScimFilterAst(ast.filter, el));
+    }
+    case 'present': {
+      let values = resolveAttrPath(target, ast.path);
+      if (ast.valueFilter) {
+        values = values.filter((el) => evaluateScimFilterAst(ast.valueFilter!, el));
+      }
+      if (ast.subPath) {
+        values = values.flatMap((el) => resolveAttrPath(el, ast.subPath!));
+      }
+      return values.some((v) => v !== null && v !== undefined && (typeof v !== 'string' || v.length > 0));
+    }
+    case 'compare': {
+      let values = resolveAttrPath(target, ast.path);
+      if (ast.valueFilter) {
+        values = values.filter((el) => evaluateScimFilterAst(ast.valueFilter!, el));
+      }
+      if (ast.subPath) {
+        values = values.flatMap((el) => resolveAttrPath(el, ast.subPath!));
+      }
+      if (ast.op === 'eq') {
+        if (ast.value.kind === 'null') {
+          return values.length === 0 || values.some((v) => v === null || v === undefined);
+        }
+        return values.some((v) => equalsScimValue(v, ast.value));
+      }
+      if (ast.op === 'ne') {
+        if (ast.value.kind === 'null') {
+          return values.some((v) => v !== null && v !== undefined);
+        }
+        return values.length > 0 && values.every((v) => !equalsScimValue(v, ast.value));
+      }
+      if (ast.op === 'co' || ast.op === 'sw' || ast.op === 'ew') {
+        if (ast.value.kind !== 'string') return false;
+        const expectedLower = ast.value.value.toLowerCase();
+        return values.some((v) => {
+          if (v === null || v === undefined || typeof v === 'object' || typeof v === 'boolean') return false;
+          const actualLower = String(v).toLowerCase();
+          if (ast.op === 'co') return actualLower.includes(expectedLower);
+          if (ast.op === 'sw') return actualLower.startsWith(expectedLower);
+          return actualLower.endsWith(expectedLower);
+        });
+      }
+      // gt, ge, lt, le
+      return values.some((v) => compareOrderedScimValue(v, ast.value, ast.op as 'gt' | 'ge' | 'lt' | 'le'));
+    }
+  }
+}
+
 /**
- * Evaluates simple RFC 7644 §3.4.2.2 filter expressions (`attr eq "val"`, `co`, `sw`, boolean `eq true|false`).
+ * Evaluates RFC 7644 §3.4.2.2 SCIM 2.0 filter expressions.
+ * Supports:
+ * - Logical operators: `and`, `or`, `not`, and grouping parentheses `(...)`
+ * - Comparison operators: `eq`, `ne`, `co`, `sw`, `ew`, `pr`, `gt`, `ge`, `lt`, `le`
+ * - Nested dotted paths, multi-valued array traversal (e.g. `emails.value eq "a@b.com"`, `name.familyName sw "Smi"`),
+ *   and valuePath filters (e.g. `emails[type eq "work" and value co "@acme"]`).
  */
 export function filterScimResources<T extends object>(resources: readonly T[], filter?: string): T[] {
   if (!filter?.trim()) return [...resources];
-  const expr = filter.trim();
-  const match = expr.match(/^([A-Za-z0-9_.]+)\s+(eq|co|sw)\s+(?:"([^"]*)"|'([^']*)'|(true|false))$/i);
-  if (!match) {
-    throw new Error(`SCIM_INVALID_FILTER: Unsupported SCIM filter expression "${filter}".`);
-  }
-  const attr = match[1]!.toLowerCase();
-  const operator = match[2]!.toLowerCase();
-  const rawVal = match[3] ?? match[4] ?? match[5] ?? '';
-
-  return resources.filter((item) => {
-    const rec = item as Record<string, unknown>;
-    const key = Object.keys(rec).find((k) => k.toLowerCase() === attr);
-    if (!key) return false;
-    const actual = rec[key];
-    if (typeof actual === 'boolean') {
-      return operator === 'eq' && actual === (rawVal.toLowerCase() === 'true');
-    }
-    const actualStr = String(actual ?? '').toLowerCase();
-    const expectedStr = rawVal.toLowerCase();
-    if (operator === 'eq') return actualStr === expectedStr;
-    if (operator === 'co') return actualStr.includes(expectedStr);
-    if (operator === 'sw') return actualStr.startsWith(expectedStr);
-    return false;
-  });
+  const ast = parseScimFilterAst(filter.trim());
+  return resources.filter((item) => evaluateScimFilterAst(ast, item));
 }

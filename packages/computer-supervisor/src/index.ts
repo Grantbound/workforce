@@ -1,5 +1,5 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   ComputerAgentRuntime,
@@ -25,6 +25,8 @@ export interface BotComputerRecord {
   lastActivityAt: string;
   createdAt: string;
 }
+
+export type ComputerRecord = BotComputerRecord;
 
 export interface DriverPreflightResult {
   driver: SandboxDriverKind;
@@ -56,12 +58,17 @@ export interface ComputerSupervisorOptions {
   enableLiveBrowser?: boolean;
   cdpEndpoint?: string;
   containerImage?: string;
+  kataContainerId?: string;
+  appleVirtVmName?: string;
+  appleVirtHelperPath?: string;
   /** Explicitly allow or forbid `in-process-sim`. When false, throws `SIMULATED_SANDBOX_DISABLED`. */
   allowSimulated?: boolean;
   /** Allow `subprocess-jail` to run without OS-level `bwrap`/`sandbox-exec` confinement. Default: false. */
   allowUnsandboxedSubprocess?: boolean;
   /** When true, require explicit `allowSimulated`, `GRANTBOUND_ALLOW_SIMULATED=true`, or `NODE_ENV=test` for `in-process-sim`. */
   strictMode?: boolean;
+  /** Optional policy hook authorizing `forceAdmin` release of another user's control lock. */
+  authorizeForceRelease?: (actorUserId: string, record: BotComputerRecord) => boolean;
   /** Optional injectable preflight override for deterministic tests. */
   preflightOverride?: (driver: SandboxDriverKind) => DriverPreflightResult;
 }
@@ -191,6 +198,29 @@ export function deriveComputerToken(masterKey: string, orgId: string, botId: str
     .digest('hex');
 }
 
+function buildComputerId(orgId: string, botId: string, scopeKey: string): string {
+  const digest = createHash('sha256')
+    .update(`${orgId}\0${botId}\0${scopeKey}`)
+    .digest('hex')
+    .slice(0, 8);
+  return `vm_${orgId}_${botId}_${scopeKey}_${digest}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function driverToExecutionMode(driver: SandboxDriverKind): ComputerExecutionMode {
+  switch (driver) {
+    case 'gvisor-docker':
+      return 'gvisor-docker';
+    case 'firecracker-kata':
+      return 'firecracker-kata';
+    case 'apple-virt-arm64':
+      return 'apple-virt-arm64';
+    case 'subprocess-jail':
+      return 'subprocess';
+    case 'in-process-sim':
+      return 'simulated';
+  }
+}
+
 /**
  * Per-Bot Isolated Computer Supervisor.
  * Supports Firecracker/Kata, gVisor, Apple Virtualization (16GB Mac mini M4), scrubbed-env OS-jailed subprocesses, and in-process sim.
@@ -207,9 +237,13 @@ export class ComputerSupervisor {
   private readonly enableLiveBrowser: boolean;
   private readonly cdpEndpoint?: string;
   private readonly containerImage?: string;
+  private readonly kataContainerId?: string;
+  private readonly appleVirtVmName?: string;
+  private readonly appleVirtHelperPath?: string;
   private readonly allowSimulated?: boolean;
   private readonly allowUnsandboxedSubprocess: boolean;
   private readonly strictMode: boolean;
+  private readonly authorizeForceRelease?: (actorUserId: string, record: BotComputerRecord) => boolean;
   private readonly preflightOverride?: (driver: SandboxDriverKind) => DriverPreflightResult;
   private readonly computers = new Map<string, { record: BotComputerRecord; runtime: ComputerAgentRuntime }>();
 
@@ -220,9 +254,13 @@ export class ComputerSupervisor {
     this.enableLiveBrowser = Boolean(options.enableLiveBrowser);
     this.cdpEndpoint = options.cdpEndpoint;
     this.containerImage = options.containerImage;
+    this.kataContainerId = options.kataContainerId;
+    this.appleVirtVmName = options.appleVirtVmName;
+    this.appleVirtHelperPath = options.appleVirtHelperPath;
     this.allowSimulated = options.allowSimulated;
     this.allowUnsandboxedSubprocess = Boolean(options.allowUnsandboxedSubprocess);
     this.strictMode = Boolean(options.strictMode);
+    this.authorizeForceRelease = options.authorizeForceRelease;
     this.preflightOverride = options.preflightOverride;
   }
 
@@ -270,20 +308,21 @@ export class ComputerSupervisor {
       throw new Error(`${code}: ${check.reason ?? `Driver "${this.driver}" is unavailable.`}`);
     }
 
-    if (this.driver === 'subprocess-jail' && !params.sandboxDir) {
-      throw new Error('SANDBOX_DRIVER_UNAVAILABLE: subprocess-jail requires a sandboxDir path.');
+    if (
+      (this.driver === 'subprocess-jail' ||
+        this.driver === 'gvisor-docker' ||
+        this.driver === 'firecracker-kata' ||
+        this.driver === 'apple-virt-arm64') &&
+      !params.sandboxDir
+    ) {
+      throw new Error(`SANDBOX_DRIVER_UNAVAILABLE: ${this.driver} requires a sandboxDir path.`);
     }
 
-    let executionMode: ComputerExecutionMode = 'simulated';
-    if (this.driver === 'gvisor-docker') {
-      executionMode = 'gvisor-docker';
-    } else if (this.driver === 'subprocess-jail') {
-      executionMode = 'subprocess';
-    }
+    const executionMode = driverToExecutionMode(this.driver);
 
     const now = new Date().toISOString();
     const record: BotComputerRecord = {
-      computerId: `vm_${params.botId}_${params.scopeKey}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
+      computerId: buildComputerId(params.orgId, params.botId, params.scopeKey),
       orgId: params.orgId,
       botId: params.botId,
       scopeKey: params.scopeKey,
@@ -301,6 +340,9 @@ export class ComputerSupervisor {
       enableLiveBrowser: this.enableLiveBrowser,
       cdpEndpoint: this.cdpEndpoint,
       containerImage: this.containerImage,
+      kataContainerId: this.kataContainerId,
+      appleVirtVmName: this.appleVirtVmName,
+      appleVirtHelperPath: this.appleVirtHelperPath,
       allowUnsandboxedSubprocess: this.allowUnsandboxedSubprocess,
     });
     this.computers.set(k, { record, runtime });
@@ -321,6 +363,15 @@ export class ComputerSupervisor {
         record.controlTakenAt = undefined;
       }
     }
+  }
+
+  private clearControlLock(record: BotComputerRecord): void {
+    record.controlledByUserId = undefined;
+    record.controlTakenAt = undefined;
+  }
+
+  private disposeRuntimeSafe(runtime: ComputerAgentRuntime): void {
+    void runtime.dispose().catch(() => undefined);
   }
 
   /**
@@ -352,11 +403,15 @@ export class ComputerSupervisor {
     if (!entry) throw new Error('COMPUTER_NOT_FOUND');
     const nowMs = options?.nowMs ?? Date.now();
     this.expireStaleControlLock(entry.record, nowMs);
-    if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId && !options?.forceAdmin) {
-      throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
+    if (entry.record.controlledByUserId && entry.record.controlledByUserId !== userId) {
+      if (!options?.forceAdmin) {
+        throw new Error(`CONTROL_LOCKED_BY:${entry.record.controlledByUserId}`);
+      }
+      if (this.authorizeForceRelease && !this.authorizeForceRelease(userId, entry.record)) {
+        throw new Error(`FORCE_RELEASE_DENIED:${userId}`);
+      }
     }
-    entry.record.controlledByUserId = undefined;
-    entry.record.controlTakenAt = undefined;
+    this.clearControlLock(entry.record);
     entry.record.lastActivityAt = new Date(nowMs).toISOString();
     return entry.record;
   }
@@ -373,14 +428,19 @@ export class ComputerSupervisor {
 
   suspend(orgId: string, botId: string, scopeKey: string): void {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
-    if (entry) entry.record.status = 'suspended';
+    if (entry) {
+      entry.record.status = 'suspended';
+      this.clearControlLock(entry.record);
+      this.disposeRuntimeSafe(entry.runtime);
+    }
   }
 
   stop(orgId: string, botId: string, scopeKey: string): void {
     const entry = this.computers.get(this.key(orgId, botId, scopeKey));
     if (entry) {
       entry.record.status = 'stopped';
-      entry.record.controlledByUserId = undefined;
+      this.clearControlLock(entry.record);
+      this.disposeRuntimeSafe(entry.runtime);
     }
   }
 
@@ -389,7 +449,8 @@ export class ComputerSupervisor {
     for (const entry of this.computers.values()) {
       if (entry.record.orgId === orgId && entry.record.botId === botId) {
         entry.record.status = 'stopped';
-        entry.record.controlledByUserId = undefined;
+        this.clearControlLock(entry.record);
+        this.disposeRuntimeSafe(entry.runtime);
         stopped.push(entry.record.computerId);
       }
     }
@@ -400,6 +461,8 @@ export class ComputerSupervisor {
     let removed = 0;
     for (const [k, entry] of [...this.computers.entries()]) {
       if (entry.record.orgId === orgId && entry.record.botId === botId) {
+        this.clearControlLock(entry.record);
+        this.disposeRuntimeSafe(entry.runtime);
         this.computers.delete(k);
         removed++;
       }
@@ -412,7 +475,8 @@ export class ComputerSupervisor {
     for (const entry of this.computers.values()) {
       if (entry.record.orgId === orgId && entry.record.scopeKey === scopeKey) {
         entry.record.status = 'stopped';
-        entry.record.controlledByUserId = undefined;
+        this.clearControlLock(entry.record);
+        this.disposeRuntimeSafe(entry.runtime);
         stopped.push(entry.record.computerId);
       }
     }
@@ -421,19 +485,24 @@ export class ComputerSupervisor {
 
   /**
    * Auto-suspends idle computers and evicts long-stopped entries to keep memory bounded.
+   * Expires stale human control locks (>30m) first so abandoned locks never block culling.
    */
   cullIdle(maxIdleMs = 10 * 60_000, now = new Date()): string[] {
     const suspended: string[] = [];
     const nowMs = now.getTime();
     const evictStoppedMs = Math.max(maxIdleMs * 6, 60 * 60_000);
     for (const [k, entry] of [...this.computers.entries()]) {
+      this.expireStaleControlLock(entry.record, nowMs);
       const idleMs = nowMs - new Date(entry.record.lastActivityAt).getTime();
       if (entry.record.status === 'running' && !entry.record.controlledByUserId) {
         if (idleMs >= maxIdleMs) {
           entry.record.status = 'suspended';
+          this.clearControlLock(entry.record);
+          this.disposeRuntimeSafe(entry.runtime);
           suspended.push(entry.record.computerId);
         }
       } else if (entry.record.status === 'stopped' && idleMs >= evictStoppedMs) {
+        this.disposeRuntimeSafe(entry.runtime);
         this.computers.delete(k);
       }
     }

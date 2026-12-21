@@ -11,7 +11,8 @@
  * - Enforces `NotBefore`, `NotOnOrAfter`, `AudienceRestriction`, `Issuer`, `Destination`, `InResponseTo`, and `StatusCode`.
  */
 
-import { createHash, createSign, createVerify, timingSafeEqual, X509Certificate } from 'node:crypto';
+import { createHash, createSign, createVerify, randomBytes, timingSafeEqual, X509Certificate } from 'node:crypto';
+import { deflateRawSync } from 'node:zlib';
 
 export interface VerifySaml2Options {
   /** Base64-encoded SAMLResponse or raw XML string. */
@@ -32,6 +33,8 @@ export interface VerifySaml2Options {
   nowMs?: number;
   /** Explicitly allow legacy RSA-SHA1 / SHA-1 (default: false; rejected by default). */
   allowSha1?: boolean;
+  /** Skip IdP X.509 certificate validFrom/validTo date validation (default: false; enforced by default). */
+  skipCertExpiryCheck?: boolean;
 }
 
 export interface SamlVerifiedClaims {
@@ -42,6 +45,7 @@ export interface SamlVerifiedClaims {
   groups: string[];
   issuer: string;
   assertionId: string;
+  inResponseTo?: string;
   sessionIndex?: string;
   notBefore?: string;
   notOnOrAfter?: string;
@@ -50,6 +54,58 @@ export interface SamlVerifiedClaims {
   signedElement: 'Response' | 'Assertion';
   signatureAlgorithm: string;
   digestAlgorithm: string;
+}
+
+export interface BuildSamlAuthnRequestOptions {
+  /** Service Provider Entity ID placed inside `<saml:Issuer>`. */
+  issuer: string;
+  /** Identity Provider Single Sign-On URL (`Destination` and base of HTTP-Redirect URL). */
+  ssoUrl: string;
+  /** Service Provider Assertion Consumer Service URL (`AssertionConsumerServiceURL`). */
+  acsUrl: string;
+  /** Optional deterministic request ID (must be a valid XML xs:ID; defaults to a random `_<hex>` ID). */
+  requestId?: string;
+  /** Optional ISO-8601 IssueInstant timestamp (defaults to current time). */
+  issueInstant?: string;
+  /** Optional ProtocolBinding URI (defaults to HTTP-POST binding). */
+  protocolBinding?: string;
+  /** Optional NameIDPolicy Format URI (defaults to emailAddress format). */
+  nameIdFormat?: string;
+  /** Optional opaque RelayState value appended to the HTTP-Redirect URL. */
+  relayState?: string;
+  /** Optional ForceAuthn flag on AuthnRequest. */
+  forceAuthn?: boolean;
+}
+
+export interface SamlAuthnRequestResult {
+  requestId: string;
+  issueInstant: string;
+  xml: string;
+  /** Base64-encoded UTF-8 XML payload for HTTP-POST binding. */
+  samlRequestBase64: string;
+  /** Raw DEFLATE + Base64 encoded SAMLRequest value used in HTTP-Redirect binding. */
+  samlRequestDeflateBase64: string;
+  /** Full HTTP-Redirect URL containing `SAMLRequest` and optional `RelayState`. */
+  redirectUrl: string;
+  ssoUrl: string;
+  relayState?: string;
+}
+
+export interface BuildSamlSpMetadataOptions {
+  /** Service Provider Entity ID (`entityID` attribute). */
+  entityId: string;
+  /** Assertion Consumer Service (ACS) endpoint URL for HTTP-POST binding. */
+  acsUrl: string;
+  /** Optional NameIDFormat URI (defaults to emailAddress). */
+  nameIdFormat?: string;
+  /** Whether assertions must be signed (default: true). */
+  wantAssertionsSigned?: boolean;
+  /** Whether AuthnRequests are signed (default: false). */
+  authnRequestsSigned?: boolean;
+  /** Optional SP X.509 signing certificate PEM to embed in `<md:KeyDescriptor use="signing">`. */
+  signingCertificatePem?: string;
+  /** Optional ISO-8601 `validUntil` timestamp on `<md:EntityDescriptor>`. */
+  validUntil?: string;
 }
 
 interface XmlAttribute {
@@ -707,6 +763,18 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
     );
   }
 
+  const nowMs = options.nowMs ?? Date.now();
+  if (!options.skipCertExpiryCheck) {
+    const certValidFromMs = Date.parse(cert.validFrom);
+    const certValidToMs = Date.parse(cert.validTo);
+    if (Number.isFinite(certValidFromMs) && nowMs < certValidFromMs) {
+      throw new Error(`SAML_IDP_CERT_NOT_YET_VALID: IdP X.509 certificate is not valid before ${cert.validFrom}.`);
+    }
+    if (Number.isFinite(certValidToMs) && nowMs > certValidToMs) {
+      throw new Error(`SAML_IDP_CERT_EXPIRED: IdP X.509 certificate expired at ${cert.validTo}.`);
+    }
+  }
+
   const rawInput = options.samlResponse.trim();
   if (!rawInput) {
     throw new Error('SAML_EMPTY_RESPONSE: SAML response payload is empty.');
@@ -722,8 +790,8 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
 
   let responseEl: XmlElementNode | undefined;
   let assertionEl: XmlElementNode | undefined;
-  let signatureEl: XmlElementNode | undefined;
-  let signedElement: 'Response' | 'Assertion';
+  let responseSig: XmlElementNode | undefined;
+  let assertionSig: XmlElementNode | undefined;
 
   if (rootEl.localName === 'Response') {
     responseEl = rootEl;
@@ -747,46 +815,67 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
     }
     assertionEl = assertions[0]!;
 
-    const responseSig = firstDirectChild(responseEl, 'Signature');
-    const assertionSig = firstDirectChild(assertionEl, 'Signature');
+    responseSig = firstDirectChild(responseEl, 'Signature');
+    assertionSig = firstDirectChild(assertionEl, 'Signature');
 
-    if (assertionSig) {
-      signatureEl = assertionSig;
-      signedElement = 'Assertion';
-    } else if (responseSig) {
-      signatureEl = responseSig;
-      signedElement = 'Response';
-    } else {
+    if (!assertionSig && !responseSig) {
       throw new Error('SAML_SIGNATURE_MISSING: No ds:Signature found on SAML Response or Assertion.');
     }
   } else if (rootEl.localName === 'Assertion') {
     assertionEl = rootEl;
-    signatureEl = firstDirectChild(assertionEl, 'Signature');
-    if (!signatureEl) {
+    assertionSig = firstDirectChild(assertionEl, 'Signature');
+    if (!assertionSig) {
       throw new Error('SAML_SIGNATURE_MISSING: No ds:Signature found on SAML Assertion.');
     }
-    signedElement = 'Assertion';
   } else {
     throw new Error(`SAML_UNEXPECTED_ROOT: Expected SAML Response or Assertion, got <${rootEl.tagName}>.`);
   }
 
-  const sigResult = verifyXmlSignatureElement({
-    signatureEl,
-    rootEl,
-    idIndex,
-    publicKey: cert.publicKey,
-    allowSha1,
-  });
+  // Verify ALL present signatures (both Response and Assertion when both exist; never silently skip responseSig)
+  let responseSigResult:
+    | { referencedEl: XmlElementNode; signatureAlgorithm: string; digestAlgorithm: string }
+    | undefined;
+  let assertionSigResult:
+    | { referencedEl: XmlElementNode; signatureAlgorithm: string; digestAlgorithm: string }
+    | undefined;
 
-  // XSW enforcement: the consumed Assertion MUST be covered by the verified Reference!
-  const assertionCovered =
-    sigResult.referencedEl === assertionEl ||
-    (responseEl !== undefined && sigResult.referencedEl === responseEl && assertionEl.parent === responseEl);
-  if (!assertionCovered) {
-    throw new Error(
-      'SAML_XSW_DETECTED: Cryptographic signature does not cover the Assertion being consumed.',
-    );
+  if (responseSig) {
+    responseSigResult = verifyXmlSignatureElement({
+      signatureEl: responseSig,
+      rootEl,
+      idIndex,
+      publicKey: cert.publicKey,
+      allowSha1,
+    });
+    const respCoversAssertion =
+      responseSigResult.referencedEl === assertionEl ||
+      (responseEl !== undefined &&
+        responseSigResult.referencedEl === responseEl &&
+        assertionEl.parent === responseEl);
+    if (!respCoversAssertion) {
+      throw new Error(
+        'SAML_XSW_DETECTED: Response cryptographic signature does not cover the Assertion being consumed.',
+      );
+    }
   }
+
+  if (assertionSig) {
+    assertionSigResult = verifyXmlSignatureElement({
+      signatureEl: assertionSig,
+      rootEl,
+      idIndex,
+      publicKey: cert.publicKey,
+      allowSha1,
+    });
+    if (assertionSigResult.referencedEl !== assertionEl) {
+      throw new Error(
+        'SAML_XSW_DETECTED: Assertion cryptographic signature does not cover the Assertion being consumed.',
+      );
+    }
+  }
+
+  const sigResult = assertionSigResult ?? responseSigResult!;
+  const signedElement: 'Response' | 'Assertion' = assertionSigResult ? 'Assertion' : 'Response';
 
   // Destination & InResponseTo checks
   if (options.expectedDestination && responseEl) {
@@ -800,13 +889,29 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
   const subjectConfEl = subjectEl ? firstDirectChild(subjectEl, 'SubjectConfirmation') : undefined;
   const subjectConfDataEl = subjectConfEl ? firstDirectChild(subjectConfEl, 'SubjectConfirmationData') : undefined;
 
+  const respIrt = responseEl ? getAttr(responseEl, 'InResponseTo') : undefined;
+  const subjIrt = subjectConfDataEl ? getAttr(subjectConfDataEl, 'InResponseTo') : undefined;
+  if (respIrt && subjIrt && respIrt !== subjIrt) {
+    throw new Error(
+      `SAML_IN_RESPONSE_TO_MISMATCH: Response/@InResponseTo ("${respIrt}") disagrees with SubjectConfirmationData/@InResponseTo ("${subjIrt}").`,
+    );
+  }
   if (options.expectedInResponseTo) {
-    const respIrt = responseEl ? getAttr(responseEl, 'InResponseTo') : undefined;
-    const subjIrt = subjectConfDataEl ? getAttr(subjectConfDataEl, 'InResponseTo') : undefined;
-    if (respIrt !== options.expectedInResponseTo && subjIrt !== options.expectedInResponseTo) {
-      throw new Error('SAML_IN_RESPONSE_TO_MISMATCH: InResponseTo does not match expected request ID.');
+    if (!respIrt && !subjIrt) {
+      throw new Error('SAML_IN_RESPONSE_TO_MISMATCH: InResponseTo attribute is missing.');
+    }
+    if (respIrt && respIrt !== options.expectedInResponseTo) {
+      throw new Error(
+        `SAML_IN_RESPONSE_TO_MISMATCH: Response/@InResponseTo ("${respIrt}") does not match expected request ID "${options.expectedInResponseTo}".`,
+      );
+    }
+    if (subjIrt && subjIrt !== options.expectedInResponseTo) {
+      throw new Error(
+        `SAML_IN_RESPONSE_TO_MISMATCH: SubjectConfirmationData/@InResponseTo ("${subjIrt}") does not match expected request ID "${options.expectedInResponseTo}".`,
+      );
     }
   }
+  const inResponseTo = subjIrt ?? respIrt;
 
   // Issuer check
   const assertionIssuerEl = firstDirectChild(assertionEl, 'Issuer');
@@ -825,7 +930,6 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
   }
 
   // Conditions (NotBefore, NotOnOrAfter, AudienceRestriction)
-  const nowMs = options.nowMs ?? Date.now();
   const skewMs = (options.clockSkewSec ?? 60) * 1000;
 
   const conditionsEl = firstDirectChild(assertionEl, 'Conditions');
@@ -939,7 +1043,7 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
 
   const authnStmtEl = firstDirectChild(assertionEl, 'AuthnStatement');
   const sessionIndex = authnStmtEl ? getAttr(authnStmtEl, 'SessionIndex') : undefined;
-  const assertionId = getAttr(assertionEl, 'ID') ?? getAttr(assertionEl, 'Id') ?? '';
+  const assertionId = getAttr(assertionEl, 'ID') ?? getAttr(assertionEl, 'Id') ?? getAttr(assertionEl, 'id') ?? '';
 
   return {
     sub: nameId,
@@ -949,6 +1053,7 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
     groups: [...new Set(groups)],
     issuer,
     assertionId,
+    ...(inResponseTo ? { inResponseTo } : {}),
     sessionIndex,
     notBefore: notBeforeStr,
     notOnOrAfter: notOnOrAfterStr,
@@ -958,6 +1063,93 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
     signatureAlgorithm: sigResult.signatureAlgorithm,
     digestAlgorithm: sigResult.digestAlgorithm,
   };
+}
+
+/**
+ * Generates a SAML 2.0 `<samlp:AuthnRequest>` together with both:
+ * - HTTP-Redirect binding URL (raw DEFLATE RFC 1951 + Base64 `SAMLRequest` + optional `RelayState`)
+ * - HTTP-POST binding Base64 XML payload (`samlRequestBase64`)
+ */
+export function buildSamlAuthnRequest(options: BuildSamlAuthnRequestOptions): SamlAuthnRequestResult {
+  const issuer = options.issuer.trim();
+  const ssoUrl = options.ssoUrl.trim();
+  const acsUrl = options.acsUrl.trim();
+  if (!issuer) throw new Error('SAML_AUTHN_REQUEST_INVALID: issuer is required.');
+  if (!ssoUrl) throw new Error('SAML_AUTHN_REQUEST_INVALID: ssoUrl is required.');
+  if (!acsUrl) throw new Error('SAML_AUTHN_REQUEST_INVALID: acsUrl is required.');
+
+  const requestId = options.requestId?.trim() || `_${randomBytes(16).toString('hex')}`;
+  const issueInstant = options.issueInstant ?? new Date().toISOString();
+  const protocolBinding = options.protocolBinding ?? 'urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST';
+  const nameIdFormat = options.nameIdFormat ?? 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress';
+  const forceAuthnAttr = options.forceAuthn ? ' ForceAuthn="true"' : '';
+
+  const xml =
+    `<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ` +
+    `xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ` +
+    `ID="${escapeC14nAttr(requestId)}" ` +
+    `Version="2.0" ` +
+    `IssueInstant="${escapeC14nAttr(issueInstant)}" ` +
+    `Destination="${escapeC14nAttr(ssoUrl)}" ` +
+    `ProtocolBinding="${escapeC14nAttr(protocolBinding)}" ` +
+    `AssertionConsumerServiceURL="${escapeC14nAttr(acsUrl)}"${forceAuthnAttr}>` +
+    `<saml:Issuer>${escapeC14nText(issuer)}</saml:Issuer>` +
+    `<samlp:NameIDPolicy Format="${escapeC14nAttr(nameIdFormat)}" AllowCreate="true"/>` +
+    `</samlp:AuthnRequest>`;
+
+  const samlRequestBase64 = Buffer.from(xml, 'utf8').toString('base64');
+  const samlRequestDeflateBase64 = deflateRawSync(Buffer.from(xml, 'utf8')).toString('base64');
+
+  const url = new URL(ssoUrl);
+  url.searchParams.set('SAMLRequest', samlRequestDeflateBase64);
+  if (options.relayState !== undefined && options.relayState !== '') {
+    url.searchParams.set('RelayState', options.relayState);
+  }
+
+  return {
+    requestId,
+    issueInstant,
+    xml,
+    samlRequestBase64,
+    samlRequestDeflateBase64,
+    redirectUrl: url.toString(),
+    ssoUrl,
+    ...(options.relayState !== undefined && options.relayState !== '' ? { relayState: options.relayState } : {}),
+  };
+}
+
+/**
+ * Generates SAML 2.0 Service Provider Metadata XML (`<md:EntityDescriptor>` / `<md:SPSSODescriptor>`)
+ * declaring HTTP-POST `AssertionConsumerService` and `NameIDFormat`.
+ */
+export function buildSamlSpMetadata(options: BuildSamlSpMetadataOptions): string {
+  const entityId = options.entityId.trim();
+  const acsUrl = options.acsUrl.trim();
+  if (!entityId) throw new Error('SAML_SP_METADATA_INVALID: entityId is required.');
+  if (!acsUrl) throw new Error('SAML_SP_METADATA_INVALID: acsUrl is required.');
+
+  const nameIdFormat = options.nameIdFormat ?? 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress';
+  const wantAssertionsSigned = options.wantAssertionsSigned !== false;
+  const authnRequestsSigned = Boolean(options.authnRequestsSigned);
+  const validUntilAttr = options.validUntil ? ` validUntil="${escapeC14nAttr(options.validUntil)}"` : '';
+
+  const certBody = options.signingCertificatePem
+    ? options.signingCertificatePem.replace(/-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s+/g, '')
+    : '';
+  const keyDescriptorXml = certBody
+    ? `<md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>${escapeC14nText(certBody)}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>`
+    : '';
+
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="${escapeC14nAttr(entityId)}"${validUntilAttr}>` +
+    `<md:SPSSODescriptor AuthnRequestsSigned="${authnRequestsSigned ? 'true' : 'false'}" WantAssertionsSigned="${wantAssertionsSigned ? 'true' : 'false'}" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">` +
+    keyDescriptorXml +
+    `<md:NameIDFormat>${escapeC14nText(nameIdFormat)}</md:NameIDFormat>` +
+    `<md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${escapeC14nAttr(acsUrl)}" index="0" isDefault="true"/>` +
+    `</md:SPSSODescriptor>` +
+    `</md:EntityDescriptor>`
+  );
 }
 
 /**
@@ -1045,8 +1237,10 @@ export function signSaml2Xml(params: {
     keyInfoXml +
     `</ds:Signature>`;
 
-  // Inject enveloped <ds:Signature> immediately after the opening tag of targetEl (or after <Issuer> if present)
-  const openTagRe = new RegExp(`(<${targetEl.tagName.replace(':', '\\:')}\\b[^>]*\\bID=["']${params.referenceId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'][^>]*>)`);
+  // Inject enveloped <ds:Signature> immediately after the opening tag of targetEl (matching ID=, Id=, or id= case-insensitively)
+  const escapedTag = targetEl.tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedId = params.referenceId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const openTagRe = new RegExp(`(<${escapedTag}\\b[^>]*\\b[Ii][Dd]\\s*=\\s*["']${escapedId}["'][^>]*>)`);
   const match = openTagRe.exec(params.xml);
   if (!match) {
     throw new Error(`SAML_SIGN_INJECT_FAILED: Could not locate opening tag for ID "${params.referenceId}".`);

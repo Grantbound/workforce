@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,8 +13,13 @@ import {
   ComputerAgentRuntime,
   detectGvisorDocker,
   detectOsJail,
+  EgressFilterProxyServer,
   evaluateEgressUrl,
+  evaluateEgressUrlWithDns,
+  isCloudImdsHost,
+  isPrivateOrLoopbackIp,
   scrubSandboxEnv,
+  type PlaywrightRouteLike,
 } from '../src/index.js';
 
 function fakeSpawnResult(partial: Partial<SpawnSyncReturns<string>>): SpawnSyncReturns<string> {
@@ -261,6 +268,7 @@ test('enableLiveBrowser checks egress first and fails closed with LIVE_BROWSER_U
     {
       enableLiveBrowser: true,
       cdpEndpoint: 'http://127.0.0.1:19222',
+      dnsLookupImpl: async () => [{ address: '93.184.216.34' }],
       fetchImpl: (async () => {
         fetchCalled = true;
         throw new Error('ECONNREFUSED');
@@ -272,4 +280,411 @@ test('enableLiveBrowser checks egress first and fails closed with LIVE_BROWSER_U
     /LIVE_BROWSER_UNAVAILABLE/,
   );
   assert.equal(fetchCalled, true);
+});
+
+test('evaluateEgressUrl and evaluateEgressUrlWithDns block expanded IPv6 IMDS, multicast, reserved IPv4, and DNS SSRF in both modes', async () => {
+  const allowPolicy = {
+    mode: 'allowlist_only' as const,
+    allowlistHosts: ['api.example.com', 'fd00:0ec2:0:0:0:0:0:254', 'fd00:0ec2::254', 'ff02::1', '224.0.0.1', '240.0.0.1'],
+  };
+  const internalPolicy = {
+    mode: 'internal_only' as const,
+    allowlistHosts: ['svc.internal.corp', 'fd00:0ec2:0:0:0:0:0:254'],
+  };
+
+  // Expanded & leading-zero IPv6 IMDS blocked in every mode
+  assert.equal(isCloudImdsHost('fd00:0ec2::254'), true);
+  assert.equal(isCloudImdsHost('fd00:0ec2:0:0:0:0:0:254'), true);
+  assert.equal(evaluateEgressUrl('http://[fd00:0ec2::254]/latest/meta-data/', allowPolicy).reason, 'CLOUD_IMDS_BLOCKED');
+  assert.equal(evaluateEgressUrl('http://[fd00:0ec2:0:0:0:0:0:254]/latest/meta-data/', internalPolicy).reason, 'CLOUD_IMDS_BLOCKED');
+
+  // IPv6 multicast ff00::/8 and IPv4 multicast/reserved >= 224.0.0.0
+  assert.equal(isPrivateOrLoopbackIp('ff02::1'), true);
+  assert.equal(isPrivateOrLoopbackIp('224.0.0.1'), true);
+  assert.equal(isPrivateOrLoopbackIp('240.0.0.1'), true);
+  assert.equal(isPrivateOrLoopbackIp('255.255.255.255'), true);
+  assert.equal(evaluateEgressUrl('http://[ff02::1]/', allowPolicy).reason, 'PRIVATE_RFC1918_SSRF_BLOCKED');
+  assert.equal(evaluateEgressUrl('http://224.0.0.1/', allowPolicy).reason, 'PRIVATE_RFC1918_SSRF_BLOCKED');
+  assert.equal(evaluateEgressUrl('http://240.0.0.1/', allowPolicy).reason, 'PRIVATE_RFC1918_SSRF_BLOCKED');
+
+  // DNS IMDS & private-IP verification runs for BOTH allowlist_only AND internal_only
+  const imdsInAllowlist = await evaluateEgressUrlWithDns('https://api.example.com/', allowPolicy, {
+    dnsLookup: async () => [{ address: 'fd00:0ec2:0:0:0:0:0:254' }],
+  });
+  assert.equal(imdsInAllowlist.allowed, false);
+  assert.equal(imdsInAllowlist.reason, 'CLOUD_IMDS_DNS_BLOCKED');
+
+  const imdsInInternal = await evaluateEgressUrlWithDns('https://svc.internal.corp/', internalPolicy, {
+    dnsLookup: async () => [{ address: '169.254.169.254' }],
+  });
+  assert.equal(imdsInInternal.allowed, false);
+  assert.equal(imdsInInternal.reason, 'CLOUD_IMDS_DNS_BLOCKED');
+
+  const rfc1918InInternal = await evaluateEgressUrlWithDns('https://svc.internal.corp/', internalPolicy, {
+    dnsLookup: async () => [{ address: '10.0.0.12' }],
+  });
+  assert.equal(rfc1918InInternal.allowed, false);
+  assert.equal(rfc1918InInternal.reason, 'PRIVATE_RFC1918_DNS_SSRF_BLOCKED');
+
+  const okInInternal = await evaluateEgressUrlWithDns('https://svc.internal.corp/', internalPolicy, {
+    dnsLookup: async () => [{ address: '93.184.216.34' }],
+  });
+  assert.equal(okInInternal.allowed, true);
+  assert.deepEqual(okInInternal.resolvedIps, ['93.184.216.34']);
+});
+
+test('EgressFilterProxyServer binds to loopback 127.0.0.1:0 and rejects HTTP & CONNECT requests to IMDS and RFC1918 with 403', async () => {
+  const auditEvents: Array<{ method: string; targetUrl: string; allowed: boolean; reason: string }> = [];
+  const proxy = new EgressFilterProxyServer({
+    policy: {
+      mode: 'allowlist_only',
+      allowlistHosts: ['169.254.169.254', '10.0.0.5', 'api.example.com'],
+    },
+    onAudit: (ev) => {
+      auditEvents.push({
+        method: ev.method,
+        targetUrl: ev.targetUrl,
+        allowed: ev.decision.allowed,
+        reason: ev.decision.reason,
+      });
+    },
+  });
+
+  const proxyUrl = await proxy.start();
+  try {
+    assert.match(proxyUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(proxy.proxyUrl, proxyUrl);
+    const parsedProxy = new URL(proxyUrl);
+    const proxyPort = Number(parsedProxy.port);
+
+    // 1. Plain HTTP proxy request to AWS IMDS must return 403 Forbidden
+    const imdsRes = await new Promise<{ statusCode: number; body: string }>((resolveReq, rejectReq) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: proxyPort,
+          method: 'GET',
+          path: 'http://169.254.169.254/latest/meta-data/',
+          headers: { Host: '169.254.169.254' },
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (chunk) => {
+            body += String(chunk);
+          });
+          res.on('end', () => resolveReq({ statusCode: res.statusCode ?? 0, body }));
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+    assert.equal(imdsRes.statusCode, 403);
+    assert.match(imdsRes.body, /CLOUD_IMDS_BLOCKED/);
+
+    // 2. Plain HTTP proxy request to RFC1918 10.0.0.5 must return 403 Forbidden
+    const rfcRes = await new Promise<{ statusCode: number; body: string }>((resolveReq, rejectReq) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: proxyPort,
+          method: 'GET',
+          path: 'http://10.0.0.5/admin',
+          headers: { Host: '10.0.0.5' },
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (chunk) => {
+            body += String(chunk);
+          });
+          res.on('end', () => resolveReq({ statusCode: res.statusCode ?? 0, body }));
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+    assert.equal(rfcRes.statusCode, 403);
+    assert.match(rfcRes.body, /PRIVATE_RFC1918_SSRF_BLOCKED/);
+
+    // 3. HTTPS CONNECT tunnel to IMDS must return 403 Forbidden
+    const connectImds = await new Promise<string>((resolveSock, rejectSock) => {
+      const sock = netConnect({ host: '127.0.0.1', port: proxyPort }, () => {
+        sock.write('CONNECT 169.254.169.254:443 HTTP/1.1\r\nHost: 169.254.169.254:443\r\n\r\n');
+      });
+      let data = '';
+      sock.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+      });
+      sock.on('end', () => resolveSock(data));
+      sock.on('close', () => resolveSock(data));
+      sock.on('error', rejectSock);
+    });
+    assert.match(connectImds, /^HTTP\/1\.1 403 Forbidden/);
+    assert.match(connectImds, /CLOUD_IMDS_BLOCKED/);
+
+    // 4. HTTPS CONNECT tunnel to RFC1918 10.0.0.5 must return 403 Forbidden
+    const connectRfc = await new Promise<string>((resolveSock, rejectSock) => {
+      const sock = netConnect({ host: '127.0.0.1', port: proxyPort }, () => {
+        sock.write('CONNECT 10.0.0.5:443 HTTP/1.1\r\nHost: 10.0.0.5:443\r\n\r\n');
+      });
+      let data = '';
+      sock.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+      });
+      sock.on('end', () => resolveSock(data));
+      sock.on('close', () => resolveSock(data));
+      sock.on('error', rejectSock);
+    });
+    assert.match(connectRfc, /^HTTP\/1\.1 403 Forbidden/);
+    assert.match(connectRfc, /PRIVATE_RFC1918_SSRF_BLOCKED/);
+
+    assert.equal(auditEvents.length, 4);
+    assert.equal(auditEvents.every((e) => !e.allowed), true);
+  } finally {
+    await proxy.stop();
+    assert.equal(proxy.listening, false);
+    assert.equal(proxy.proxyUrl, undefined);
+  }
+});
+
+test('verifyToken handles multi-byte UTF-8 tokens safely without throwing RangeError', () => {
+  const runtime = new ComputerAgentRuntime('abcd');
+  // 'éééé' has JS .length === 4, but UTF-8 byteLength === 8
+  assert.equal(runtime.verifyToken('éééé'), false);
+  assert.equal(runtime.verifyToken('abcd'), true);
+});
+
+test('subprocess mode fails closed with OS_SANDBOX_DIR_REQUIRED when sandboxDir is missing', () => {
+  const token = 'tok-sub-nodir';
+  const runtime = new ComputerAgentRuntime(
+    token,
+    { mode: 'deny_all', allowlistHosts: [] },
+    { executionMode: 'subprocess' },
+  );
+  assert.throws(() => runtime.executeShell(token, 'echo hi'), /OS_SANDBOX_DIR_REQUIRED/);
+});
+
+test('firecracker-kata and apple-virt-arm64 modes fail closed when unavailable and execute via configured hypervisor when available', () => {
+  const token = 'tok-hv';
+
+  // Fail closed when unavailable
+  const kataUnavailable = new ComputerAgentRuntime(
+    token,
+    { mode: 'deny_all', allowlistHosts: [] },
+    {
+      executionMode: 'firecracker-kata',
+      sandboxDir: '/tmp/sb-kata',
+      firecrackerKataDetector: () => ({ available: false, mechanism: 'none', reason: 'no /dev/kvm' }),
+    },
+  );
+  assert.throws(() => kataUnavailable.executeShell(token, 'uname -a'), /HYPERVISOR_SANDBOX_UNAVAILABLE/);
+
+  const avUnavailable = new ComputerAgentRuntime(
+    token,
+    { mode: 'deny_all', allowlistHosts: [] },
+    {
+      executionMode: 'apple-virt-arm64',
+      sandboxDir: '/tmp/sb-av',
+      appleVirtDetector: () => ({ available: false, mechanism: 'none', reason: 'not darwin/arm64' }),
+    },
+  );
+  assert.throws(() => avUnavailable.executeShell(token, 'uname -a'), /HYPERVISOR_SANDBOX_UNAVAILABLE/);
+
+  // firecracker-kata executes via docker --runtime=kata --network=none --read-only
+  let kataCmd = '';
+  let kataArgs: readonly string[] = [];
+  const kataOk = new ComputerAgentRuntime(
+    token,
+    { mode: 'deny_all', allowlistHosts: [] },
+    {
+      executionMode: 'firecracker-kata',
+      sandboxDir: '/tmp/sb-kata',
+      firecrackerKataDetector: () => ({
+        available: true,
+        mechanism: 'docker-kata',
+        dockerPath: '/usr/bin/docker',
+        runtimeName: 'kata',
+      }),
+      spawnSyncImpl: (cmd, args) => {
+        kataCmd = cmd;
+        kataArgs = args;
+        return fakeSpawnResult({ stdout: 'kata-ok\n', status: 0 });
+      },
+    },
+  );
+  const kataRes = kataOk.executeShell(token, 'id', { PATH: '/bin', AWS_SECRET_ACCESS_KEY: 'nope' });
+  assert.equal(kataCmd, '/usr/bin/docker');
+  assert.ok(kataArgs.includes('--runtime=kata'));
+  assert.ok(kataArgs.includes('--network=none'));
+  assert.ok(kataArgs.includes('--read-only'));
+  assert.equal(kataRes.simulated, false);
+  assert.equal(kataRes.output, 'kata-ok');
+
+  // apple-virt-arm64 executes via tart exec
+  let avCmd = '';
+  let avArgs: readonly string[] = [];
+  const avOk = new ComputerAgentRuntime(
+    token,
+    { mode: 'deny_all', allowlistHosts: [] },
+    {
+      executionMode: 'apple-virt-arm64',
+      sandboxDir: '/tmp/sb-av',
+      appleVirtDetector: () => ({
+        available: true,
+        mechanism: 'tart',
+        binaryPath: '/opt/homebrew/bin/tart',
+        vmName: 'gb-sandbox-arm64',
+      }),
+      spawnSyncImpl: (cmd, args) => {
+        avCmd = cmd;
+        avArgs = args;
+        return fakeSpawnResult({ stdout: 'tart-ok\n', status: 0 });
+      },
+    },
+  );
+  const avRes = avOk.executeShell(token, 'uname -m');
+  assert.equal(avCmd, '/opt/homebrew/bin/tart');
+  assert.equal(avArgs[0], 'exec');
+  assert.equal(avArgs[1], 'gb-sandbox-arm64');
+  assert.equal(avRes.simulated, false);
+  assert.equal(avRes.output, 'tart-ok');
+});
+
+test('interactive browser actions, Playwright page.route egress filter, persistent cwd, and dispose() work cleanly', async () => {
+  const token = 'tok-interactive';
+
+  // 1. Simulated interactive browser actions & persistent cwd
+  const sim = new ComputerAgentRuntime(token, { mode: 'allowlist_only', allowlistHosts: ['example.com'] });
+  sim.navigate(token, 'https://example.com/app');
+  const clickSim = await sim.clickAsync(token, '#submit-btn');
+  assert.equal(clickSim.ok, true);
+  assert.equal(clickSim.simulated, true);
+  const typeSim = await sim.typeAsync(token, '#search', 'hello');
+  assert.equal(typeSim.ok, true);
+  const shotSim = await sim.screenshotAsync(token);
+  assert.equal(shotSim.mimeType, 'image/svg+xml');
+  assert.equal(shotSim.simulated, true);
+  assert.match(Buffer.from(shotSim.dataBase64, 'base64').toString('utf8'), /<svg /);
+
+  const cdOk = sim.executeShell(token, 'cd sub/dir');
+  assert.equal(cdOk.exitCode, 0);
+  assert.equal(sim.getCwd(token), '/workspace/sub/dir');
+  assert.equal(sim.executeShell(token, 'pwd').output, '/workspace/sub/dir');
+  const cdEscape = sim.executeShell(token, 'cd ../../../../etc');
+  assert.equal(cdEscape.exitCode, 1);
+  assert.equal(sim.getCwd(token), '/workspace/sub/dir');
+
+  // 2. Live Playwright session with page.route egress blocking + clickAsync/typeAsync/screenshotAsync + dispose()
+  let registeredRouteHandler: ((route: PlaywrightRouteLike) => Promise<void> | void) | undefined;
+  let pageClosed = false;
+  let contextClosed = false;
+  let browserClosed = false;
+  let launchCount = 0;
+  let currentUrl = 'about:blank';
+  let typedVal = '';
+
+  const live = new ComputerAgentRuntime(
+    token,
+    { mode: 'allowlist_only', allowlistHosts: ['example.com'] },
+    {
+      enableLiveBrowser: true,
+      dnsLookupImpl: async () => [{ address: '93.184.216.34' }],
+      playwrightLoader: async () => ({
+        chromium: {
+          connectOverCDP: async () => {
+            throw new Error('unused');
+          },
+          launch: async () => {
+            launchCount += 1;
+            return {
+              newContext: async () => ({
+                newPage: async () => ({
+                  route: async (_pattern, handler) => {
+                    registeredRouteHandler = handler;
+                  },
+                  goto: async (u) => {
+                    currentUrl = u;
+                  },
+                  title: async () => 'Example Live App',
+                  url: () => currentUrl,
+                  evaluate: async () => `Rendered:${typedVal}` as never,
+                  click: async () => {
+                    currentUrl = 'https://example.com/clicked';
+                  },
+                  fill: async (_sel, val) => {
+                    typedVal = val;
+                  },
+                  screenshot: async () => Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+                  close: async () => {
+                    pageClosed = true;
+                  },
+                }),
+                close: async () => {
+                  contextClosed = true;
+                },
+              }),
+              close: async () => {
+                browserClosed = true;
+              },
+            };
+          },
+        },
+      }),
+    },
+  );
+
+  const nav = await live.navigateAsync(token, 'https://example.com/start');
+  assert.equal(nav.decision.allowed, true);
+  assert.equal(nav.page?.simulated, false);
+  assert.equal(launchCount, 1);
+  assert.ok(registeredRouteHandler, 'page.route egress handler must be registered');
+
+  // Verify page.route aborts redirects/subresources to IMDS & RFC1918 and allows allowlisted host
+  let aborted = false;
+  let continued = false;
+  await registeredRouteHandler!({
+    request: () => ({ url: () => 'http://169.254.169.254/latest/meta-data/' }),
+    abort: async () => {
+      aborted = true;
+    },
+    continue: async () => {
+      continued = true;
+    },
+  });
+  assert.equal(aborted, true);
+  assert.equal(continued, false);
+
+  aborted = false;
+  continued = false;
+  await registeredRouteHandler!({
+    request: () => ({ url: () => 'https://example.com/script.js' }),
+    abort: async () => {
+      aborted = true;
+    },
+    continue: async () => {
+      continued = true;
+    },
+  });
+  assert.equal(aborted, false);
+  assert.equal(continued, true);
+
+  // Interactive actions reuse the active page (no second browser launch)
+  const typed = await live.typeAsync(token, 'input#q', 'grantbound');
+  assert.equal(typed.simulated, false);
+  const clicked = await live.clickAsync(token, 'button#go');
+  assert.equal(clicked.simulated, false);
+  assert.equal(clicked.page.url, 'https://example.com/clicked');
+  const shot = await live.screenshotAsync(token);
+  assert.equal(shot.mimeType, 'image/png');
+  assert.equal(shot.simulated, false);
+  assert.equal(Buffer.from(shot.dataBase64, 'base64')[0], 0x89);
+  assert.equal(launchCount, 1);
+
+  // Start proxy and ensure dispose() tears down both browser and proxy cleanly
+  const pUrl = await live.startEgressProxy(token);
+  assert.match(pUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
+  await live.dispose();
+  assert.equal(pageClosed, true);
+  assert.equal(contextClosed, true);
+  assert.equal(browserClosed, true);
+  assert.equal(live.getEgressProxyUrl(token), undefined);
 });

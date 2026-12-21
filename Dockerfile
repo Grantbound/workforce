@@ -10,7 +10,8 @@ RUN npm ci && npm run build && npm prune --omit=dev \
 
 FROM node:22-alpine AS runner
 WORKDIR /app
-RUN addgroup -g 10001 -S grantbound && adduser -u 10001 -S grantbound -G grantbound
+RUN apk add --no-cache bubblewrap \
+  && addgroup -g 10001 -S grantbound && adduser -u 10001 -S grantbound -G grantbound
 COPY --from=builder /build/package.json /build/package-lock.json ./
 COPY --from=builder /build/node_modules ./node_modules
 COPY --from=builder /build/vendor ./vendor

@@ -170,3 +170,128 @@ test('Take Control lock enforces single holder, auto-expires after 30 minutes, a
   sup.cullIdle(10 * 60_000, new Date(tExpired + 120 * 60_000));
   assert.equal(sup.list('acme').length, 0);
 });
+
+test('firecracker-kata, apple-virt-arm64, and gvisor-docker require sandboxDir and pass exact executionMode without downgrading to simulated', () => {
+  const denyAll = { mode: 'deny_all' as const, allowlistHosts: [] };
+
+  for (const driver of ['firecracker-kata', 'apple-virt-arm64', 'gvisor-docker'] as const) {
+    const sup = new ComputerSupervisor({
+      masterKey: 'k',
+      driver,
+      preflightOverride: () => ({ driver, available: true, isolationMode: 'hardware' }),
+    });
+
+    // Missing sandboxDir must fail closed
+    assert.throws(
+      () => sup.ensure({ orgId: 'acme', botId: 'bot_hw', scopeKey: 'u1', egressPolicy: denyAll }),
+      /SANDBOX_DRIVER_UNAVAILABLE.*sandboxDir/,
+    );
+
+    const rec = sup.ensure({
+      orgId: 'acme',
+      botId: 'bot_hw',
+      scopeKey: 'u1',
+      egressPolicy: denyAll,
+      sandboxDir: '/tmp/sb-hw',
+    });
+    assert.equal(rec.driver, driver);
+    assert.equal(rec.isolationMode, 'hardware');
+
+    const entry = sup.getRuntime('acme', 'bot_hw', 'u1');
+    assert.ok(entry);
+    assert.equal(entry.runtime.getExecutionMode(), driver, `Expected executionMode=${driver}, never simulated`);
+  }
+});
+
+test('computerId includes orgId and prevents cross-org collisions', () => {
+  const sup = new ComputerSupervisor({ masterKey: 'k', allowSimulated: true });
+  const denyAll = { mode: 'deny_all' as const, allowlistHosts: [] };
+
+  const a = sup.ensure({ orgId: 'org_acme', botId: 'bot_1', scopeKey: 'ch_1', egressPolicy: denyAll });
+  const b = sup.ensure({ orgId: 'org_globex', botId: 'bot_1', scopeKey: 'ch_1', egressPolicy: denyAll });
+  assert.notEqual(a.computerId, b.computerId);
+  assert.ok(a.computerId.startsWith('vm_org_acme_'));
+  assert.ok(b.computerId.startsWith('vm_org_globex_'));
+
+  // Delimiter-ambiguous org/bot pairs must also produce distinct IDs
+  const c = sup.ensure({ orgId: 'a_b', botId: 'c', scopeKey: 's', egressPolicy: denyAll });
+  const d = sup.ensure({ orgId: 'a', botId: 'b_c', scopeKey: 's', egressPolicy: denyAll });
+  assert.notEqual(c.computerId, d.computerId);
+});
+
+test('authorizeForceRelease enforces policy checks on forceAdmin releaseControl', () => {
+  const sup = new ComputerSupervisor({
+    masterKey: 'k',
+    allowSimulated: true,
+    authorizeForceRelease: (actorUserId, record) => actorUserId === 'usr_sec_admin' && record.orgId === 'acme',
+  });
+  sup.ensure({ orgId: 'acme', botId: 'bot_a', scopeKey: 'ch_1', egressPolicy: { mode: 'deny_all', allowlistHosts: [] } });
+  const t0 = Date.parse('2026-12-18T12:00:00.000Z');
+  sup.takeControl('acme', 'bot_a', 'ch_1', 'usr_alice', t0);
+
+  // Unauthorized actor with forceAdmin: true must be refused
+  assert.throws(
+    () => sup.releaseControl('acme', 'bot_a', 'ch_1', 'usr_bob', { forceAdmin: true, nowMs: t0 + 1000 }),
+    /FORCE_RELEASE_DENIED:usr_bob/,
+  );
+
+  // Authorized policy actor succeeds and clears both lock fields
+  const released = sup.releaseControl('acme', 'bot_a', 'ch_1', 'usr_sec_admin', { forceAdmin: true, nowMs: t0 + 2000 });
+  assert.equal(released.controlledByUserId, undefined);
+  assert.equal(released.controlTakenAt, undefined);
+});
+
+test('cullIdle expires stale control locks (>30m) and lifecycle teardown methods call runtime.dispose() and clear controlTakenAt', () => {
+  const sup = new ComputerSupervisor({ masterKey: 'k', allowSimulated: true });
+  const denyAll = { mode: 'deny_all' as const, allowlistHosts: [] };
+
+  sup.ensure({ orgId: 'acme', botId: 'bot_idle', scopeKey: 'ch_1', egressPolicy: denyAll });
+  const idleEntry = sup.getRuntime('acme', 'bot_idle', 'ch_1')!;
+  let idleDisposed = 0;
+  idleEntry.runtime.dispose = async () => {
+    idleDisposed += 1;
+  };
+
+  // Human takes control and abandons for 35 minutes -> cullIdle must expire lock, suspend, clear controlTakenAt, and dispose
+  const t0 = Date.parse('2026-12-18T10:00:00.000Z');
+  sup.takeControl('acme', 'bot_idle', 'ch_1', 'usr_ghost', t0);
+  const suspended = sup.cullIdle(10 * 60_000, new Date(t0 + 35 * 60_000));
+  assert.equal(suspended.length, 1);
+  assert.equal(idleEntry.record.status, 'suspended');
+  assert.equal(idleEntry.record.controlledByUserId, undefined);
+  assert.equal(idleEntry.record.controlTakenAt, undefined);
+  assert.equal(idleDisposed, 1);
+
+  // Verify stop(), suspend(), stopAllForBot(), and stopAllForScope() all clear controlTakenAt and invoke dispose()
+  sup.ensure({ orgId: 'acme', botId: 'bot_s1', scopeKey: 'sc_1', egressPolicy: denyAll });
+  sup.ensure({ orgId: 'acme', botId: 'bot_s2', scopeKey: 'sc_2', egressPolicy: denyAll });
+  sup.ensure({ orgId: 'acme', botId: 'bot_s3', scopeKey: 'sc_shared', egressPolicy: denyAll });
+
+  const e1 = sup.getRuntime('acme', 'bot_s1', 'sc_1')!;
+  const e2 = sup.getRuntime('acme', 'bot_s2', 'sc_2')!;
+  const e3 = sup.getRuntime('acme', 'bot_s3', 'sc_shared')!;
+  let d1 = 0;
+  let d2 = 0;
+  let d3 = 0;
+  e1.runtime.dispose = async () => { d1 += 1; };
+  e2.runtime.dispose = async () => { d2 += 1; };
+  e3.runtime.dispose = async () => { d3 += 1; };
+
+  sup.takeControl('acme', 'bot_s1', 'sc_1', 'usr_a', t0);
+  sup.stop('acme', 'bot_s1', 'sc_1');
+  assert.equal(e1.record.controlledByUserId, undefined);
+  assert.equal(e1.record.controlTakenAt, undefined);
+  assert.equal(d1, 1);
+
+  sup.takeControl('acme', 'bot_s2', 'sc_2', 'usr_b', t0);
+  sup.stopAllForBot('acme', 'bot_s2');
+  assert.equal(e2.record.controlledByUserId, undefined);
+  assert.equal(e2.record.controlTakenAt, undefined);
+  assert.equal(d2, 1);
+
+  sup.takeControl('acme', 'bot_s3', 'sc_shared', 'usr_c', t0);
+  sup.stopAllForScope('acme', 'sc_shared');
+  assert.equal(e3.record.controlledByUserId, undefined);
+  assert.equal(e3.record.controlTakenAt, undefined);
+  assert.equal(d3, 1);
+});

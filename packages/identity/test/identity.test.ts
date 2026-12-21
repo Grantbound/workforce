@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSign, generateKeyPairSync, X509Certificate } from 'node:crypto';
+import { createSign, generateKeyPairSync, X509Certificate, type KeyObject } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
 import {
   EnterpriseIdentityManager,
   SCIM_SCHEMA_GROUP,
@@ -11,6 +12,8 @@ import {
   SCIM_SCHEMA_SERVICE_PROVIDER_CONFIG,
   SCIM_SCHEMA_USER,
   assertSafeOidcUrl,
+  buildSamlAuthnRequest,
+  buildSamlSpMetadata,
   buildScimGroupResource,
   buildScimResourceTypes,
   buildScimSchemas,
@@ -22,6 +25,7 @@ import {
   parseScimPatchRequest,
   parseScimUserPayload,
   signSaml2Xml,
+  verifyJwtWithJwks,
   verifySaml2Response,
 } from '../src/index.js';
 
@@ -85,7 +89,10 @@ function derUtcTime(date: Date): Buffer {
   return derTag(0x17, Buffer.from(`${yy}${mm}${dd}${hh}${mi}${ss}Z`, 'ascii'));
 }
 
-function generateEphemeralRsaCert(): { privateKeyPem: string; certificatePem: string } {
+function generateEphemeralRsaCert(opts: { notBefore?: Date; notAfter?: Date } = {}): {
+  privateKeyPem: string;
+  certificatePem: string;
+} {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
   const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
@@ -95,8 +102,8 @@ function generateEphemeralRsaCert(): { privateKeyPem: string; certificatePem: st
   // CN=test-idp.acme.example (OID 2.5.4.3 = 55 04 03)
   const nameSeq = derSeq([derSet([derSeq([derOid([0x55, 0x04, 0x03]), derUtf8('test-idp.acme.example')])])]);
 
-  const notBefore = new Date(Date.now() - 60_000);
-  const notAfter = new Date(Date.now() + 365 * 24 * 3600_000);
+  const notBefore = opts.notBefore ?? new Date(Date.now() - 60_000);
+  const notAfter = opts.notAfter ?? new Date(Date.now() + 365 * 24 * 3600_000);
   const validity = derSeq([derUtcTime(notBefore), derUtcTime(notAfter)]);
 
   // TBSCertificate
@@ -124,12 +131,26 @@ function generateEphemeralRsaCert(): { privateKeyPem: string; certificatePem: st
   return { privateKeyPem, certificatePem };
 }
 
+function signTestRs256Jwt(payload: Record<string, unknown>, privateKey: KeyObject, kid?: string): string {
+  const header: Record<string, unknown> = { alg: 'RS256', typ: 'JWT', ...(kid ? { kid } : {}) };
+  const h = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
+  const p = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signer = createSign('RSA-SHA256');
+  signer.update(`${h}.${p}`);
+  signer.end();
+  const sig = signer.sign(privateKey).toString('base64url');
+  return `${h}.${p}.${sig}`;
+}
+
 function buildUnsignedSamlResponse(opts: {
   responseId?: string;
   assertionId?: string;
+  idAttrName?: 'ID' | 'Id' | 'id';
   issuer?: string;
   audience?: string;
   destination?: string;
+  responseInResponseTo?: string;
+  subjectInResponseTo?: string;
   email?: string;
   displayName?: string;
   groups?: string[];
@@ -139,6 +160,7 @@ function buildUnsignedSamlResponse(opts: {
 }): string {
   const responseId = opts.responseId ?? '_resp_1001';
   const assertionId = opts.assertionId ?? '_assert_2002';
+  const idAttr = opts.idAttrName ?? 'ID';
   const issuer = opts.issuer ?? 'https://idp.acme.example/saml';
   const audience = opts.audience ?? 'https://workforce.acme.example/sp';
   const destination = opts.destination ?? 'https://workforce.acme.example/acs';
@@ -149,19 +171,21 @@ function buildUnsignedSamlResponse(opts: {
   const notBefore = opts.notBefore ?? new Date(now - 60_000).toISOString();
   const notOnOrAfter = opts.notOnOrAfter ?? new Date(now + 5 * 60_000).toISOString();
   const statusCode = opts.statusCode ?? 'urn:oasis:names:tc:SAML:2.0:status:Success';
+  const respIrtAttr = opts.responseInResponseTo ? ` InResponseTo="${opts.responseInResponseTo}"` : '';
+  const subjIrtAttr = opts.subjectInResponseTo ? ` InResponseTo="${opts.subjectInResponseTo}"` : '';
 
   const groupValues = groups.map((g) => `<saml:AttributeValue>${g}</saml:AttributeValue>`).join('');
 
   return (
-    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${responseId}" Version="2.0" IssueInstant="${new Date(now).toISOString()}" Destination="${destination}">` +
+    `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ${idAttr}="${responseId}" Version="2.0" IssueInstant="${new Date(now).toISOString()}" Destination="${destination}"${respIrtAttr}>` +
     `<saml:Issuer>${issuer}</saml:Issuer>` +
     `<samlp:Status><samlp:StatusCode Value="${statusCode}"/></samlp:Status>` +
-    `<saml:Assertion ID="${assertionId}" Version="2.0" IssueInstant="${new Date(now).toISOString()}">` +
+    `<saml:Assertion ${idAttr}="${assertionId}" Version="2.0" IssueInstant="${new Date(now).toISOString()}">` +
     `<saml:Issuer>${issuer}</saml:Issuer>` +
     `<saml:Subject>` +
     `<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${email}</saml:NameID>` +
     `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">` +
-    `<saml:SubjectConfirmationData NotOnOrAfter="${notOnOrAfter}" Recipient="${destination}"/>` +
+    `<saml:SubjectConfirmationData NotOnOrAfter="${notOnOrAfter}" Recipient="${destination}"${subjIrtAttr}/>` +
     `</saml:SubjectConfirmation>` +
     `</saml:Subject>` +
     `<saml:Conditions NotBefore="${notBefore}" NotOnOrAfter="${notOnOrAfter}">` +
@@ -732,3 +756,618 @@ test('SCIM 2.0 builders/parsers expose RFC 7643/7644 ServiceProviderConfig, Sche
   assert.equal((await idm.deleteScimUser('scim-secret-1', createdUser.id)).deleted, true);
   assert.equal(idm.getScimUser('scim-secret-1', createdUser.id), undefined);
 });
+
+// ============================================================================
+// 5. Full SAML 2.0 SP Lifecycle & Hardening Tests
+// ============================================================================
+
+test('SAML 2.0 AuthnRequest builder, SP metadata, startSamlLogin/getSamlSpMetadata, and assertion replay prevention', () => {
+  const { privateKeyPem, certificatePem } = generateEphemeralRsaCert();
+
+  // 5a. buildSamlAuthnRequest generates valid XML + HTTP-Redirect (raw DEFLATE+base64) + HTTP-POST base64
+  const authnReq = buildSamlAuthnRequest({
+    issuer: 'https://workforce.acme.example/sp',
+    ssoUrl: 'https://idp.acme.example/saml/sso',
+    acsUrl: 'https://workforce.acme.example/acs',
+    relayState: '/workspace/dashboard?tab=bots',
+    forceAuthn: true,
+  });
+  assert.match(authnReq.requestId, /^_[a-f0-9]+$/);
+  assert.ok(authnReq.xml.includes('<samlp:AuthnRequest'));
+  assert.ok(authnReq.xml.includes(`ID="${authnReq.requestId}"`));
+  assert.ok(authnReq.xml.includes('Destination="https://idp.acme.example/saml/sso"'));
+  assert.ok(authnReq.xml.includes('AssertionConsumerServiceURL="https://workforce.acme.example/acs"'));
+  assert.ok(authnReq.xml.includes('ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"'));
+  assert.ok(authnReq.xml.includes('<saml:Issuer>https://workforce.acme.example/sp</saml:Issuer>'));
+  assert.ok(authnReq.xml.includes('ForceAuthn="true"'));
+
+  // HTTP-POST payload decodes back to exact AuthnRequest XML
+  assert.equal(Buffer.from(authnReq.samlRequestBase64, 'base64').toString('utf8'), authnReq.xml);
+
+  // HTTP-Redirect URL has DEFLATE+base64 SAMLRequest + RelayState
+  const parsedRedirect = new URL(authnReq.redirectUrl);
+  assert.equal(parsedRedirect.origin + parsedRedirect.pathname, 'https://idp.acme.example/saml/sso');
+  assert.equal(parsedRedirect.searchParams.get('RelayState'), '/workspace/dashboard?tab=bots');
+  const encodedParam = parsedRedirect.searchParams.get('SAMLRequest');
+  assert.ok(encodedParam);
+  const inflatedXml = inflateRawSync(Buffer.from(encodedParam!, 'base64')).toString('utf8');
+  assert.equal(inflatedXml, authnReq.xml);
+
+  // 5b. buildSamlSpMetadata generates valid EntityDescriptor & SPSSODescriptor
+  const spMeta = buildSamlSpMetadata({
+    entityId: 'https://workforce.acme.example/sp',
+    acsUrl: 'https://workforce.acme.example/acs',
+    signingCertificatePem: certificatePem,
+  });
+  assert.ok(spMeta.includes('<md:EntityDescriptor'));
+  assert.ok(spMeta.includes('entityID="https://workforce.acme.example/sp"'));
+  assert.ok(spMeta.includes('<md:SPSSODescriptor'));
+  assert.ok(spMeta.includes('Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"'));
+  assert.ok(spMeta.includes('Location="https://workforce.acme.example/acs"'));
+  assert.ok(spMeta.includes('<md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>'));
+  assert.ok(spMeta.includes('<md:KeyDescriptor use="signing">'));
+
+  // 5c. EnterpriseIdentityManager.startSamlLogin, getSamlSpMetadata, InResponseTo & Replay Cache
+  const idm = new EnterpriseIdentityManager({
+    masterKey: 'saml-lifecycle-master',
+    authorize: () => true,
+  });
+  idm.registerProvider({
+    id: 'okta-saml-sp',
+    orgId: 'acme',
+    name: 'Okta SAML SP',
+    protocol: 'saml2',
+    emailDomains: ['acme.example'],
+    issuerUrl: 'https://idp.acme.example/saml',
+    samlSsoUrl: 'https://idp.acme.example/saml/sso',
+    idpCertificatePem: certificatePem,
+    samlAudience: 'https://workforce.acme.example/sp',
+    samlAcsUrl: 'https://workforce.acme.example/acs',
+  });
+
+  const started = idm.startSamlLogin('acme', 'okta-saml-sp', 'https://workforce.acme.example/acs', 'state-42');
+  assert.equal(started.ssoUrl, 'https://idp.acme.example/saml/sso');
+  assert.ok(started.requestId.startsWith('_'));
+  assert.ok(started.redirectUrl.startsWith('https://idp.acme.example/saml/sso?'));
+  assert.ok(Buffer.from(started.samlRequestBase64, 'base64').toString('utf8').includes(started.requestId));
+
+  const mgrMeta = idm.getSamlSpMetadata('acme', 'okta-saml-sp', 'https://workforce.acme.example/acs');
+  assert.ok(mgrMeta.includes('entityID="https://workforce.acme.example/sp"'));
+  assert.ok(mgrMeta.includes('Location="https://workforce.acme.example/acs"'));
+
+  // Build signed response referencing started.requestId
+  const spRespUnsigned = buildUnsignedSamlResponse({
+    assertionId: '_assert_replay_1',
+    responseInResponseTo: started.requestId,
+    subjectInResponseTo: started.requestId,
+  });
+  const spRespSigned = signSaml2Xml({
+    xml: spRespUnsigned,
+    referenceId: '_assert_replay_1',
+    privateKeyPem,
+    certificatePem,
+  });
+
+  const firstClaims = idm.verifySamlResponse({
+    providerId: 'okta-saml-sp',
+    samlResponse: spRespSigned,
+    expectedInResponseTo: started.requestId,
+  });
+  assert.equal(firstClaims.email, 'alice@acme.example');
+  assert.equal(firstClaims.inResponseTo, started.requestId);
+
+  // Replaying the same assertionId within its validity window MUST fail with SAML_ASSERTION_REPLAY
+  assert.throws(
+    () =>
+      idm.verifySamlResponse({
+        providerId: 'okta-saml-sp',
+        samlResponse: spRespSigned,
+        expectedInResponseTo: started.requestId,
+      }),
+    /SAML_ASSERTION_REPLAY/,
+  );
+});
+
+test('SAML 2.0 hardening: dual-signature verification, IdP cert expiry dates, InResponseTo consistency, and case-insensitive ID signing', () => {
+  const { privateKeyPem, certificatePem } = generateEphemeralRsaCert();
+
+  // 5d. Dual-signed SAML Response (BOTH Assertion AND Response signed)
+  const unsignedDual = buildUnsignedSamlResponse({
+    responseId: '_resp_dual',
+    assertionId: '_assert_dual',
+  });
+  const assertionSigned = signSaml2Xml({
+    xml: unsignedDual,
+    referenceId: '_assert_dual',
+    privateKeyPem,
+    certificatePem,
+  });
+  const dualSigned = signSaml2Xml({
+    xml: assertionSigned,
+    referenceId: '_resp_dual',
+    privateKeyPem,
+    certificatePem,
+  });
+
+  const dualClaims = verifySaml2Response({
+    samlResponse: dualSigned,
+    idpCertificatePem: certificatePem,
+    expectedAudience: 'https://workforce.acme.example/sp',
+    expectedDestination: 'https://workforce.acme.example/acs',
+  });
+  assert.equal(dualClaims.email, 'alice@acme.example');
+
+  // Tampering Response-level SignatureValue MUST NOT be silently skipped even though assertionSig is valid!
+  const tamperedRespSig = dualSigned.replace(
+    /<ds:SignatureValue>[^<]+<\/ds:SignatureValue>/,
+    `<ds:SignatureValue>${Buffer.alloc(256, 0xbb).toString('base64')}</ds:SignatureValue>`,
+  );
+  assert.throws(
+    () => verifySaml2Response({ samlResponse: tamperedRespSig, idpCertificatePem: certificatePem }),
+    /SAML_INVALID_SIGNATURE/,
+  );
+
+  // Tampering Response-level Destination attribute MUST fail responseSig digest verification!
+  const tamperedRespAttr = dualSigned.replace(
+    'Destination="https://workforce.acme.example/acs"',
+    'Destination="https://evil.acme.example/acs"',
+  );
+  assert.throws(
+    () => verifySaml2Response({ samlResponse: tamperedRespAttr, idpCertificatePem: certificatePem }),
+    /SAML_DIGEST_MISMATCH/,
+  );
+
+  // 5e. IdP X.509 certificate validity date checks (enforced by default using nowMs; optional opt-out)
+  const expiredCert = generateEphemeralRsaCert({
+    notBefore: new Date('2024-01-01T00:00:00Z'),
+    notAfter: new Date('2025-01-01T00:00:00Z'),
+  });
+  const nowForTest = Date.parse('2025-06-01T00:00:00Z');
+  const certTestXml = buildUnsignedSamlResponse({
+    assertionId: '_assert_cert_exp',
+    notBefore: '2025-05-31T23:55:00Z',
+    notOnOrAfter: '2025-06-01T00:05:00Z',
+  });
+  const signedWithExpiredCert = signSaml2Xml({
+    xml: certTestXml,
+    referenceId: '_assert_cert_exp',
+    privateKeyPem: expiredCert.privateKeyPem,
+    certificatePem: expiredCert.certificatePem,
+  });
+
+  assert.throws(
+    () =>
+      verifySaml2Response({
+        samlResponse: signedWithExpiredCert,
+        idpCertificatePem: expiredCert.certificatePem,
+        nowMs: nowForTest,
+      }),
+    /SAML_IDP_CERT_EXPIRED/,
+  );
+
+  // Before cert validFrom MUST fail with SAML_IDP_CERT_NOT_YET_VALID
+  const earlyNow = Date.parse('2023-06-01T00:00:00Z');
+  const earlyXml = buildUnsignedSamlResponse({
+    assertionId: '_assert_cert_early',
+    notBefore: '2023-05-31T23:55:00Z',
+    notOnOrAfter: '2023-06-01T00:05:00Z',
+  });
+  const signedWithEarlyCert = signSaml2Xml({
+    xml: earlyXml,
+    referenceId: '_assert_cert_early',
+    privateKeyPem: expiredCert.privateKeyPem,
+    certificatePem: expiredCert.certificatePem,
+  });
+  assert.throws(
+    () =>
+      verifySaml2Response({
+        samlResponse: signedWithEarlyCert,
+        idpCertificatePem: expiredCert.certificatePem,
+        nowMs: earlyNow,
+      }),
+    /SAML_IDP_CERT_NOT_YET_VALID/,
+  );
+
+  // Explicit opt-out skipCertExpiryCheck: true permits verification with expired cert
+  const bypassed = verifySaml2Response({
+    samlResponse: signedWithExpiredCert,
+    idpCertificatePem: expiredCert.certificatePem,
+    nowMs: nowForTest,
+    skipCertExpiryCheck: true,
+  });
+  assert.equal(bypassed.email, 'alice@acme.example');
+
+  // 5f. InResponseTo consistency: mismatched Response@InResponseTo vs SubjectConfirmationData@InResponseTo MUST fail
+  const mismatchedIrtXml = buildUnsignedSamlResponse({
+    assertionId: '_assert_irt_bad',
+    responseInResponseTo: '_req_A',
+    subjectInResponseTo: '_req_B',
+  });
+  const mismatchedIrtSigned = signSaml2Xml({
+    xml: mismatchedIrtXml,
+    referenceId: '_assert_irt_bad',
+    privateKeyPem,
+    certificatePem,
+  });
+  assert.throws(
+    () =>
+      verifySaml2Response({
+        samlResponse: mismatchedIrtSigned,
+        idpCertificatePem: certificatePem,
+        expectedInResponseTo: '_req_A',
+      }),
+    /SAML_IN_RESPONSE_TO_MISMATCH/,
+  );
+  // Even without expectedInResponseTo, contradictory InResponseTo values MUST fail
+  assert.throws(
+    () => verifySaml2Response({ samlResponse: mismatchedIrtSigned, idpCertificatePem: certificatePem }),
+    /SAML_IN_RESPONSE_TO_MISMATCH/,
+  );
+
+  // 5g. signSaml2Xml handles Id= and id= case-insensitively
+  for (const attrName of ['Id', 'id'] as const) {
+    const lowerXml = buildUnsignedSamlResponse({
+      idAttrName: attrName,
+      assertionId: `_assert_${attrName}`,
+    });
+    const signedLower = signSaml2Xml({
+      xml: lowerXml,
+      referenceId: `_assert_${attrName}`,
+      privateKeyPem,
+      certificatePem,
+    });
+    const verifiedLower = verifySaml2Response({
+      samlResponse: signedLower,
+      idpCertificatePem: certificatePem,
+    });
+    assert.equal(verifiedLower.assertionId, `_assert_${attrName}`);
+  }
+});
+
+// ============================================================================
+// 6. OIDC JWKS Cache & JWT Hardening Tests
+// ============================================================================
+
+test('OIDC JWT hardening: rejects missing exp (JWT_MISSING_EXP), malformed base64url JSON (JWT_MALFORMED), and caches JWKS with auto-refresh on unknown kid', async () => {
+  const kp1 = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const kp2 = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk1 = { ...(kp1.publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'key-v1', use: 'sig', alg: 'RS256' };
+  const jwk2 = { ...(kp2.publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'key-v2', use: 'sig', alg: 'RS256' };
+
+  // 6a. Malformed base64url JSON in header or payload throws JWT_MALFORMED (never raw SyntaxError)
+  assert.throws(
+    () => verifyJwtWithJwks({ token: '!!!not-json!!!.e30.sig', jwks: { keys: [jwk1] } }),
+    /^Error: JWT_MALFORMED$/,
+  );
+  assert.throws(
+    () =>
+      verifyJwtWithJwks({
+        token: `${Buffer.from('{"alg":"RS256"}').toString('base64url')}.${Buffer.from('{broken').toString('base64url')}.sig`,
+        jwks: { keys: [jwk1] },
+      }),
+    /^Error: JWT_MALFORMED$/,
+  );
+
+  // 6b. Missing exp claim MUST fail with JWT_MISSING_EXP
+  const noExpJwt = signTestRs256Jwt(
+    { iss: 'https://oidc.acme.example', aud: 'client-1', sub: 'u1', email: 'alice@acme.example', nonce: 'n1' },
+    kp1.privateKey,
+    'key-v1',
+  );
+  assert.throws(
+    () =>
+      verifyJwtWithJwks({
+        token: noExpJwt,
+        jwks: { keys: [jwk1] },
+        expectedIssuer: 'https://oidc.acme.example',
+        expectedAudience: 'client-1',
+        expectedNonce: 'n1',
+      }),
+    /JWT_MISSING_EXP/,
+  );
+
+  // 6c. JWKS cache (10-min TTL) avoids redundant fetches and auto-refreshes once on unknown kid
+  const originalFetch = globalThis.fetch;
+  try {
+    let jwksFetchCount = 0;
+    let currentKeys = [jwk1];
+    let currentPrivateKey = kp1.privateKey;
+    let currentKid = 'key-v1';
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/openid-configuration')) {
+        return new Response(
+          JSON.stringify({
+            issuer: 'https://oidc.acme.example',
+            authorization_endpoint: 'https://oidc.acme.example/authorize',
+            token_endpoint: 'https://oidc.acme.example/token',
+            jwks_uri: 'https://oidc.acme.example/jwks',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://oidc.acme.example/token') {
+        const idToken = signTestRs256Jwt(
+          {
+            iss: 'https://oidc.acme.example',
+            aud: 'client-1',
+            sub: 'usr_oidc_1',
+            email: 'alice@acme.example',
+            name: 'Alice OIDC',
+            nonce: 'nonce-1',
+            exp: Math.floor(Date.now() / 1000) + 300,
+          },
+          currentPrivateKey,
+          currentKid,
+        );
+        return new Response(JSON.stringify({ id_token: idToken, access_token: 'tok' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://oidc.acme.example/jwks') {
+        jwksFetchCount++;
+        return new Response(JSON.stringify({ keys: currentKeys }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const idm = new EnterpriseIdentityManager({
+      masterKey: 'oidc-cache-master',
+      authorize: () => true,
+      resolveDns: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    idm.registerProvider({
+      id: 'oidc-acme',
+      orgId: 'acme',
+      name: 'Acme OIDC',
+      protocol: 'oidc',
+      emailDomains: ['acme.example'],
+      issuerUrl: 'https://oidc.acme.example',
+      clientId: 'client-1',
+    });
+
+    // Call 1: fetches JWKS (count = 1)
+    const c1 = await idm.completeOidcCallback({
+      providerId: 'oidc-acme',
+      code: 'c1',
+      redirectUri: 'https://app.acme.example/cb',
+      codeVerifier: 'v1',
+      expectedNonce: 'nonce-1',
+    });
+    assert.equal(c1.email, 'alice@acme.example');
+    assert.equal(jwksFetchCount, 1);
+
+    // Call 2: hits JWKS cache (count still 1)
+    const c2 = await idm.completeOidcCallback({
+      providerId: 'oidc-acme',
+      code: 'c2',
+      redirectUri: 'https://app.acme.example/cb',
+      codeVerifier: 'v2',
+      expectedNonce: 'nonce-1',
+    });
+    assert.equal(c2.email, 'alice@acme.example');
+    assert.equal(jwksFetchCount, 1);
+
+    // Key rotation: IdP starts signing with key-v2 and publishes jwk2
+    currentKeys = [jwk1, jwk2];
+    currentPrivateKey = kp2.privateKey;
+    currentKid = 'key-v2';
+
+    // Call 3: cache misses kid 'key-v2', triggers ONE refresh (count = 2) and verifies cleanly
+    const c3 = await idm.completeOidcCallback({
+      providerId: 'oidc-acme',
+      code: 'c3',
+      redirectUri: 'https://app.acme.example/cb',
+      codeVerifier: 'v3',
+      expectedNonce: 'nonce-1',
+    });
+    assert.equal(c3.email, 'alice@acme.example');
+    assert.equal(jwksFetchCount, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// ============================================================================
+// 7. SCIM 2.0 Complex Filters, Offboarding Hooks & UTF-8 Bearer Tests
+// ============================================================================
+
+test('SCIM 2.0 upgrades: UTF-8 verifyScimBearer, provisionScimUser active:false, replaceScimUser/updateScimUser offboarding hooks, and complex SCIM filters', async () => {
+  const idm = new EnterpriseIdentityManager({ masterKey: 'scim-upg-master', scimBearerToken: 'abcd1234' });
+
+  // 7a. verifyScimBearer handles multi-byte UTF-8 inputs of same UTF-16 length without throwing RangeError
+  assert.equal(idm.verifyScimBearer('abcd1234'), true);
+  assert.equal(idm.verifyScimBearer('éééééééé'), false); // 8 UTF-16 chars, 16 UTF-8 bytes
+  assert.equal(idm.verifyScimBearer('🔑🔑🔑🔑'), false); // 8 UTF-16 code units, 16 UTF-8 bytes
+  assert.equal(idm.verifyScimBearer('wrong'), false);
+
+  // 7b. provisionScimUser respects active: false and marks email denied
+  const inactiveUser = idm.provisionScimUser('abcd1234', {
+    id: 'usr_inactive_1',
+    userName: 'inactive@acme.example',
+    displayName: 'Inactive User',
+    active: false,
+    groups: [],
+  });
+  assert.equal(inactiveUser.active, false);
+  assert.equal(idm.isEmailDenied('inactive@acme.example'), true);
+
+  // 7c. replaceScimUser and updateScimUser invoke OffboardingHooks on active: true -> false transition
+  const activeUser1 = idm.provisionScimUser(
+    'abcd1234',
+    parseScimUserPayload({
+      id: 'usr_alice',
+      externalId: 'ext-alice',
+      userName: 'alice@acme.example',
+      name: { givenName: 'Alice', familyName: 'Smith' },
+      active: true,
+      groups: ['engineering'],
+    }),
+  );
+  assert.equal(activeUser1.active, true);
+
+  const replaceEvents: string[] = [];
+  const replacedInactive = await idm.replaceScimUser(
+    'abcd1234',
+    activeUser1.id,
+    { ...activeUser1, active: false },
+    {
+      onRevokeSessions: (uid) => {
+        replaceEvents.push(`sessions:${uid}`);
+      },
+      onRevokeConnectorTokens: (uid) => {
+        replaceEvents.push(`tokens:${uid}`);
+      },
+      onStopUserBotComputers: (uid) => {
+        replaceEvents.push(`computers:${uid}`);
+      },
+    },
+  );
+  assert.equal(replacedInactive.active, false);
+  assert.equal(idm.isEmailDenied('alice@acme.example'), true);
+  assert.deepEqual(replaceEvents, ['sessions:usr_alice', 'tokens:usr_alice', 'computers:usr_alice']);
+
+  // Calling replaceScimUser again while already inactive does NOT double-fire hooks
+  await idm.replaceScimUser(
+    'abcd1234',
+    activeUser1.id,
+    { ...replacedInactive, active: false },
+    {
+      onRevokeSessions: () => {
+        replaceEvents.push('unexpected');
+      },
+      onRevokeConnectorTokens: () => {},
+      onStopUserBotComputers: () => {},
+    },
+  );
+  assert.equal(replaceEvents.length, 3);
+
+  // updateScimUser active: true -> false invokes OffboardingHooks
+  const activeUser2 = idm.provisionScimUser(
+    'abcd1234',
+    parseScimUserPayload({
+      id: 'usr_bob',
+      userName: 'bob@acme.example',
+      name: { givenName: 'Bob', familyName: 'Jones' },
+      active: true,
+    }),
+  );
+  const updateEvents: string[] = [];
+  const updatedInactive = await idm.updateScimUser(
+    'abcd1234',
+    activeUser2.id,
+    { active: false },
+    {
+      onRevokeSessions: (uid) => {
+        updateEvents.push(`sessions:${uid}`);
+      },
+      onRevokeConnectorTokens: (uid) => {
+        updateEvents.push(`tokens:${uid}`);
+      },
+      onStopUserBotComputers: (uid) => {
+        updateEvents.push(`computers:${uid}`);
+      },
+    },
+  );
+  assert.equal(updatedInactive.active, false);
+  assert.equal(idm.isEmailDenied('bob@acme.example'), true);
+  assert.deepEqual(updateEvents, ['sessions:usr_bob', 'tokens:usr_bob', 'computers:usr_bob']);
+
+  // 7d. Complex RFC 7644 SCIM 2.0 filter expressions (logical and/or/not/parens, all ops, dotted & array paths)
+  const sampleUsers = [
+    {
+      id: 'u1',
+      userName: 'alice@acme.com',
+      active: true,
+      externalId: 'ext-1',
+      score: 90,
+      createdAt: '2026-01-15T10:00:00Z',
+      name: { givenName: 'Alice', familyName: 'Smith' },
+      emails: [
+        { value: 'a@b.com', type: 'work', primary: true },
+        { value: 'alice.personal@gmail.com', type: 'home', primary: false },
+      ],
+    },
+    {
+      id: 'u2',
+      userName: 'bob@acme.com',
+      active: false,
+      score: 50,
+      createdAt: '2026-06-01T10:00:00Z',
+      name: { givenName: 'Bob', familyName: 'Smithton' },
+      emails: [{ value: 'bob@acme.com', type: 'work', primary: true }],
+    },
+    {
+      id: 'u3',
+      userName: 'carol@partner.io',
+      active: true,
+      externalId: 'ext-3',
+      score: 75,
+      createdAt: '2026-03-10T10:00:00Z',
+      name: { givenName: 'Carol', familyName: 'Zephyr' },
+      emails: [{ value: 'carol@partner.io', type: 'work', primary: true }],
+    },
+  ];
+
+  // Multi-valued array traversal: emails.value eq "a@b.com"
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'emails.value eq "a@b.com"').map((u) => u.id),
+    ['u1'],
+  );
+
+  // Nested dotted path + logical and/or/not/parentheses
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'name.familyName sw "Smi" and active eq true').map((u) => u.id),
+    ['u1'],
+  );
+  assert.deepEqual(
+    filterScimResources(sampleUsers, '(name.familyName sw "Smi" and active eq false) or userName ew ".io"').map((u) => u.id),
+    ['u2', 'u3'],
+  );
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'not (active eq false) and externalId pr').map((u) => u.id),
+    ['u1', 'u3'],
+  );
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'userName ne "alice@acme.com" and active eq true').map((u) => u.id),
+    ['u3'],
+  );
+
+  // Numeric & ISO date comparisons: gt, ge, lt, le
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'score gt 60 and score le 90').map((u) => u.id),
+    ['u1', 'u3'],
+  );
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'score ge 75 and score lt 90').map((u) => u.id),
+    ['u3'],
+  );
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'createdAt gt "2026-02-01T00:00:00Z" and createdAt lt "2026-05-01T00:00:00Z"').map((u) => u.id),
+    ['u3'],
+  );
+
+  // ValuePath filter on multi-valued emails
+  assert.deepEqual(
+    filterScimResources(sampleUsers, 'emails[type eq "home" and value ew "gmail.com"]').map((u) => u.id),
+    ['u1'],
+  );
+
+  // Manager queryScimUsers supports dotted paths like emails.value and name.familyName directly
+  const qRes = idm.queryScimUsers('abcd1234', {
+    filter: 'emails.value eq "alice@acme.example" and name.familyName sw "Smi"',
+  });
+  assert.equal(qRes.totalResults, 1);
+  assert.equal(qRes.Resources[0]?.userName, 'alice@acme.example');
+
+  // Invalid filter syntax throws SCIM_INVALID_FILTER
+  assert.throws(() => filterScimResources(sampleUsers, 'userName eq "unterminated'), /SCIM_INVALID_FILTER/);
+  assert.throws(() => filterScimResources(sampleUsers, '(active eq true'), /SCIM_INVALID_FILTER/);
+  assert.throws(() => filterScimResources(sampleUsers, 'active unknownOp true'), /SCIM_INVALID_FILTER/);
+});
+

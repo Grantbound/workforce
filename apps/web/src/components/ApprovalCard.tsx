@@ -1,5 +1,6 @@
 import { formatApprovalFields, formatApprovalTitle, getCapabilityMeta } from '../friendly';
 import type { Approval } from '../types';
+import { AuthorizedViewCard } from './AuthorizedViewCard';
 import { BotAvatar } from './BotAvatar';
 
 export function ApprovalCard(props: {
@@ -41,15 +42,19 @@ export function ApprovalCard(props: {
           : meta.description}
       </div>
 
-      {fields.length > 0 && (
-        <div className="approval-kv">
-          {fields.map((row) => (
-            <div key={row.label} className="approval-kv-row">
-              <span className="approval-kv-key">{row.label}</span>
-              <span className="approval-kv-val">{row.value}</span>
-            </div>
-          ))}
-        </div>
+      {approval.authorizedView ? (
+        <AuthorizedViewCard view={approval.authorizedView} compact />
+      ) : (
+        fields.length > 0 && (
+          <div className="approval-kv">
+            {fields.map((row) => (
+              <div key={row.label} className="approval-kv-row">
+                <span className="approval-kv-key">{row.label}</span>
+                <span className="approval-kv-val">{row.value}</span>
+              </div>
+            ))}
+          </div>
+        )
       )}
 
       {canApprove ? (

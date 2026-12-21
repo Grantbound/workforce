@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { orgApiPath } from '../api';
 import { getCapabilityMeta } from '../friendly';
 
 export interface RoleDefinitionView {
@@ -120,7 +121,7 @@ export function TeamsAndAccessView(props: Props) {
     onRefresh,
     onNotify,
   } = props;
-  const orgPrefix = `/api/v1/orgs/${encodeURIComponent(orgId)}`;
+  const orgUrl = (suffix: string) => orgApiPath(suffix, orgId);
 
   // Create/Edit team state
   const [teamName, setTeamName] = useState('');
@@ -165,7 +166,7 @@ export function TeamsAndAccessView(props: Props) {
       });
       if (inspectBotId) qs.set('botId', inspectBotId);
       if (inspectChannelId) qs.set('channelId', inspectChannelId);
-      const res = await fetch(`${orgPrefix}/permissions/effective?${qs.toString()}`);
+      const res = await fetch(orgUrl(`/permissions/effective?${qs.toString()}`));
       if (res.ok) {
         const data = (await res.json()) as { report: EffectivePermissionReportView };
         setReport(data.report);
@@ -182,7 +183,7 @@ export function TeamsAndAccessView(props: Props) {
     setSessionTargetUserId(targetUid);
     setLoadingSessions(true);
     try {
-      const res = await fetch(`${orgPrefix}/users/${encodeURIComponent(targetUid)}/sessions`);
+      const res = await fetch(orgUrl(`/users/${encodeURIComponent(targetUid)}/sessions`));
       if (res.ok) {
         const data = (await res.json()) as { sessions: UserSessionView[] };
         setSessions(data.sessions);
@@ -201,7 +202,7 @@ export function TeamsAndAccessView(props: Props) {
       if (!window.confirm('Revoke all active sessions for this user? They will need to sign in again.')) return;
     }
     const qs = prefix ? `?prefix=${encodeURIComponent(prefix)}` : uid === activeUser.id ? '?keepCurrent=1' : '';
-    const res = await fetch(`${orgPrefix}/users/${encodeURIComponent(uid)}/sessions${qs}`, {
+    const res = await fetch(orgUrl(`/users/${encodeURIComponent(uid)}/sessions${qs}`), {
       method: 'DELETE',
     });
     if (res.ok) {
@@ -218,7 +219,7 @@ export function TeamsAndAccessView(props: Props) {
     if (!teamName.trim()) return;
     setSavingGroup(true);
     try {
-      const res = await fetch(`${orgPrefix}/groups`, {
+      const res = await fetch(orgUrl('/groups'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -247,7 +248,7 @@ export function TeamsAndAccessView(props: Props) {
   async function handleSaveGroupEdit(groupId: string) {
     setSavingGroup(true);
     try {
-      const res = await fetch(`${orgPrefix}/groups/${encodeURIComponent(groupId)}`, {
+      const res = await fetch(orgUrl(`/groups/${encodeURIComponent(groupId)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -272,7 +273,7 @@ export function TeamsAndAccessView(props: Props) {
 
   async function handleDeleteGroup(g: GroupView) {
     if (!confirm(`Delete team "${g.name}" (@${g.slug})?`)) return;
-    const res = await fetch(`${orgPrefix}/groups/${encodeURIComponent(g.id)}`, {
+    const res = await fetch(orgUrl(`/groups/${encodeURIComponent(g.id)}`), {
       method: 'DELETE',
     });
     if (res.ok) {
@@ -290,7 +291,7 @@ export function TeamsAndAccessView(props: Props) {
       onNotify('Password must be at least 8 characters.');
       return;
     }
-    const res = await fetch(`${orgPrefix}/auth/password`, {
+    const res = await fetch(orgUrl('/auth/password'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetUserId: resetPwdUserId, newPassword: resetPwdValue }),
@@ -309,7 +310,7 @@ export function TeamsAndAccessView(props: Props) {
     if (!confirm(`Offboard ${u.displayName}? This deactivates the account, revokes sessions & OAuth apps, pauses routines, and freezes personal coworkers.`)) {
       return;
     }
-    const res = await fetch(`${orgPrefix}/users/${encodeURIComponent(u.id)}/offboard`, {
+    const res = await fetch(orgUrl(`/users/${encodeURIComponent(u.id)}/offboard`), {
       method: 'POST',
     });
     if (res.ok) {

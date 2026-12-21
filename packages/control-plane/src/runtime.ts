@@ -8,7 +8,13 @@ import {
   type ChatMessage,
 } from '@grantbound/workforce-bot-runtime';
 import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforce-computer-supervisor';
-import { ConnectorRegistry, KmsSecretBroker } from '@grantbound/workforce-connectors';
+import {
+  BUILTIN_ENTERPRISE_CONNECTORS,
+  ConnectorRegistry,
+  KmsSecretBroker,
+  type KmsProviderKind,
+  type KmsSecretBrokerOptions,
+} from '@grantbound/workforce-connectors';
 import { EnterpriseIdentityManager, type IdentityProviderRecord } from '@grantbound/workforce-identity';
 import {
   isLoopbackUrl,
@@ -34,6 +40,7 @@ import {
 import { chunkTextForAgUi, type ActiveRunState, type AgUiEvent } from './agui.js';
 import { createWorkforceAdminHandlers } from './bot-admin.js';
 import { MessagingBridgeManager } from './bridges.js';
+import { projectAuthorizedView } from './generative-ui.js';
 import { executeTypedBotHandoff } from './handoff.js';
 import {
   CORE_CAPABILITY_IDS,
@@ -43,12 +50,14 @@ import {
   WORKFORCE_MANAGE_BUNDLE_ID,
 } from './kernel.js';
 import { KillSwitchController, type KillResult } from './kill-switch.js';
+import { logStructured, WorkforceTracer } from './observability.js';
+import type { PostgresWorkforceStore } from './postgres-adapter.js';
+import { WebPushService, type PushSubscriptionRecord, type VapidKeyPair } from './push.js';
 import { InProcessRealtimeBus, type RealtimeBus } from './realtime.js';
 import { RoutineScheduler } from './routines.js';
 import { S3WormArchiver, type S3ArchiveResult } from './s3-archiver.js';
 import { BotWorkspaceSandbox } from './sandbox.js';
 import { SiemPushForwarder } from './siem.js';
-import { WorkforceTracer } from './observability.js';
 import { WorkforceStore, type PersistedModelEndpoint, type WorkforceBackupSnapshot } from './store.js';
 import type {
   BotProfile,
@@ -94,6 +103,9 @@ export interface WorkforceEngineOptions {
   modelRouter?: ModelRouter;
   realtime?: RealtimeBus;
   s3Archiver?: S3WormArchiver;
+  pgStore?: PostgresWorkforceStore;
+  zdrRequired?: boolean;
+  pushService?: WebPushService;
 }
 
 export interface SendMessageResult {
@@ -124,6 +136,42 @@ function loadOrCreateMasterKey(dataDir: string, explicitKey?: string): string {
   return generated;
 }
 
+function buildKmsBrokerOptionsFromEnv(masterKey: string): KmsSecretBrokerOptions & { provider: KmsProviderKind } {
+  const rawProvider = (process.env.GRANTBOUND_KMS_PROVIDER ?? 'local-aes256').trim().toLowerCase();
+  const normalized: KmsProviderKind =
+    rawProvider === 'aws-kms' || rawProvider === 'aws'
+      ? 'aws-kms'
+      : rawProvider === 'gcp-kms' || rawProvider === 'gcp'
+        ? 'gcp-kms'
+        : rawProvider === 'azure-keyvault' || rawProvider === 'azure-key-vault' || rawProvider === 'azure'
+          ? 'azure-keyvault'
+          : rawProvider === 'hashicorp-vault' || rawProvider === 'vault'
+            ? 'hashicorp-vault'
+            : 'local-aes256';
+  const keyId =
+    process.env.GRANTBOUND_KMS_KEY_ARN?.trim() ||
+    process.env.GRANTBOUND_KMS_KEY_ID?.trim() ||
+    'workforce-local-cmek-v1';
+  return {
+    provider: normalized,
+    keyId,
+    masterKey,
+    awsRegion: process.env.AWS_REGION?.trim() || process.env.GRANTBOUND_KMS_AWS_REGION?.trim(),
+    awsAccessKeyId: process.env.AWS_ACCESS_KEY_ID?.trim(),
+    awsSecretAccessKey: process.env.AWS_SECRET_ACCESS_KEY?.trim(),
+    awsSessionToken: process.env.AWS_SESSION_TOKEN?.trim(),
+    awsEndpoint: process.env.AWS_KMS_ENDPOINT?.trim(),
+    gcpAccessToken: process.env.GCP_KMS_ACCESS_TOKEN?.trim(),
+    gcpEndpoint: process.env.GCP_KMS_ENDPOINT?.trim(),
+    azureAccessToken: process.env.AZURE_KEY_VAULT_ACCESS_TOKEN?.trim(),
+    azureVaultUrl: process.env.AZURE_KEY_VAULT_URL?.trim(),
+    vaultAddr: process.env.VAULT_ADDR?.trim(),
+    vaultToken: process.env.VAULT_TOKEN?.trim(),
+    transitKey: process.env.VAULT_TRANSIT_KEY?.trim(),
+    vaultNamespace: process.env.VAULT_NAMESPACE?.trim(),
+  };
+}
+
 /**
  * Main Grantbound Workforce Engine orchestrating:
  * - @grantbound/core security kernel & Priority-50 external-input guardrails
@@ -139,6 +187,7 @@ export class WorkforceEngine {
   readonly orgId: string;
   readonly dataDir: string;
   readonly store: WorkforceStore;
+  readonly pgStore?: PostgresWorkforceStore;
   readonly sandbox: BotWorkspaceSandbox;
   readonly supervisor: ComputerSupervisor;
   readonly connectors: ConnectorRegistry;
@@ -151,11 +200,17 @@ export class WorkforceEngine {
   readonly routines: RoutineScheduler;
   readonly bridges: MessagingBridgeManager;
   readonly tracer: WorkforceTracer;
+  readonly pushService: WebPushService;
   readonly s3Archiver?: S3WormArchiver;
+  readonly allowSimulated: boolean;
+  readonly zdrRequired: boolean;
+  readonly kmsProvider: KmsProviderKind;
+  private readonly masterKey: string;
   private readonly activeRuns = new Map<string, ActiveRunState>();
   private readonly resolvingApprovals = new Set<string>();
   private readonly tempSandboxDir?: string;
   private readonly siemForwarder?: SiemPushForwarder;
+  private s3ArchiveTimer?: ReturnType<typeof setInterval>;
 
   listActiveRuns(): ActiveRunState[] {
     return [...this.activeRuns.values()];
@@ -201,6 +256,17 @@ export class WorkforceEngine {
         eventType: event.type,
         payload: event,
       });
+      if (this.pgStore) {
+        void this.pgStore
+          .appendRunEvent({
+            orgId: this.orgId,
+            channelId: event.threadId,
+            runId: event.runId,
+            eventType: event.type,
+            payload: event,
+          })
+          .catch(() => {});
+      }
     } catch {
       // Never fail a live turn if event log append fails on shutdown
     }
@@ -209,12 +275,16 @@ export class WorkforceEngine {
   constructor(options: WorkforceEngineOptions) {
     this.orgId = options.orgId ?? 'default';
     this.dataDir = options.dataDir;
+    this.pgStore = options.pgStore;
+    this.allowSimulated = options.allowSimulated ?? (process.env.GRANTBOUND_ALLOW_SIMULATED !== 'false');
+    this.zdrRequired = options.zdrRequired ?? (process.env.GRANTBOUND_ZDR_REQUIRED === 'true');
     const isMemory = options.dataDir === ':memory:';
     const wsDbPath = isMemory ? ':memory:' : join(options.dataDir, 'workspace.db');
     const gbDbPath = isMemory ? ':memory:' : join(options.dataDir, 'grantbound.db');
     const sandboxDir = isMemory ? `/tmp/gb-ws-sandbox-${randomUUID()}` : join(options.dataDir, 'sandboxes');
     if (isMemory) this.tempSandboxDir = sandboxDir;
     const masterKey = loadOrCreateMasterKey(options.dataDir, options.masterKey ?? options.assertionSigningKey);
+    this.masterKey = masterKey;
 
     this.tracer = new WorkforceTracer();
     this.s3Archiver = options.s3Archiver ?? S3WormArchiver.fromEnv();
@@ -272,12 +342,28 @@ export class WorkforceEngine {
     this.supervisor = new ComputerSupervisor({
       masterKey,
       driver: configuredDriver,
-      allowSimulated: options.allowSimulated ?? (process.env.GRANTBOUND_ALLOW_SIMULATED !== 'false'),
+      allowSimulated: this.allowSimulated,
       allowUnsandboxedSubprocess:
         options.allowUnsandboxedSubprocess ?? (process.env.GRANTBOUND_ALLOW_UNSANDBOXED_SUBPROCESS === 'true'),
+      enableLiveFetch: process.env.GRANTBOUND_LIVE_FETCH === 'true',
+      enableLiveBrowser: process.env.GRANTBOUND_LIVE_BROWSER === 'true',
+      cdpEndpoint: process.env.GRANTBOUND_CDP_ENDPOINT?.trim() || undefined,
+      containerImage: process.env.GRANTBOUND_SANDBOX_IMAGE?.trim() || undefined,
+      authorizeForceRelease: (actorUserId) => {
+        const u = this.store.getUser(actorUserId, this.orgId);
+        return Boolean(u && u.active && this.kernel.isOrgAdmin(u));
+      },
     });
-    this.connectors = new ConnectorRegistry();
-    this.vault = new KmsSecretBroker({ provider: 'local-aes256', keyId: 'workforce-local-cmek-v1', masterKey });
+    this.connectors = new ConnectorRegistry(BUILTIN_ENTERPRISE_CONNECTORS, { allowSimulated: this.allowSimulated });
+    const kmsOpts = buildKmsBrokerOptionsFromEnv(masterKey);
+    this.kmsProvider = kmsOpts.provider;
+    this.vault = new KmsSecretBroker(kmsOpts);
+    this.pushService =
+      options.pushService ??
+      new WebPushService({
+        loadVapid: () => this.store.getKvState<VapidKeyPair>(this.orgId, 'vapid_keypair'),
+        saveVapid: (kp) => this.store.saveKvState(this.orgId, 'vapid_keypair', kp),
+      });
     this.identity = new EnterpriseIdentityManager({
       masterKey,
       scimBearerToken: options.scimBearerToken ?? process.env.GRANTBOUND_SCIM_TOKEN,
@@ -308,6 +394,8 @@ export class WorkforceEngine {
       supervisor: this.supervisor,
       connectors: this.connectors,
       vault: this.vault,
+      allowSimulated: this.allowSimulated,
+      tracer: this.tracer,
       memoryHandlers: {
         proposeMemory: (input) => {
           const item = this.proposeMemory({
@@ -422,12 +510,16 @@ export class WorkforceEngine {
             botId: targetBot.id,
             channelId: targetChannel.id,
             ownerUserId: targetBot.ownerUserId,
-            triggerKind: 'interval',
-            intervalMs: Math.max(60_000, Math.round((input.intervalMinutes ?? 60) * 60_000)),
+            triggerKind: input.cronExpression ? 'cron' : 'interval',
+            intervalMs: input.cronExpression
+              ? undefined
+              : Math.max(60_000, Math.round((input.intervalMinutes ?? 60) * 60_000)),
+            cronExpression: input.cronExpression,
+            timezone: input.timezone,
             prompt: input.prompt,
             maxDailyUsd: input.maxDailyUsd ?? 2,
           });
-          return { routineId: r.id, name: r.name, botId: r.botId, channelId: r.channelId };
+          return { routineId: r.id, name: r.name, botId: r.botId, channelId: r.channelId, triggerKind: r.triggerKind };
         },
         registerMcp: (input) => {
           const c = this.connectors.registerCustomMcpServer({
@@ -467,6 +559,22 @@ export class WorkforceEngine {
 
     this.hydrateRuntimeState();
     this.ensureDefaultGroups();
+
+    const s3IntervalMs = Number(process.env.S3_ARCHIVE_INTERVAL_MS ?? 0);
+    if (this.s3Archiver && Number.isFinite(s3IntervalMs) && s3IntervalMs >= 60_000) {
+      this.s3ArchiveTimer = setInterval(() => {
+        const events = this.store.listAuditEvents(this.orgId, 5000);
+        if (events.length > 0) {
+          void this.s3Archiver?.archiveAuditEvents(this.orgId, events).catch((err) => {
+            logStructured('warn', 's3_worm_archive.scheduled_failed', {
+              orgId: this.orgId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      }, s3IntervalMs);
+      this.s3ArchiveTimer.unref();
+    }
   }
 
   private getVaultDlpSecrets(): Array<{ name: string; value: string }> {
@@ -550,7 +658,7 @@ export class WorkforceEngine {
       'connectors_state',
     );
     if (persistedConnectors) {
-      this.connectors.importState(persistedConnectors);
+      this.connectors.importState(persistedConnectors, { encryptionKey: this.masterKey });
     }
     const persistedIdps = this.store.getKvState<IdentityProviderRecord[]>(this.orgId, 'idp_providers');
     if (persistedIdps && Array.isArray(persistedIdps)) {
@@ -573,7 +681,11 @@ export class WorkforceEngine {
   }
 
   persistConnectorsState(): void {
-    this.store.saveKvState(this.orgId, 'connectors_state', this.connectors.exportState());
+    this.store.saveKvState(
+      this.orgId,
+      'connectors_state',
+      this.connectors.exportState({ includeTokens: true, encryptionKey: this.masterKey }),
+    );
   }
 
   persistIdentityState(): void {
@@ -1089,6 +1201,10 @@ export class WorkforceEngine {
   }
 
   close(): void {
+    if (this.s3ArchiveTimer) {
+      clearInterval(this.s3ArchiveTimer);
+      this.s3ArchiveTimer = undefined;
+    }
     this.routines.stop();
     this.bridges.stopAll();
     this.siemForwarder?.stop();
@@ -1100,6 +1216,195 @@ export class WorkforceEngine {
       } catch {
         // ignore temp cleanup errors
       }
+    }
+  }
+
+  savePushSubscription(input: {
+    userId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent?: string;
+  }): PushSubscriptionRecord {
+    const rec: PushSubscriptionRecord = {
+      id: `push_${randomUUID()}`,
+      orgId: this.orgId,
+      userId: input.userId,
+      endpoint: input.endpoint,
+      p256dh: input.p256dh,
+      auth: input.auth,
+      userAgent: input.userAgent,
+      createdAt: new Date().toISOString(),
+    };
+    this.store.savePushSubscription(rec);
+    if (this.pgStore) {
+      void this.pgStore.savePushSubscription(rec).catch(() => {});
+    }
+    return rec;
+  }
+
+  deletePushSubscription(endpoint: string): boolean {
+    const ok = this.store.deletePushSubscription(endpoint, this.orgId);
+    if (this.pgStore) {
+      void this.pgStore.deletePushSubscription(endpoint).catch(() => {});
+    }
+    return ok;
+  }
+
+  async notifyPendingApprovalPush(approval: PendingApproval): Promise<number> {
+    if (process.env.GRANTBOUND_DISABLE_PUSH_OUTBOUND === 'true') return 0;
+    const channel = this.store.getChannel(approval.channelId, this.orgId);
+    const bot = this.store.getBot(approval.botId, this.orgId);
+    const targetUserIds = channel ? channel.memberUserIds : [approval.actorUserId];
+    const subs = this.store.listPushSubscriptions(this.orgId, targetUserIds);
+    if (subs.length === 0) return 0;
+    let delivered = 0;
+    for (const sub of subs) {
+      const res = await this.pushService.sendNotification(sub, {
+        title: `Approval needed: ${bot?.name ?? approval.botId}`,
+        body: `${approval.capability}: ${approval.reason}`,
+        tag: `approval:${approval.requestId}`,
+        url: `/?approval=${encodeURIComponent(approval.requestId)}`,
+        data: { requestId: approval.requestId, channelId: approval.channelId, capability: approval.capability },
+      });
+      if (res.ok) {
+        delivered += 1;
+      } else if (res.expired) {
+        this.deletePushSubscription(sub.endpoint);
+      }
+    }
+    return delivered;
+  }
+
+  async setVaultSecretAsync(input: {
+    name: string;
+    plaintext: string;
+    allowTargets: string[];
+  }): Promise<void> {
+    if (this.kmsProvider === 'local-aes256') {
+      this.vault.setSecret(this.orgId, input.name, input.plaintext, input.allowTargets);
+    } else {
+      await this.vault.setSecretAsync(this.orgId, input.name, input.plaintext, input.allowTargets);
+    }
+    const rec = this.vault.getSecretRecord(this.orgId, input.name);
+    if (rec) {
+      this.store.saveVaultSecret(rec);
+    }
+  }
+
+  startConnectorOAuth(params: {
+    userId: string;
+    connectorId: string;
+    redirectUri: string;
+    clientId: string;
+    authorizationEndpoint: string;
+    tokenEndpoint: string;
+    scope?: string;
+  }): { authorizeUrl: string; state: string } {
+    const res = this.connectors.startOAuthFlow({
+      orgId: this.orgId,
+      userId: params.userId,
+      connectorId: params.connectorId,
+      redirectUri: params.redirectUri,
+      clientId: params.clientId,
+      authorizationEndpoint: params.authorizationEndpoint,
+      tokenEndpoint: params.tokenEndpoint,
+      scope: params.scope,
+    });
+    return { authorizeUrl: res.authorizeUrl, state: res.state };
+  }
+
+  async completeConnectorOAuth(params: {
+    state: string;
+    code: string;
+    clientSecret?: string;
+  }): Promise<{ orgId: string; userId: string; connectorId: string }> {
+    const res = await this.connectors.completeOAuthCallback(params);
+    this.persistConnectorsState();
+    return res;
+  }
+
+  async interactiveComputerAction(params: {
+    actorUserId: string;
+    botId: string;
+    scopeKey: string;
+    action: 'navigate' | 'click' | 'type' | 'screenshot' | 'shell';
+    url?: string;
+    selector?: string;
+    text?: string;
+    command?: string;
+  }): Promise<Record<string, unknown>> {
+    const actor = this.store.getUser(params.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${params.actorUserId}`);
+    const bot = this.store.getBot(params.botId, this.orgId);
+    if (!bot || !this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_NOT_ACCESSIBLE: ${params.botId}`);
+    }
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED');
+    }
+    const sandboxRoot = this.sandbox.sandboxRoot(bot.id, params.scopeKey);
+    const record = this.supervisor.ensure({
+      orgId: this.orgId,
+      botId: bot.id,
+      scopeKey: params.scopeKey,
+      egressPolicy: {
+        mode: bot.egressPolicy,
+        allowlistHosts: bot.egressAllowlist ?? [],
+      },
+      sandboxDir: sandboxRoot,
+    });
+    if (record.controlledByUserId !== actor.id) {
+      throw new Error('COMPUTER_TAKEOVER_REQUIRED: Click "Take Over Screen" before sending interactive input.');
+    }
+    const entry = this.supervisor.getRuntime(this.orgId, bot.id, params.scopeKey);
+    if (!entry) {
+      throw new Error(`COMPUTER_NOT_PROVISIONED:${bot.id}:${params.scopeKey}`);
+    }
+    const token = this.supervisor.tokenFor(this.orgId, bot.id, params.scopeKey);
+    const span = this.tracer.startSpan('computer.interactive_action', {
+      orgId: this.orgId,
+      botId: bot.id,
+      actorUserId: actor.id,
+      action: params.action,
+    });
+    try {
+      let result: Record<string, unknown>;
+      if (params.action === 'navigate') {
+        if (!params.url) throw new Error('URL_REQUIRED');
+        const nav = await entry.runtime.navigateAsync(token, params.url);
+        result = { ok: nav.decision.allowed, decision: nav.decision, page: nav.page };
+      } else if (params.action === 'click') {
+        if (!params.selector) throw new Error('SELECTOR_REQUIRED');
+        result = (await entry.runtime.clickAsync(token, params.selector)) as unknown as Record<string, unknown>;
+      } else if (params.action === 'type') {
+        if (!params.selector || params.text === undefined) throw new Error('SELECTOR_AND_TEXT_REQUIRED');
+        result = (await entry.runtime.typeAsync(token, params.selector, params.text)) as unknown as Record<string, unknown>;
+      } else if (params.action === 'screenshot') {
+        result = (await entry.runtime.screenshotAsync(token)) as unknown as Record<string, unknown>;
+      } else {
+        if (!params.command) throw new Error('COMMAND_REQUIRED');
+        result = entry.runtime.executeShell(token, params.command) as unknown as Record<string, unknown>;
+      }
+      this.store.appendAuditEvent({
+        orgId: this.orgId,
+        botId: bot.id,
+        actorId: actor.id,
+        initiatorKind: 'person',
+        credentialKind: 'local_session',
+        guardrailTriggered: false,
+        capability: `computer_interactive_${params.action}`,
+        decision: 'allowed',
+        summary: `Human takeover ${params.action} on ${bot.name} (${params.scopeKey})`,
+      });
+      span.end('OK');
+      const snapshot = this.supervisor
+        .listSnapshots(this.orgId)
+        .find((s) => s.botId === bot.id && s.scopeKey === params.scopeKey);
+      return { ...result, snapshot };
+    } catch (err) {
+      span.end('ERROR', { error: err instanceof Error ? err.message : String(err) });
+      throw err;
     }
   }
 
@@ -1951,6 +2256,14 @@ export class WorkforceEngine {
       });
     };
     setRunStep('Thinking');
+    const turnSpan = this.tracer.startSpan('workforce.bot_turn', {
+      orgId: this.orgId,
+      channelId: channel.id,
+      botId: bot.id,
+      actorUserId: actor.id,
+      initiatorKind,
+      zdrRequired: this.zdrRequired,
+    });
 
     try {
       this.realtime.publish(channel.id, 'run_started', {
@@ -2068,6 +2381,7 @@ export class WorkforceEngine {
         toolDeferralThreshold: 40,
         sensitivity: effectiveSensitivity,
         preferredEndpointId: bot.modelEndpointId,
+        requireZdr: this.zdrRequired,
         budgetPolicy: effectiveBudgetPolicy,
         enableDlp: true,
         extraSecrets: vaultSecrets,
@@ -2371,6 +2685,12 @@ export class WorkforceEngine {
               status: 'pending',
               createdAt: new Date().toISOString(),
             };
+            approval.authorizedView = projectAuthorizedView({
+              id: `view_${req.requestId}`,
+              capability: capName,
+              input: args,
+              approval,
+            });
             pendingApprovals.push(approval);
             deferredCallByRequestId.set(req.requestId, toolCallId);
             this.store.savePendingApproval(approval);
@@ -2395,6 +2715,14 @@ export class WorkforceEngine {
               value: { approval: publicApproval },
               timestamp: Date.now(),
             });
+            this.emitAgUi({
+              ...baseAgUi,
+              type: 'CUSTOM',
+              name: 'grantbound.authorized_view',
+              value: { view: approval.authorizedView, requestId: approval.requestId },
+              timestamp: Date.now(),
+            });
+            void this.notifyPendingApprovalPush(approval).catch(() => {});
             this.emitAgUi({
               ...baseAgUi,
               type: 'TOOL_CALL_RESULT',
@@ -2556,6 +2884,15 @@ export class WorkforceEngine {
         timestamp: Date.now(),
       });
 
+      turnSpan.end('OK', { pendingApprovals: pendingApprovals.length });
+      logStructured('info', 'bot_turn.completed', {
+        orgId: this.orgId,
+        runId,
+        botId: bot.id,
+        channelId: channel.id,
+        pendingApprovals: pendingApprovals.length,
+      });
+
       const reply: ChannelMessage = {
         id: replyId,
         orgId: this.orgId,
@@ -2565,6 +2902,7 @@ export class WorkforceEngine {
         authorName: bot.name,
         content: finalReplyText,
         runId,
+        authorizedView: pendingApprovals[0]?.authorizedView,
         createdAt: new Date().toISOString(),
       };
       this.store.appendMessage(reply);
@@ -2583,6 +2921,14 @@ export class WorkforceEngine {
       this.realtime.publish(channel.id, 'run_completed', { runId, botId: bot.id });
       return { reply, pendingApproval: firstPending, pendingApprovals };
     } catch (err) {
+      turnSpan.end('ERROR', { error: err instanceof Error ? err.message : String(err) });
+      logStructured('error', 'bot_turn.failed', {
+        orgId: this.orgId,
+        runId,
+        botId: bot.id,
+        channelId: channel.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
       this.emitAgUi({
         ...baseAgUi,
         type: 'RUN_ERROR',

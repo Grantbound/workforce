@@ -8,9 +8,14 @@ import {
   verify as cryptoVerify,
 } from 'node:crypto';
 import {
+  buildSamlAuthnRequest,
+  buildSamlSpMetadata,
   verifySaml2Response,
   signSaml2Xml,
   canonicalizeXmlElement,
+  type BuildSamlAuthnRequestOptions,
+  type BuildSamlSpMetadataOptions,
+  type SamlAuthnRequestResult,
   type SamlVerifiedClaims,
   type VerifySaml2Options,
   type XmlElementNode,
@@ -55,9 +60,14 @@ import {
 } from './ssrf.js';
 
 export {
+  buildSamlAuthnRequest,
+  buildSamlSpMetadata,
   verifySaml2Response,
   signSaml2Xml,
   canonicalizeXmlElement,
+  type BuildSamlAuthnRequestOptions,
+  type BuildSamlSpMetadataOptions,
+  type SamlAuthnRequestResult,
   type SamlVerifiedClaims,
   type VerifySaml2Options,
   type XmlElementNode,
@@ -127,12 +137,22 @@ export interface IdentityProviderRecord {
   encryptedSecret?: { iv: string; tag: string; ciphertext: string };
   /** X.509 PEM certificate of the SAML 2.0 Identity Provider for XMLDSig verification. */
   idpCertificatePem?: string;
+  /** Optional SAML 2.0 Single Sign-On endpoint URL (defaults to `issuerUrl` if omitted). */
+  samlSsoUrl?: string;
   /** Expected SAML AudienceRestriction URI (SP Entity ID). */
   samlAudience?: string;
   /** Expected SAML Assertion Consumer Service (ACS) Destination URL. */
   samlAcsUrl?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface SamlAuthStartResult {
+  redirectUrl: string;
+  requestId: string;
+  samlRequestBase64: string;
+  ssoUrl: string;
+  relayState?: string;
 }
 
 export interface OffboardingHooks {
@@ -172,6 +192,7 @@ export interface EnterpriseIdentityManagerOptions {
   authorize?: IdentityAuthorizeHook;
   /**
    * When true, all provider mutations require an `authorize` hook and refuse legacy `actorIsAdmin`/`actorRoles` fallbacks.
+   * Defaults to false for backwards compatibility with unit tests; production deployments SHOULD inject `authorize` and set `strictAuthorize: true`.
    */
   strictAuthorize?: boolean;
   /**
@@ -215,8 +236,24 @@ export function verifyJwtWithJwks(params: {
   const parts = params.token.split('.');
   if (parts.length !== 3) throw new Error('JWT_MALFORMED');
   const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
-  const header = JSON.parse(base64UrlToBuffer(headerB64).toString('utf8')) as { alg?: string; kid?: string };
-  const payload = JSON.parse(base64UrlToBuffer(payloadB64).toString('utf8')) as Record<string, unknown>;
+  if (!headerB64 || !payloadB64 || !sigB64) throw new Error('JWT_MALFORMED');
+
+  let header: { alg?: string; kid?: string };
+  let payload: Record<string, unknown>;
+  try {
+    const parsedHeader = JSON.parse(base64UrlToBuffer(headerB64).toString('utf8')) as unknown;
+    const parsedPayload = JSON.parse(base64UrlToBuffer(payloadB64).toString('utf8')) as unknown;
+    if (!parsedHeader || typeof parsedHeader !== 'object' || Array.isArray(parsedHeader)) {
+      throw new Error('JWT_MALFORMED');
+    }
+    if (!parsedPayload || typeof parsedPayload !== 'object' || Array.isArray(parsedPayload)) {
+      throw new Error('JWT_MALFORMED');
+    }
+    header = parsedHeader as { alg?: string; kid?: string };
+    payload = parsedPayload as Record<string, unknown>;
+  } catch {
+    throw new Error('JWT_MALFORMED');
+  }
 
   const alg = header.alg ?? '';
   if (alg !== 'RS256' && alg !== 'RS384' && alg !== 'RS512' && alg !== 'ES256') {
@@ -249,7 +286,10 @@ export function verifyJwtWithJwks(params: {
   if (!verified) throw new Error('JWT_INVALID_SIGNATURE');
 
   const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === 'number' && payload.exp < nowSec - 60) {
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
+    throw new Error('JWT_MISSING_EXP');
+  }
+  if (payload.exp < nowSec - 60) {
     throw new Error('JWT_EXPIRED');
   }
   if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 60) {
@@ -275,12 +315,15 @@ export function verifyJwtWithJwks(params: {
   return payload;
 }
 
+const JWKS_CACHE_TTL_MS = 10 * 60_000;
+const SAML_REQUEST_TTL_MS = 10 * 60_000;
+
 /**
  * Enterprise Identity, OIDC PKCE SSO, SAML 2.0 XMLDSig & SCIM 2.0 Engine.
  * - Domain-based OIDC / SAML 2.0 provider registry with encrypted IdP secrets.
  * - DNS-pinned SSRF protection on all outbound OIDC discovery, token, JWKS, and userinfo requests.
  * - Grantbound Core `authorize` policy hook for all IdP CRUD mutations.
- * - Full SAML 2.0 XMLDSig RSA-SHA256/384/512 verification with C14N and XSW defenses.
+ * - Full SAML 2.0 SP lifecycle (AuthnRequest, SP Metadata, replay cache, XMLDSig RSA-SHA256/384/512 with C14N and XSW defenses).
  * - Full RFC 7643/7644 SCIM 2.0 Users & Groups provisioning, PATCH, and instant deprovisioning.
  * - Fail-closed startup guard: refuses unauthenticated single-user mode on public internet URLs.
  */
@@ -296,6 +339,12 @@ export class EnterpriseIdentityManager {
   private readonly allowLoopbackForTest: boolean;
   private readonly resolveDns?: (hostname: string) => Promise<DnsResolvedAddress[]>;
   private readonly discoveryCache = new Map<string, { doc: OidcDiscoveryDocument; fetchedAt: number }>();
+  private readonly jwksCache = new Map<string, { keys: Array<Record<string, unknown>>; fetchedAtMs: number }>();
+  private readonly seenSamlAssertions = new Map<string, number>();
+  private readonly pendingSamlRequests = new Map<
+    string,
+    { orgId: string; providerId: string; acsUrl: string; expiresAtMs: number }
+  >();
 
   constructor(options: EnterpriseIdentityManagerOptions) {
     this.encryptionKey = createHash('sha256').update(options.masterKey).digest();
@@ -408,6 +457,7 @@ export class EnterpriseIdentityManager {
     clientId?: string;
     clientSecretOrCert?: string;
     idpCertificatePem?: string;
+    samlSsoUrl?: string;
     samlAudience?: string;
     samlAcsUrl?: string;
     authorize?: IdentityAuthorizeHook;
@@ -444,6 +494,7 @@ export class EnterpriseIdentityManager {
         ? this.encryptSecret(input.orgId, input.id, input.clientSecretOrCert)
         : undefined,
       ...(input.idpCertificatePem ? { idpCertificatePem: input.idpCertificatePem } : {}),
+      ...(input.samlSsoUrl ? { samlSsoUrl: input.samlSsoUrl } : {}),
       ...(input.samlAudience ? { samlAudience: input.samlAudience } : {}),
       ...(input.samlAcsUrl ? { samlAcsUrl: input.samlAcsUrl } : {}),
       createdAt: new Date().toISOString(),
@@ -466,6 +517,7 @@ export class EnterpriseIdentityManager {
       clientId?: string;
       clientSecretOrCert?: string;
       idpCertificatePem?: string;
+      samlSsoUrl?: string;
       samlAudience?: string;
       samlAcsUrl?: string;
       authorize?: IdentityAuthorizeHook;
@@ -497,6 +549,7 @@ export class EnterpriseIdentityManager {
 
     const prevIssuerClean = existing.issuerUrl.replace(/\/$/, '');
     const nextIssuerUrl = patch.issuerUrl ?? existing.issuerUrl;
+    const prevDoc = this.discoveryCache.get(prevIssuerClean)?.doc;
     const updated: IdentityProviderRecord = {
       ...existing,
       name: patch.name ?? existing.name,
@@ -513,6 +566,7 @@ export class EnterpriseIdentityManager {
           : existing.encryptedSecret,
       idpCertificatePem:
         patch.idpCertificatePem !== undefined ? patch.idpCertificatePem : existing.idpCertificatePem,
+      samlSsoUrl: patch.samlSsoUrl !== undefined ? patch.samlSsoUrl : existing.samlSsoUrl,
       samlAudience: patch.samlAudience !== undefined ? patch.samlAudience : existing.samlAudience,
       samlAcsUrl: patch.samlAcsUrl !== undefined ? patch.samlAcsUrl : existing.samlAcsUrl,
       updatedAt: new Date().toISOString(),
@@ -521,6 +575,7 @@ export class EnterpriseIdentityManager {
     this.providers.set(id, updated);
     this.discoveryCache.delete(prevIssuerClean);
     this.discoveryCache.delete(nextIssuerUrl.replace(/\/$/, ''));
+    if (prevDoc?.jwks_uri) this.jwksCache.delete(prevDoc.jwks_uri);
     return updated;
   }
 
@@ -556,8 +611,11 @@ export class EnterpriseIdentityManager {
     if (!existing) return false;
     if (options?.orgId && existing.orgId !== options.orgId) return false;
 
+    const prevIssuerClean = existing.issuerUrl.replace(/\/$/, '');
+    const prevDoc = this.discoveryCache.get(prevIssuerClean)?.doc;
     this.providers.delete(id);
-    this.discoveryCache.delete(existing.issuerUrl.replace(/\/$/, ''));
+    this.discoveryCache.delete(prevIssuerClean);
+    if (prevDoc?.jwks_uri) this.jwksCache.delete(prevDoc.jwks_uri);
     return true;
   }
 
@@ -714,6 +772,35 @@ export class EnterpriseIdentityManager {
     return (await res.json()) as Record<string, unknown>;
   }
 
+  private async fetchJwks(
+    jwksUri: string,
+    ssrfOpts: OidcSsrfOptions,
+    forceRefresh = false,
+  ): Promise<{ jwks: { keys: Array<Record<string, unknown>> }; fromCache: boolean }> {
+    // Always re-validate jwks_uri before returning cached keys or making outbound requests
+    await assertSafeOidcUrl(jwksUri, ssrfOpts);
+
+    if (!forceRefresh) {
+      const cached = this.jwksCache.get(jwksUri);
+      if (cached && Date.now() - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
+        return { jwks: { keys: cached.keys }, fromCache: true };
+      }
+    }
+
+    const jwksRes = await fetch(jwksUri, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!jwksRes.ok) throw new Error(`OIDC_JWKS_FETCH_FAILED_${jwksRes.status}`);
+    const jwks = (await jwksRes.json()) as { keys?: Array<Record<string, unknown>> };
+    if (!jwks || !Array.isArray(jwks.keys)) {
+      throw new Error('OIDC_JWKS_INVALID');
+    }
+
+    this.jwksCache.set(jwksUri, { keys: jwks.keys, fetchedAtMs: Date.now() });
+    return { jwks: { keys: jwks.keys }, fromCache: false };
+  }
+
   async completeOidcCallback(params: {
     providerId: string;
     code: string;
@@ -753,22 +840,26 @@ export class EnterpriseIdentityManager {
     const tokenJson = (await tokenRes.json()) as { id_token?: string; access_token?: string };
     if (!tokenJson.id_token) throw new Error('OIDC_MISSING_ID_TOKEN');
 
-    // Re-validate jwks_uri right before outbound fetch
-    await assertSafeOidcUrl(doc.jwks_uri, ssrfOpts);
-    const jwksRes = await fetch(doc.jwks_uri, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!jwksRes.ok) throw new Error(`OIDC_JWKS_FETCH_FAILED_${jwksRes.status}`);
-    const jwks = (await jwksRes.json()) as { keys: Array<Record<string, unknown>> };
-
-    const claims = verifyJwtWithJwks({
+    // Fetch JWKS via 10-minute TTL cache; auto-refresh once on unknown kid (JWT_KEY_NOT_FOUND)
+    const { jwks, fromCache } = await this.fetchJwks(doc.jwks_uri, ssrfOpts, false);
+    const verifyParams = {
       token: tokenJson.id_token,
-      jwks,
       expectedIssuer: doc.issuer || provider.issuerUrl,
       expectedAudience: provider.clientId,
       expectedNonce: params.expectedNonce,
-    });
+    };
+
+    let claims: Record<string, unknown>;
+    try {
+      claims = verifyJwtWithJwks({ ...verifyParams, jwks });
+    } catch (err) {
+      if (fromCache && err instanceof Error && err.message === 'JWT_KEY_NOT_FOUND') {
+        const refreshed = await this.fetchJwks(doc.jwks_uri, ssrfOpts, true);
+        claims = verifyJwtWithJwks({ ...verifyParams, jwks: refreshed.jwks });
+      } else {
+        throw err;
+      }
+    }
 
     let mergedClaims = claims;
     const rawEmail = String(claims.email ?? claims.preferred_username ?? '').trim().toLowerCase();
@@ -802,9 +893,79 @@ export class EnterpriseIdentityManager {
     };
   }
 
+  private pruneSamlCaches(nowMs: number): void {
+    for (const [assertionId, expiresAtMs] of this.seenSamlAssertions.entries()) {
+      if (expiresAtMs <= nowMs) {
+        this.seenSamlAssertions.delete(assertionId);
+      }
+    }
+    for (const [reqId, pending] of this.pendingSamlRequests.entries()) {
+      if (pending.expiresAtMs <= nowMs) {
+        this.pendingSamlRequests.delete(reqId);
+      }
+    }
+  }
+
+  /**
+   * Starts a SAML 2.0 SP-initiated login flow for a registered SAML provider.
+   * Tracks the generated `requestId` for `InResponseTo` verification and returns
+   * both HTTP-Redirect URL and HTTP-POST Base64 payload.
+   */
+  startSamlLogin(orgId: string, idpId: string, acsUrl: string, relayState?: string): SamlAuthStartResult {
+    const provider = this.getProvider(idpId, orgId);
+    if (!provider || provider.protocol !== 'saml2') {
+      throw new Error(`SAML_PROVIDER_UNAVAILABLE: ${idpId}`);
+    }
+
+    const ssoUrl = provider.samlSsoUrl ?? provider.issuerUrl;
+    assertSafeOidcRedirectUrl(ssoUrl, { allowLoopbackForTest: this.allowLoopbackForTest });
+
+    const spEntityId = provider.samlAudience ?? acsUrl;
+    const req = buildSamlAuthnRequest({
+      issuer: spEntityId,
+      ssoUrl,
+      acsUrl,
+      relayState,
+    });
+
+    const nowMs = Date.now();
+    this.pruneSamlCaches(nowMs);
+    this.pendingSamlRequests.set(req.requestId, {
+      orgId,
+      providerId: provider.id,
+      acsUrl,
+      expiresAtMs: nowMs + SAML_REQUEST_TTL_MS,
+    });
+
+    return {
+      redirectUrl: req.redirectUrl,
+      requestId: req.requestId,
+      samlRequestBase64: req.samlRequestBase64,
+      ssoUrl: req.ssoUrl,
+      ...(req.relayState ? { relayState: req.relayState } : {}),
+    };
+  }
+
+  /**
+   * Generates SAML 2.0 Service Provider Metadata XML for a registered SAML provider.
+   */
+  getSamlSpMetadata(orgId: string, idpId: string, acsUrl: string): string {
+    const provider = this.getProvider(idpId, orgId);
+    if (!provider || provider.protocol !== 'saml2') {
+      throw new Error(`SAML_PROVIDER_UNAVAILABLE: ${idpId}`);
+    }
+    const effectiveAcsUrl = acsUrl || provider.samlAcsUrl || '';
+    const entityId = provider.samlAudience ?? effectiveAcsUrl;
+    return buildSamlSpMetadata({
+      entityId,
+      acsUrl: effectiveAcsUrl,
+    });
+  }
+
   /**
    * Cryptographically verifies a SAML 2.0 XML Response/Assertion for a registered SAML provider.
-   * Fails closed if no IdP X.509 PEM certificate is configured, or if signature/digest/timestamps/audience/domain fail.
+   * Enforces IdP X.509 certificate signature & validity dates, replay prevention (`SAML_ASSERTION_REPLAY`),
+   * `InResponseTo` pending-request validation, domain allowlist, and deprovisioned user denial.
    */
   verifySamlResponse(params: {
     providerId: string;
@@ -814,10 +975,29 @@ export class EnterpriseIdentityManager {
     expectedInResponseTo?: string;
     clockSkewSec?: number;
     nowMs?: number;
+    skipCertExpiryCheck?: boolean;
   }): SamlVerifiedClaims {
     const provider = this.providers.get(params.providerId);
     if (!provider || provider.protocol !== 'saml2') {
       throw new Error(`SAML_PROVIDER_UNAVAILABLE: ${params.providerId}`);
+    }
+
+    const nowMs = params.nowMs ?? Date.now();
+    this.pruneSamlCaches(nowMs);
+
+    if (params.expectedInResponseTo) {
+      const pending = this.pendingSamlRequests.get(params.expectedInResponseTo);
+      if (pending) {
+        if (pending.providerId !== provider.id || pending.orgId !== provider.orgId) {
+          throw new Error(
+            `SAML_IN_RESPONSE_TO_MISMATCH: Pending request "${params.expectedInResponseTo}" does not belong to provider "${provider.id}".`,
+          );
+        }
+        if (pending.expiresAtMs <= nowMs) {
+          this.pendingSamlRequests.delete(params.expectedInResponseTo);
+          throw new Error(`SAML_IN_RESPONSE_TO_EXPIRED: AuthnRequest "${params.expectedInResponseTo}" has expired.`);
+        }
+      }
     }
 
     const certPem = provider.idpCertificatePem ?? this.decryptProviderSecret(provider.id) ?? '';
@@ -829,8 +1009,16 @@ export class EnterpriseIdentityManager {
       expectedDestination: params.expectedDestination ?? provider.samlAcsUrl,
       expectedInResponseTo: params.expectedInResponseTo,
       clockSkewSec: params.clockSkewSec,
-      nowMs: params.nowMs,
+      nowMs,
+      skipCertExpiryCheck: params.skipCertExpiryCheck,
     });
+
+    if (claims.assertionId) {
+      const seenExpiry = this.seenSamlAssertions.get(claims.assertionId);
+      if (seenExpiry !== undefined && seenExpiry > nowMs) {
+        throw new Error(`SAML_ASSERTION_REPLAY: SAML assertion "${claims.assertionId}" has already been consumed.`);
+      }
+    }
 
     if (this.deniedEmails.has(claims.email)) {
       throw new Error(`USER_DEPROVISIONED: Access denied for ${claims.email}`);
@@ -840,12 +1028,29 @@ export class EnterpriseIdentityManager {
       throw new Error(`SAML_DOMAIN_NOT_ALLOWED: ${domain}`);
     }
 
+    if (claims.assertionId) {
+      const skewMs = (params.clockSkewSec ?? 60) * 1000;
+      const parsedNotOnOrAfter = claims.notOnOrAfter ? Date.parse(claims.notOnOrAfter) : NaN;
+      const expiresAtMs = Number.isFinite(parsedNotOnOrAfter)
+        ? parsedNotOnOrAfter + skewMs
+        : nowMs + SAML_REQUEST_TTL_MS;
+      this.seenSamlAssertions.set(claims.assertionId, Math.max(expiresAtMs, nowMs + 1000));
+    }
+
+    const consumedRequestId = params.expectedInResponseTo ?? claims.inResponseTo;
+    if (consumedRequestId) {
+      this.pendingSamlRequests.delete(consumedRequestId);
+    }
+
     return claims;
   }
 
   verifyScimBearer(token: string): boolean {
-    if (!this.scimBearerToken || token.length !== this.scimBearerToken.length) return false;
-    return timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(this.scimBearerToken, 'utf8'));
+    if (!this.scimBearerToken || typeof token !== 'string') return false;
+    const providedBuf = Buffer.from(token, 'utf8');
+    const expectedBuf = Buffer.from(this.scimBearerToken, 'utf8');
+    if (providedBuf.byteLength !== expectedBuf.byteLength) return false;
+    return timingSafeEqual(providedBuf, expectedBuf);
   }
 
   listProviders(orgId?: string): Array<Omit<IdentityProviderRecord, 'encryptedSecret'> & { hasSecret: boolean }> {
@@ -855,6 +1060,12 @@ export class EnterpriseIdentityManager {
   }
 
   // --- SCIM 2.0 Users (GET / POST / PUT / PATCH / DELETE) ---
+
+  private async runOffboardingHooks(userId: string, hooks: OffboardingHooks): Promise<void> {
+    await hooks.onRevokeSessions(userId);
+    await hooks.onRevokeConnectorTokens(userId);
+    await hooks.onStopUserBotComputers(userId);
+  }
 
   listScimUsers(): ScimUserResource[] {
     return [...this.scimUsers.values()];
@@ -871,26 +1082,33 @@ export class EnterpriseIdentityManager {
     options: { filter?: string; startIndex?: number; count?: number; baseUrl?: string } = {},
   ): ScimListResponse<Record<string, unknown>> {
     if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
-    const filtered = filterScimResources([...this.scimUsers.values()], options.filter);
+    const formatted = [...this.scimUsers.values()].map((u) => buildScimUserResource(u, options.baseUrl));
+    const filtered = filterScimResources(formatted, options.filter);
     const startIndex = Math.max(1, options.startIndex ?? 1);
     const count = options.count !== undefined ? Math.max(0, options.count) : filtered.length;
     const page = filtered.slice(startIndex - 1, startIndex - 1 + count);
-    return buildScimListResponse(
-      page.map((u) => buildScimUserResource(u, options.baseUrl)),
-      { totalResults: filtered.length, startIndex, itemsPerPage: page.length },
-    );
+    return buildScimListResponse(page, {
+      totalResults: filtered.length,
+      startIndex,
+      itemsPerPage: page.length,
+    });
   }
 
   provisionScimUser(bearerToken: string, user: ScimUserResource): ScimUserResource {
     if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
     const now = new Date().toISOString();
     const normalizedEmail = user.userName.toLowerCase().trim();
-    this.deniedEmails.delete(normalizedEmail);
+    const isActive = user.active !== false;
+    if (isActive) {
+      this.deniedEmails.delete(normalizedEmail);
+    } else {
+      this.deniedEmails.add(normalizedEmail);
+    }
     const stored: ScimUserResource = {
       ...user,
       userName: normalizedEmail,
       groups: [...(user.groups ?? [])],
-      active: true,
+      active: isActive,
       createdAt: user.createdAt ?? now,
       updatedAt: now,
     };
@@ -898,7 +1116,25 @@ export class EnterpriseIdentityManager {
     return stored;
   }
 
-  replaceScimUser(bearerToken: string, userId: string, user: ScimUserResource): ScimUserResource {
+  replaceScimUser(bearerToken: string, userId: string, user: ScimUserResource): ScimUserResource;
+  replaceScimUser(
+    bearerToken: string,
+    userId: string,
+    user: ScimUserResource,
+    hooks: OffboardingHooks,
+  ): Promise<ScimUserResource>;
+  replaceScimUser(
+    bearerToken: string,
+    userId: string,
+    user: ScimUserResource,
+    hooks?: OffboardingHooks,
+  ): ScimUserResource | Promise<ScimUserResource>;
+  replaceScimUser(
+    bearerToken: string,
+    userId: string,
+    user: ScimUserResource,
+    hooks?: OffboardingHooks,
+  ): ScimUserResource | Promise<ScimUserResource> {
     if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
     const existing = this.scimUsers.get(userId);
     if (!existing) throw new Error(`SCIM_USER_NOT_FOUND: ${userId}`);
@@ -916,8 +1152,15 @@ export class EnterpriseIdentityManager {
       this.deniedEmails.delete(normalizedEmail);
     } else {
       this.deniedEmails.add(normalizedEmail);
+      this.deniedEmails.add(existing.userName.toLowerCase());
     }
     this.scimUsers.set(userId, replaced);
+    if (hooks) {
+      if (existing.active && !replaced.active) {
+        return this.runOffboardingHooks(userId, hooks).then(() => replaced);
+      }
+      return Promise.resolve(replaced);
+    }
     return replaced;
   }
 
@@ -925,7 +1168,25 @@ export class EnterpriseIdentityManager {
     bearerToken: string,
     userId: string,
     patch: { displayName?: string; groups?: string[]; active?: boolean },
-  ): ScimUserResource {
+  ): ScimUserResource;
+  updateScimUser(
+    bearerToken: string,
+    userId: string,
+    patch: { displayName?: string; groups?: string[]; active?: boolean },
+    hooks: OffboardingHooks,
+  ): Promise<ScimUserResource>;
+  updateScimUser(
+    bearerToken: string,
+    userId: string,
+    patch: { displayName?: string; groups?: string[]; active?: boolean },
+    hooks?: OffboardingHooks,
+  ): ScimUserResource | Promise<ScimUserResource>;
+  updateScimUser(
+    bearerToken: string,
+    userId: string,
+    patch: { displayName?: string; groups?: string[]; active?: boolean },
+    hooks?: OffboardingHooks,
+  ): ScimUserResource | Promise<ScimUserResource> {
     if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
     const existing = this.scimUsers.get(userId);
     if (!existing) throw new Error(`SCIM_USER_NOT_FOUND: ${userId}`);
@@ -942,6 +1203,12 @@ export class EnterpriseIdentityManager {
       this.deniedEmails.add(updated.userName.toLowerCase());
     }
     this.scimUsers.set(userId, updated);
+    if (hooks) {
+      if (existing.active && !updated.active) {
+        return this.runOffboardingHooks(userId, hooks).then(() => updated);
+      }
+      return Promise.resolve(updated);
+    }
     return updated;
   }
 
@@ -961,9 +1228,7 @@ export class EnterpriseIdentityManager {
     } else {
       this.deniedEmails.add(updated.userName.toLowerCase());
       if (existing.active && hooks) {
-        await hooks.onRevokeSessions(userId);
-        await hooks.onRevokeConnectorTokens(userId);
-        await hooks.onStopUserBotComputers(userId);
+        await this.runOffboardingHooks(userId, hooks);
       }
     }
     return updated;
@@ -984,9 +1249,7 @@ export class EnterpriseIdentityManager {
       grp.members = grp.members.filter((m) => m.value !== userId);
     }
     if (hooks) {
-      await hooks.onRevokeSessions(userId);
-      await hooks.onRevokeConnectorTokens(userId);
-      await hooks.onStopUserBotComputers(userId);
+      await this.runOffboardingHooks(userId, hooks);
     }
     return { deleted: true, userId };
   }
@@ -1008,9 +1271,7 @@ export class EnterpriseIdentityManager {
       existing.updatedAt = new Date().toISOString();
       this.deniedEmails.add(existing.userName.toLowerCase());
     }
-    await hooks.onRevokeSessions(userId);
-    await hooks.onRevokeConnectorTokens(userId);
-    await hooks.onStopUserBotComputers(userId);
+    await this.runOffboardingHooks(userId, hooks);
     return { deactivated: true, userId };
   }
 
@@ -1034,14 +1295,16 @@ export class EnterpriseIdentityManager {
     options: { filter?: string; startIndex?: number; count?: number; baseUrl?: string } = {},
   ): ScimListResponse<Record<string, unknown>> {
     if (!this.verifyScimBearer(bearerToken)) throw new Error('SCIM_UNAUTHORIZED');
-    const filtered = filterScimResources([...this.scimGroups.values()], options.filter);
+    const formatted = [...this.scimGroups.values()].map((g) => buildScimGroupResource(g, options.baseUrl));
+    const filtered = filterScimResources(formatted, options.filter);
     const startIndex = Math.max(1, options.startIndex ?? 1);
     const count = options.count !== undefined ? Math.max(0, options.count) : filtered.length;
     const page = filtered.slice(startIndex - 1, startIndex - 1 + count);
-    return buildScimListResponse(
-      page.map((g) => buildScimGroupResource(g, options.baseUrl)),
-      { totalResults: filtered.length, startIndex, itemsPerPage: page.length },
-    );
+    return buildScimListResponse(page, {
+      totalResults: filtered.length,
+      startIndex,
+      itemsPerPage: page.length,
+    });
   }
 
   createScimGroup(bearerToken: string, group: ScimGroupResource): ScimGroupResource {

@@ -1,6 +1,16 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { orgApiPath, workforceApi } from '../api';
 import { formatRoleLabel, formatSecretLabel, getPrimaryRole } from '../friendly';
-import type { Bot, SettingsSubTab, ThemeMode, User, WorkspaceArchiveRecord, WorkspaceState } from '../types';
+import type {
+  ActiveWorkspaceSummary,
+  Bot,
+  IdpMeta,
+  SettingsSubTab,
+  ThemeMode,
+  User,
+  WorkspaceArchiveRecord,
+  WorkspaceState,
+} from '../types';
 
 const TeamsAndAccessView = lazy(() =>
   import('./TeamsAndAccessView').then((m) => ({ default: m.TeamsAndAccessView })),
@@ -35,6 +45,8 @@ export interface SettingsPanelProps {
   onOpenBackup: () => void;
   onOpenRestore: () => void;
   onOpenAddIdp: () => void;
+  onOpenEditIdp: (idp: IdpMeta) => void;
+  onDeleteIdp: (idp: IdpMeta) => void;
   onPauseAllCoworkers: () => void;
   onResumeAllCoworkers: () => void;
   onRefresh: () => Promise<void>;
@@ -67,6 +79,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
     onOpenBackup,
     onOpenRestore,
     onOpenAddIdp,
+    onOpenEditIdp,
+    onDeleteIdp,
     onPauseAllCoworkers,
     onResumeAllCoworkers,
     onRefresh,
@@ -88,6 +102,36 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const [archiveQuery, setArchiveQuery] = useState('');
   const [archiveResults, setArchiveResults] = useState<WorkspaceArchiveRecord[] | null>(null);
   const [archiveBusyId, setArchiveBusyId] = useState<string | null>(null);
+  const [activeWorkspaces, setActiveWorkspaces] = useState<ActiveWorkspaceSummary[]>([]);
+  const [loadingActiveWs, setLoadingActiveWs] = useState(false);
+  const [archivingWsKey, setArchivingWsKey] = useState<string | null>(null);
+  const [inspectedFile, setInspectedFile] = useState<{
+    archiveId: string;
+    botName: string;
+    path: string;
+    content: string;
+    sizeBytes: number;
+  } | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [archivingS3, setArchivingS3] = useState(false);
+
+  const loadActiveWorkspaces = useCallback(async () => {
+    setLoadingActiveWs(true);
+    try {
+      const { ok, data } = await workforceApi.listActiveWorkspaces();
+      if (ok && Array.isArray(data.workspaces)) {
+        setActiveWorkspaces(data.workspaces);
+      }
+    } finally {
+      setLoadingActiveWs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isSecurityAdmin && settingsTab === 'workspace') {
+      void loadActiveWorkspaces();
+    }
+  }, [isSecurityAdmin, settingsTab, loadActiveWorkspaces]);
 
   useEffect(() => {
     if (!retentionDirtyRef.current && state.workspaceRetention) {
@@ -118,7 +162,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
     e.preventDefault();
     setRetentionBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/workspaces/retention', {
+      const res = await fetch(orgApiPath('/workspaces/retention', state.orgId), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -143,7 +187,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   async function handleRunCleanupNow() {
     setRetentionBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/workspaces/cleanup', {
+      const res = await fetch(orgApiPath('/workspaces/cleanup', state.orgId), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: false }),
@@ -159,10 +203,47 @@ export function SettingsPanel(props: SettingsPanelProps) {
         const count = data.archived?.length ?? 0;
         onNotify(`Checked ${data.checked ?? 0} active workspace(s); archived ${count}.`);
         setArchiveResults(null);
-        await onRefresh();
+        await Promise.all([onRefresh(), loadActiveWorkspaces()]);
       }
     } finally {
       setRetentionBusy(false);
+    }
+  }
+
+  async function handleManualArchiveWorkspace(ws: ActiveWorkspaceSummary) {
+    const key = `${ws.botId}:${ws.scopeKey}`;
+    setArchivingWsKey(key);
+    try {
+      const { ok, data } = await workforceApi.archiveWorkspace(ws.botId, ws.scopeKey);
+      if (!ok) {
+        onNotify(data.detail ?? data.error ?? 'Could not archive workspace.');
+      } else {
+        onNotify(`Archived workspace for ${ws.botName} (${ws.scopeKey}).`);
+        setArchiveResults(null);
+        await Promise.all([onRefresh(), loadActiveWorkspaces()]);
+      }
+    } finally {
+      setArchivingWsKey(null);
+    }
+  }
+
+  async function handleInspectArchiveFile(arch: WorkspaceArchiveRecord, filePath: string) {
+    setInspectLoading(true);
+    try {
+      const { ok, data } = await workforceApi.readArchivedWorkspaceFile(arch.id, filePath);
+      if (!ok) {
+        onNotify(data.detail ?? data.error ?? `Could not inspect ${filePath}.`);
+      } else {
+        setInspectedFile({
+          archiveId: arch.id,
+          botName: arch.botName,
+          path: data.path ?? filePath,
+          content: data.content ?? '',
+          sizeBytes: data.sizeBytes ?? 0,
+        });
+      }
+    } finally {
+      setInspectLoading(false);
     }
   }
 
@@ -172,7 +253,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
       setArchiveResults(null);
       return;
     }
-    const res = await fetch(`/api/v1/orgs/default/workspaces/archives?q=${encodeURIComponent(q.trim())}&limit=50`);
+    const res = await fetch(orgApiPath(`/workspaces/archives?q=${encodeURIComponent(q.trim())}&limit=50`, state.orgId));
     const data = (await res.json().catch(() => ({}))) as { archives?: WorkspaceArchiveRecord[] };
     if (res.ok && Array.isArray(data.archives)) {
       setArchiveResults(data.archives);
@@ -182,7 +263,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   async function handleRestoreArchive(arch: WorkspaceArchiveRecord) {
     setArchiveBusyId(arch.id);
     try {
-      const res = await fetch(`/api/v1/orgs/default/workspaces/archives/${encodeURIComponent(arch.id)}/restore`, {
+      const res = await fetch(orgApiPath(`/workspaces/archives/${encodeURIComponent(arch.id)}/restore`, state.orgId), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ overwrite: true }),
@@ -193,7 +274,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
       } else {
         onNotify(`Restored ${data.restoredFiles ?? 0} file(s) for ${arch.botName} (${arch.scopeKey}).`);
         setArchiveResults(null);
-        await onRefresh();
+        await Promise.all([onRefresh(), loadActiveWorkspaces()]);
       }
     } finally {
       setArchiveBusyId(null);
@@ -203,7 +284,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   async function handleDeleteArchive(arch: WorkspaceArchiveRecord) {
     setArchiveBusyId(arch.id);
     try {
-      const res = await fetch(`/api/v1/orgs/default/workspaces/archives/${encodeURIComponent(arch.id)}`, {
+      const res = await fetch(orgApiPath(`/workspaces/archives/${encodeURIComponent(arch.id)}`, state.orgId), {
         method: 'DELETE',
       });
       const data = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -216,6 +297,25 @@ export function SettingsPanel(props: SettingsPanelProps) {
       }
     } finally {
       setArchiveBusyId(null);
+    }
+  }
+
+  async function handleArchiveAuditS3() {
+    setArchivingS3(true);
+    try {
+      const { ok, data } = await workforceApi.archiveAuditToS3(5000);
+      if (ok) {
+        const info = data.archived;
+        onNotify(
+          info?.key
+            ? `Archived ${info.eventCount ?? 0} audit event(s) to S3 WORM (${info.bucket ?? 's3'}/${info.key}).`
+            : 'Archived audit log to S3 WORM storage.',
+        );
+      } else {
+        onNotify(`Could not archive to S3 WORM: ${data.detail ?? data.error ?? 'S3 archiver not configured'}`);
+      }
+    } finally {
+      setArchivingS3(false);
     }
   }
 
@@ -238,7 +338,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
     }
     setPasswordBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/auth/password', {
+      const res = await fetch(orgApiPath('/auth/password', state.orgId), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ currentPassword: curPassword, newPassword: nextPassword }),
@@ -617,18 +717,26 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.csv" download="grantbound-audit.csv">
+                <a className="btn btn-secondary btn-sm" href={orgApiPath('/audit/export.csv', state.orgId)} download="grantbound-audit.csv">
                   CSV
                 </a>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.ocsf" download="grantbound-audit.ocsf.ndjson">
+                <a className="btn btn-secondary btn-sm" href={orgApiPath('/audit/export.ocsf', state.orgId)} download="grantbound-audit.ocsf.ndjson">
                   OCSF
                 </a>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.cef" download="grantbound-audit.cef.log">
+                <a className="btn btn-secondary btn-sm" href={orgApiPath('/audit/export.cef', state.orgId)} download="grantbound-audit.cef.log">
                   CEF
                 </a>
-                <a className="btn btn-secondary btn-sm" href="/api/v1/orgs/default/audit/export.json" download="grantbound-audit.json">
+                <a className="btn btn-secondary btn-sm" href={orgApiPath('/audit/export.json', state.orgId)} download="grantbound-audit.json">
                   JSON
                 </a>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={archivingS3 || busy}
+                  onClick={() => void handleArchiveAuditS3()}
+                >
+                  {archivingS3 ? 'Archiving…' : 'Archive Audit to S3 WORM'}
+                </button>
               </div>
             </div>
             {isAdmin && (
@@ -735,7 +843,67 @@ export function SettingsPanel(props: SettingsPanelProps) {
               </div>
             </form>
 
-            <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+            {/* Active Workspaces with Manual Archive */}
+            <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>
+                  Active Workspaces ({activeWorkspaces.length})
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={loadingActiveWs}
+                  onClick={() => void loadActiveWorkspaces()}
+                >
+                  {loadingActiveWs ? 'Refreshing…' : 'Refresh'}
+                </button>
+              </div>
+              {activeWorkspaces.length === 0 ? (
+                <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  {loadingActiveWs ? 'Loading active coworker workspaces…' : 'No active coworker workspaces with files on disk.'}
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {activeWorkspaces.map((ws) => {
+                    const wsKey = `${ws.botId}:${ws.scopeKey}`;
+                    return (
+                      <div
+                        key={wsKey}
+                        className="perm-box"
+                        style={{
+                          flexDirection: 'row',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          padding: '8px 12px',
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <div style={{ minWidth: 200 }}>
+                          <strong>{ws.botName}</strong>{' '}
+                          <span style={{ color: 'var(--text-muted)' }}>({ws.scopeKey})</span>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {ws.fileCount} file(s) · {(ws.totalBytes / 1024).toFixed(1)} KB · last active{' '}
+                            {new Date(ws.lastActivityAt).toLocaleString()}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={archivingWsKey === wsKey || busy}
+                          onClick={() => void handleManualArchiveWorkspace(ws)}
+                        >
+                          {archivingWsKey === wsKey ? 'Archiving…' : 'Archive Now'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
                 <div style={{ fontWeight: 600, fontSize: 13 }}>Archived Workspaces</div>
                 <input
@@ -768,14 +936,14 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         style={{
                           flexDirection: 'row',
                           justifyContent: 'space-between',
-                          alignItems: 'center',
+                          alignItems: 'flex-start',
                           flexWrap: 'wrap',
                           gap: 8,
                           padding: '8px 12px',
                           fontSize: 12.5,
                         }}
                       >
-                        <div style={{ minWidth: 200 }}>
+                        <div style={{ minWidth: 200, flex: 1 }}>
                           <strong>{arch.botName}</strong>{' '}
                           <span style={{ color: 'var(--text-muted)' }}>({arch.scopeKey})</span>
                           <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
@@ -784,12 +952,25 @@ export function SettingsPanel(props: SettingsPanelProps) {
                             {arch.restoredAt ? ` · restored ${new Date(arch.restoredAt).toLocaleDateString()}` : ''}
                           </div>
                           {arch.files.length > 0 && (
-                            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                              {arch.files
-                                .slice(0, 4)
-                                .map((f) => f.path)
-                                .join(', ')}
-                              {arch.files.length > 4 ? ` +${arch.files.length - 4} more` : ''}
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 6 }}>
+                              {arch.files.slice(0, 8).map((f) => (
+                                <button
+                                  key={f.path}
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  style={{ padding: '2px 7px', fontSize: 11 }}
+                                  disabled={inspectLoading}
+                                  onClick={() => void handleInspectArchiveFile(arch, f.path)}
+                                  title={`Inspect ${f.path} (${f.sizeBytes} bytes)`}
+                                >
+                                  Inspect File: {f.path}
+                                </button>
+                              ))}
+                              {arch.files.length > 8 && (
+                                <span style={{ fontSize: 11, color: 'var(--text-muted)', alignSelf: 'center' }}>
+                                  +{arch.files.length - 8} more
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>
@@ -874,28 +1055,73 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {state.idpProviders.map((idp) => (
-                    <div
-                      key={idp.id}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        padding: '8px 12px',
-                        background: 'var(--bg-elevated)',
-                        borderRadius: 8,
-                        border: '1px solid var(--border-strong)',
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <span>
-                        <strong>{idp.name}</strong>
-                        {!idp.name.toUpperCase().includes(idp.protocol.toUpperCase())
-                          ? ` (${idp.protocol.toUpperCase()})`
-                          : ''}
-                      </span>
-                      <span>{idp.emailDomains.join(', ')}</span>
-                    </div>
-                  ))}
+                  {state.idpProviders.map((idp) => {
+                    const isSaml = idp.protocol === 'saml2' || idp.protocol === 'saml';
+                    return (
+                      <div
+                        key={idp.id}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          padding: '8px 12px',
+                          background: 'var(--bg-elevated)',
+                          borderRadius: 8,
+                          border: '1px solid var(--border-strong)',
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <strong>{idp.name}</strong>
+                            <span className="pill pill-blue" style={{ fontSize: 10.5 }}>
+                              {isSaml ? 'SAML 2.0' : 'OIDC'}
+                            </span>
+                            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              {idp.emailDomains.join(', ')}
+                            </span>
+                          </div>
+                          {idp.issuerUrl && (
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                              {idp.issuerUrl}
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          {isSaml && (
+                            <a
+                              className="btn btn-secondary btn-sm"
+                              href={orgApiPath(`/auth/saml/${encodeURIComponent(idp.id)}/metadata`, state.orgId)}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              SP Metadata
+                            </a>
+                          )}
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => onOpenEditIdp(idp)}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger-outline btn-sm"
+                                onClick={() => onDeleteIdp(idp)}
+                              >
+                                Delete
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -916,6 +1142,56 @@ export function SettingsPanel(props: SettingsPanelProps) {
               </button>
             </div>
           </section>
+        </div>
+      )}
+
+      {/* Archived File Inspector Modal */}
+      {inspectedFile && (
+        <div className="modal-backdrop" onClick={() => setInspectedFile(null)}>
+          <div
+            className="modal-sheet modal-sheet-lg"
+            style={{ maxWidth: 680 }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Inspect ${inspectedFile.path}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header-sticky">
+              <div>
+                <h2 style={{ margin: 0 }}>{inspectedFile.path}</h2>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                  {inspectedFile.botName} · Archive {inspectedFile.archiveId} · {inspectedFile.sizeBytes.toLocaleString()} bytes
+                </div>
+              </div>
+              <button type="button" className="modal-close-btn" aria-label="Close" onClick={() => setInspectedFile(null)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body-scroll">
+              <pre
+                style={{
+                  margin: 0,
+                  padding: 12,
+                  borderRadius: 8,
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  maxHeight: 420,
+                  overflow: 'auto',
+                }}
+              >
+                {inspectedFile.content || '(Empty file)'}
+              </pre>
+            </div>
+            <div className="modal-footer-sticky" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setInspectedFile(null)}>
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

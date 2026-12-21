@@ -1,9 +1,21 @@
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
+import {
+  spawnSync,
+  type ChildProcess,
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+} from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
-import { evaluateEgressUrl, evaluateEgressUrlWithDns, type EgressDecision, type EgressPolicyConfig } from './egress-proxy.js';
+import { isAbsolute, posix, relative, resolve } from 'node:path';
+import {
+  EgressFilterProxyServer,
+  evaluateEgressUrl,
+  evaluateEgressUrlWithDns,
+  type DnsLookupFn,
+  type EgressDecision,
+  type EgressPolicyConfig,
+} from './egress-proxy.js';
 
 export * from './egress-proxy.js';
 
@@ -48,6 +60,23 @@ export interface GvisorDockerDetection {
   available: boolean;
   dockerPath?: string;
   runscConfigured: boolean;
+  reason?: string;
+}
+
+export interface FirecrackerKataDetection {
+  available: boolean;
+  mechanism: 'docker-kata' | 'kata-runtime' | 'none';
+  dockerPath?: string;
+  binaryPath?: string;
+  runtimeName?: string;
+  reason?: string;
+}
+
+export interface AppleVirtDetection {
+  available: boolean;
+  mechanism: 'tart' | 'vfkit-helper' | 'none';
+  binaryPath?: string;
+  vmName?: string;
   reason?: string;
 }
 
@@ -153,6 +182,137 @@ export function detectGvisorDocker(spawnFn: SpawnSyncFn = spawnSync): GvisorDock
 }
 
 /**
+ * Preflight check for Firecracker / Kata Containers hypervisor execution.
+ * Prefers Docker configured with a `kata` / `kata-runtime` runtime, or falls back to `kata-runtime` binary on Linux KVM.
+ */
+export function detectFirecrackerKata(
+  platform: NodeJS.Platform = process.platform,
+  spawnFn: SpawnSyncFn = spawnSync,
+  existsSyncImpl: (path: string) => boolean = existsSync,
+): FirecrackerKataDetection {
+  if (platform !== 'linux') {
+    return {
+      available: false,
+      mechanism: 'none',
+      reason: `firecracker-kata requires Linux with KVM (current platform: "${platform}").`,
+    };
+  }
+
+  const dockerPath = resolveBinaryInPath('docker', spawnFn);
+  if (dockerPath) {
+    const info = spawnFn(dockerPath, ['info', '--format', '{{json .Runtimes}}'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    if (!info.error && info.status === 0) {
+      try {
+        const parsed = JSON.parse((info.stdout ?? '').trim() || '{}') as Record<string, unknown>;
+        for (const candidate of ['kata', 'kata-runtime', 'kata-fc']) {
+          if (Object.prototype.hasOwnProperty.call(parsed, candidate)) {
+            return {
+              available: true,
+              mechanism: 'docker-kata',
+              dockerPath,
+              runtimeName: candidate,
+            };
+          }
+        }
+      } catch {
+        // fall through to kata-runtime binary check
+      }
+    }
+  }
+
+  const hasKvm = existsSyncImpl('/dev/kvm');
+  const kataBin = resolveBinaryInPath('kata-runtime', spawnFn);
+  if (hasKvm && kataBin) {
+    return {
+      available: true,
+      mechanism: 'kata-runtime',
+      binaryPath: kataBin,
+    };
+  }
+
+  return {
+    available: false,
+    mechanism: 'none',
+    reason: !hasKvm
+      ? 'Linux /dev/kvm device is not available and Docker Kata runtime is not configured.'
+      : 'Neither Docker "kata" runtime nor kata-runtime binary is configured.',
+  };
+}
+
+/**
+ * Preflight check for Apple Silicon Virtualization (`tart exec` or configured `vfkit` helper).
+ */
+export function detectAppleVirt(
+  options: {
+    platform?: NodeJS.Platform;
+    arch?: string;
+    env?: Record<string, string | undefined>;
+    vmName?: string;
+    helperPath?: string;
+    spawnFn?: SpawnSyncFn;
+    existsSyncImpl?: (path: string) => boolean;
+  } = {},
+): AppleVirtDetection {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const env = options.env ?? process.env;
+  const spawnFn = options.spawnFn ?? spawnSync;
+  const checkExists = options.existsSyncImpl ?? existsSync;
+
+  if (platform !== 'darwin' || arch !== 'arm64') {
+    return {
+      available: false,
+      mechanism: 'none',
+      reason: `apple-virt-arm64 requires macOS on Apple Silicon (darwin/arm64), got ${platform}/${arch}.`,
+    };
+  }
+
+  const vmName = options.vmName ?? env.GRANTBOUND_TART_VM;
+  const tartBin = resolveBinaryInPath('tart', spawnFn);
+  if (tartBin && vmName) {
+    return {
+      available: true,
+      mechanism: 'tart',
+      binaryPath: tartBin,
+      vmName,
+    };
+  }
+
+  const helperPath = options.helperPath ?? env.GRANTBOUND_APPLE_VIRT_HELPER ?? '/usr/local/bin/grantbound-apple-virt';
+  if (helperPath && checkExists(helperPath)) {
+    return {
+      available: true,
+      mechanism: 'vfkit-helper',
+      binaryPath: helperPath,
+    };
+  }
+
+  const vfkitBin = resolveBinaryInPath('vfkit', spawnFn);
+  if (tartBin && !vmName) {
+    return {
+      available: false,
+      mechanism: 'none',
+      reason: 'tart is installed, but no VM name is configured (set GRANTBOUND_TART_VM or appleVirtVmName).',
+    };
+  }
+  if (vfkitBin) {
+    return {
+      available: false,
+      mechanism: 'none',
+      reason: 'vfkit is installed, but no execution helper is configured (set GRANTBOUND_APPLE_VIRT_HELPER or appleVirtHelperPath).',
+    };
+  }
+  return {
+    available: false,
+    mechanism: 'none',
+    reason: 'Neither tart (with GRANTBOUND_TART_VM) nor an Apple Virtualization vfkit helper is configured.',
+  };
+}
+
+/**
  * Wraps a shell command with POSIX CPU-time (15s) and open-file-descriptor (256) limits.
  * Uses two separate `ulimit` invocations for POSIX `/bin/sh` (`dash`) compatibility.
  */
@@ -167,8 +327,10 @@ export function buildBwrapArgs(
   sandboxDir: string,
   command: string,
   hasLib64: boolean = existsSync('/lib64'),
+  workdir?: string,
 ): string[] {
   const absSandbox = resolve(sandboxDir);
+  const absWorkdir = workdir ? resolve(workdir) : absSandbox;
   const args: string[] = [
     '--unshare-all',
     '--die-with-parent',
@@ -184,7 +346,7 @@ export function buildBwrapArgs(
     '--dev', '/dev',
     '--tmpfs', '/tmp',
     '--bind', absSandbox, absSandbox,
-    '--chdir', absSandbox,
+    '--chdir', absWorkdir,
     '/bin/sh', '-c', wrapWithPosixUlimit(command),
   );
   return args;
@@ -216,6 +378,7 @@ export function buildGvisorDockerArgs(
   command: string,
   containerImage = 'alpine:3.20',
   cleanEnv: Record<string, string> = {},
+  containerWorkdir = '/workspace',
 ): string[] {
   const absSandbox = resolve(sandboxDir);
   const args: string[] = [
@@ -230,7 +393,40 @@ export function buildGvisorDockerArgs(
     '--memory=256m',
     '--cpus=1',
     '-v', `${absSandbox}:/workspace:rw`,
-    '-w', '/workspace',
+    '-w', containerWorkdir,
+  ];
+  for (const [k, v] of Object.entries(cleanEnv)) {
+    args.push('-e', `${k}=${v}`);
+  }
+  args.push(containerImage, '/bin/sh', '-c', wrapWithPosixUlimit(command));
+  return args;
+}
+
+/**
+ * Builds hardened `docker run --runtime=kata` arguments for `firecracker-kata` microVM execution mode.
+ */
+export function buildFirecrackerKataDockerArgs(
+  sandboxDir: string,
+  command: string,
+  containerImage = 'alpine:3.20',
+  cleanEnv: Record<string, string> = {},
+  runtimeName = 'kata',
+  containerWorkdir = '/workspace',
+): string[] {
+  const absSandbox = resolve(sandboxDir);
+  const args: string[] = [
+    'run',
+    '--rm',
+    `--runtime=${runtimeName}`,
+    '--network=none',
+    '--read-only',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges',
+    '--pids-limit=64',
+    '--memory=256m',
+    '--cpus=1',
+    '-v', `${absSandbox}:/workspace:rw`,
+    '-w', containerWorkdir,
   ];
   for (const [k, v] of Object.entries(cleanEnv)) {
     args.push('-e', `${k}=${v}`);
@@ -248,6 +444,19 @@ export interface BrowserPageState {
   previewLines?: string[];
 }
 
+export interface BrowserActionResult {
+  ok: boolean;
+  page: BrowserPageState;
+  simulated: boolean;
+}
+
+export interface BrowserScreenshotResult {
+  mimeType: 'image/png' | 'image/svg+xml';
+  dataBase64: string;
+  page: BrowserPageState;
+  simulated: boolean;
+}
+
 export interface TerminalEntry {
   id: string;
   command: string;
@@ -255,16 +464,66 @@ export interface TerminalEntry {
   exitCode: number;
   scrubbedEnvKeys: string[];
   simulated?: boolean;
+  cwd?: string;
   at: string;
 }
 
 export interface ComputerActivityEntry {
   at: string;
-  kind: 'navigate' | 'egress_blocked' | 'shell' | 'policy_updated';
+  kind: 'navigate' | 'egress_blocked' | 'shell' | 'policy_updated' | 'browser_action';
   summary: string;
 }
 
-export type ComputerExecutionMode = 'simulated' | 'subprocess' | 'gvisor-docker';
+export type ComputerExecutionMode =
+  | 'simulated'
+  | 'subprocess'
+  | 'gvisor-docker'
+  | 'firecracker-kata'
+  | 'apple-virt-arm64';
+
+export interface PlaywrightRouteLike {
+  request: () => { url: () => string };
+  abort: (errorCode?: string) => Promise<void>;
+  continue: () => Promise<void>;
+}
+
+export interface PlaywrightLocatorLike {
+  first: () => { click: (opts?: { timeout?: number }) => Promise<void> };
+  click: (opts?: { timeout?: number }) => Promise<void>;
+}
+
+export interface PlaywrightPageLike {
+  goto: (url: string, opts?: { waitUntil?: string; timeout?: number }) => Promise<unknown>;
+  title: () => Promise<string>;
+  url?: () => string;
+  evaluate: <T>(fn: () => T) => Promise<T>;
+  click?: (selector: string, opts?: { timeout?: number }) => Promise<void>;
+  getByText?: (text: string) => PlaywrightLocatorLike;
+  fill?: (selector: string, value: string, opts?: { timeout?: number }) => Promise<void>;
+  type?: (selector: string, text: string, opts?: { timeout?: number }) => Promise<void>;
+  screenshot?: (opts?: { type?: 'png' | 'jpeg' }) => Promise<Buffer | Uint8Array>;
+  route?: (url: string, handler: (route: PlaywrightRouteLike) => Promise<void> | void) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+export interface PlaywrightContextLike {
+  newPage: () => Promise<PlaywrightPageLike>;
+  close: () => Promise<void>;
+}
+
+export interface PlaywrightBrowserLike {
+  newContext?: () => Promise<PlaywrightContextLike>;
+  newPage?: () => Promise<PlaywrightPageLike>;
+  contexts?: () => Array<{ newPage: () => Promise<PlaywrightPageLike> }>;
+  close: () => Promise<void>;
+}
+
+export interface PlaywrightModuleLike {
+  chromium?: {
+    connectOverCDP: (endpoint: string, opts?: { timeout?: number }) => Promise<PlaywrightBrowserLike>;
+    launch: (opts?: { headless?: boolean; args?: string[]; timeout?: number }) => Promise<PlaywrightBrowserLike>;
+  };
+}
 
 export interface ComputerAgentOptions {
   executionMode?: ComputerExecutionMode;
@@ -272,48 +531,82 @@ export interface ComputerAgentOptions {
   enableLiveFetch?: boolean;
   /** Explicit escape hatch allowing unsandboxed `/bin/sh` when neither bwrap nor sandbox-exec exists. Default: false (fail closed). */
   allowUnsandboxedSubprocess?: boolean;
-  /** Container image used when `executionMode === 'gvisor-docker'`. Default: `'alpine:3.20'`. */
+  /** Container image used for `gvisor-docker` and `firecracker-kata`. Default: `'alpine:3.20'`. */
   containerImage?: string;
+  /** Optional Kata container ID when using `kata-runtime exec` directly without Docker. */
+  kataContainerId?: string;
+  /** Optional Tart VM name for `apple-virt-arm64` execution mode (defaults to `GRANTBOUND_TART_VM`). */
+  appleVirtVmName?: string;
+  /** Optional vfkit/Apple Virtualization execution helper binary path. */
+  appleVirtHelperPath?: string;
   /** Enable real CDP/Playwright browser navigation in `navigateAsync`. Fails closed with `LIVE_BROWSER_UNAVAILABLE` if unreachable. */
   enableLiveBrowser?: boolean;
   /** Optional Chrome DevTools Protocol HTTP/WS endpoint (e.g. `http://127.0.0.1:9222`). */
   cdpEndpoint?: string;
+  /** Idle timeout in milliseconds before an active live Playwright session is closed. Default: 300_000 (5 min). */
+  browserIdleTimeoutMs?: number;
+  /** Optional pre-created EgressFilterProxyServer managed and torn down on `dispose()`. */
+  egressProxyServer?: EgressFilterProxyServer;
   /** Optional injectable hooks for deterministic unit tests. */
   osJailDetector?: () => OsJailDetection;
   gvisorDetector?: () => GvisorDockerDetection;
+  firecrackerKataDetector?: () => FirecrackerKataDetection;
+  appleVirtDetector?: () => AppleVirtDetection;
   spawnSyncImpl?: SpawnSyncFn;
   fetchImpl?: typeof fetch;
+  dnsLookupImpl?: DnsLookupFn;
+  playwrightLoader?: () => Promise<PlaywrightModuleLike | undefined>;
 }
 
-interface PlaywrightBrowserLike {
-  newContext?: () => Promise<{
-    newPage: () => Promise<PlaywrightPageLike>;
-    close: () => Promise<void>;
-  }>;
-  newPage?: () => Promise<PlaywrightPageLike>;
-  contexts?: () => Array<{ newPage: () => Promise<PlaywrightPageLike> }>;
-  close: () => Promise<void>;
+function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
 }
 
-interface PlaywrightPageLike {
-  goto: (url: string, opts?: { waitUntil?: string; timeout?: number }) => Promise<unknown>;
-  title: () => Promise<string>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  close: () => Promise<void>;
+function renderSimulatedSvgSnapshot(page: BrowserPageState): string {
+  const title = escapeXml(page.title.slice(0, 80));
+  const url = escapeXml(page.url.slice(0, 100));
+  const trustLabel = page.trust === 'internal' ? 'INTERNAL' : 'UNTRUSTED';
+  const trustColor = page.trust === 'internal' ? '#16a34a' : '#d97706';
+  const lines = (page.previewLines ?? []).slice(0, 8).map((line, i) => {
+    const y = 110 + i * 24;
+    return `<text x="24" y="${y}" font-family="monospace" font-size="13" fill="#e2e8f0">${escapeXml(line.slice(0, 96))}</text>`;
+  });
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="340" viewBox="0 0 800 340">',
+    '<rect width="800" height="340" fill="#0f172a" rx="8"/>',
+    '<rect x="0" y="0" width="800" height="54" fill="#1e293b" rx="8"/>',
+    `<text x="20" y="24" font-family="sans-serif" font-size="15" font-weight="bold" fill="#f8fafc">${title}</text>`,
+    `<text x="20" y="44" font-family="monospace" font-size="12" fill="#94a3b8">${url}</text>`,
+    `<rect x="680" y="14" width="100" height="24" rx="4" fill="${trustColor}"/>`,
+    `<text x="730" y="30" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#ffffff">${trustLabel}</text>`,
+    ...lines,
+    '</svg>',
+  ].join('');
 }
 
-interface PlaywrightModuleLike {
-  chromium?: {
-    connectOverCDP: (endpoint: string, opts?: { timeout?: number }) => Promise<PlaywrightBrowserLike>;
-    launch: (opts?: { headless?: boolean; args?: string[]; timeout?: number }) => Promise<PlaywrightBrowserLike>;
-  };
+function parseStandaloneCdTarget(command: string): string | undefined {
+  const trimmed = command.trim();
+  if (trimmed === 'cd') return '';
+  if (!trimmed.startsWith('cd ')) return undefined;
+  if (/[;&|`$<>()\n]/.test(trimmed)) return undefined;
+  const rawArg = trimmed.slice(3).trim();
+  if (!rawArg) return '';
+  if ((rawArg.startsWith('"') && rawArg.endsWith('"')) || (rawArg.startsWith("'") && rawArg.endsWith("'"))) {
+    return rawArg.slice(1, -1);
+  }
+  return rawArg;
 }
 
 /**
  * Per-bot isolated Computer Agent runtime.
  * Authenticates every control call with its per-bot derived HMAC token and enforces egress policy.
  * Supports safe in-process simulation (default), OS-jailed subprocess execution (`bwrap` / `sandbox-exec`),
- * and hardened gVisor (`runsc`) Docker container execution.
+ * hardened gVisor (`runsc`) Docker container execution, and Firecracker/Kata & Apple Virtualization hypervisor modes.
  */
 export class ComputerAgentRuntime {
   private readonly computerToken: string;
@@ -323,12 +616,28 @@ export class ComputerAgentRuntime {
   private readonly enableLiveFetch: boolean;
   private readonly allowUnsandboxedSubprocess: boolean;
   private readonly containerImage: string;
+  private readonly kataContainerId?: string;
   private readonly enableLiveBrowser: boolean;
   private readonly cdpEndpoint?: string;
+  private readonly browserIdleTimeoutMs: number;
   private readonly osJailDetector: () => OsJailDetection;
   private readonly gvisorDetector: () => GvisorDockerDetection;
+  private readonly firecrackerKataDetector: () => FirecrackerKataDetection;
+  private readonly appleVirtDetector: () => AppleVirtDetection;
   private readonly spawnSyncImpl: SpawnSyncFn;
+  private readonly hasCustomSpawnSync: boolean;
   private readonly fetchImpl: typeof fetch;
+  private readonly dnsLookupImpl?: DnsLookupFn;
+  private readonly playwrightLoader?: () => Promise<PlaywrightModuleLike | undefined>;
+  private currentCwd: string;
+  private activeBrowser?: PlaywrightBrowserLike;
+  private activeBrowserOwned = false;
+  private activeContext?: PlaywrightContextLike;
+  private activePage?: PlaywrightPageLike;
+  private activeBackend?: string;
+  private browserIdleTimer?: ReturnType<typeof setTimeout>;
+  private egressProxyServer?: EgressFilterProxyServer;
+  private readonly activeProcesses = new Set<ChildProcess>();
   private currentPage: BrowserPageState = {
     url: 'about:blank',
     title: 'New Isolated Sandbox Tab',
@@ -350,15 +659,36 @@ export class ComputerAgentRuntime {
     this.egressPolicy = initialPolicy;
     this.executionMode = options.executionMode ?? 'simulated';
     this.sandboxDir = options.sandboxDir;
+    this.currentCwd = options.sandboxDir ? resolve(options.sandboxDir) : '/workspace';
     this.enableLiveFetch = Boolean(options.enableLiveFetch);
     this.allowUnsandboxedSubprocess = Boolean(options.allowUnsandboxedSubprocess);
     this.containerImage = options.containerImage ?? 'alpine:3.20';
+    this.kataContainerId = options.kataContainerId ?? process.env.GRANTBOUND_KATA_CONTAINER_ID;
     this.enableLiveBrowser = Boolean(options.enableLiveBrowser);
     this.cdpEndpoint = options.cdpEndpoint;
+    this.browserIdleTimeoutMs = options.browserIdleTimeoutMs ?? 5 * 60_000;
+    this.egressProxyServer = options.egressProxyServer;
+    this.hasCustomSpawnSync = Boolean(options.spawnSyncImpl);
     this.spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
     this.osJailDetector = options.osJailDetector ?? (() => detectOsJail(process.platform, this.spawnSyncImpl));
     this.gvisorDetector = options.gvisorDetector ?? (() => detectGvisorDocker(this.spawnSyncImpl));
+    this.firecrackerKataDetector =
+      options.firecrackerKataDetector ?? (() => detectFirecrackerKata(process.platform, this.spawnSyncImpl));
+    this.appleVirtDetector =
+      options.appleVirtDetector ??
+      (() =>
+        detectAppleVirt({
+          vmName: options.appleVirtVmName,
+          helperPath: options.appleVirtHelperPath,
+          spawnFn: this.spawnSyncImpl,
+        }));
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.dnsLookupImpl = options.dnsLookupImpl;
+    this.playwrightLoader = options.playwrightLoader;
+  }
+
+  getExecutionMode(): ComputerExecutionMode {
+    return this.executionMode;
   }
 
   private pushActivity(entry: ComputerActivityEntry): void {
@@ -369,18 +699,54 @@ export class ComputerAgentRuntime {
   }
 
   verifyToken(provided: string): boolean {
-    if (provided.length !== this.computerToken.length) return false;
-    return timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(this.computerToken, 'utf8'));
+    const providedBuf = Buffer.from(provided, 'utf8');
+    const expectedBuf = Buffer.from(this.computerToken, 'utf8');
+    if (providedBuf.byteLength !== expectedBuf.byteLength) return false;
+    return timingSafeEqual(providedBuf, expectedBuf);
   }
 
   setEgressPolicy(token: string, policy: EgressPolicyConfig): void {
     if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
     this.egressPolicy = policy;
+    this.egressProxyServer?.setPolicy(policy);
     this.pushActivity({
       at: new Date().toISOString(),
       kind: 'policy_updated',
       summary: `Egress policy set to ${policy.mode} (${policy.allowlistHosts.join(', ') || 'none'})`,
     });
+  }
+
+  /**
+   * Starts a local loopback `EgressFilterProxyServer` bound to `127.0.0.1:0` wired to this agent's live egress policy.
+   */
+  async startEgressProxy(token: string): Promise<string> {
+    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+    if (!this.egressProxyServer) {
+      this.egressProxyServer = new EgressFilterProxyServer({
+        getPolicy: () => this.egressPolicy,
+        dnsLookup: this.dnsLookupImpl,
+        onAudit: (ev) => {
+          if (!ev.decision.allowed) {
+            this.pushActivity({
+              at: ev.at,
+              kind: 'egress_blocked',
+              summary: `Proxy blocked ${ev.method} ${ev.targetUrl} (${ev.decision.reason})`,
+            });
+          }
+        },
+      });
+    }
+    return this.egressProxyServer.start();
+  }
+
+  getEgressProxyUrl(token: string): string | undefined {
+    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+    return this.egressProxyServer?.proxyUrl;
+  }
+
+  getCwd(token: string): string {
+    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+    return this.currentCwd;
   }
 
   navigate(token: string, url: string): { decision: EgressDecision; page?: BrowserPageState } {
@@ -415,7 +781,44 @@ export class ComputerAgentRuntime {
     return { decision, page: this.currentPage };
   }
 
-  private async navigateViaLiveBrowser(url: string): Promise<{ title: string; textPreview: string; backend: string }> {
+  private clearBrowserIdleTimer(): void {
+    if (this.browserIdleTimer) {
+      clearTimeout(this.browserIdleTimer);
+      this.browserIdleTimer = undefined;
+    }
+  }
+
+  private touchBrowserIdleTimer(): void {
+    this.clearBrowserIdleTimer();
+    if (this.browserIdleTimeoutMs > 0 && this.activePage) {
+      this.browserIdleTimer = setTimeout(() => {
+        void this.close();
+      }, this.browserIdleTimeoutMs);
+      this.browserIdleTimer.unref?.();
+    }
+  }
+
+  private async loadPlaywrightModule(): Promise<PlaywrightModuleLike | undefined> {
+    if (this.playwrightLoader) {
+      return this.playwrightLoader();
+    }
+    for (const pkg of ['playwright', 'playwright-core']) {
+      try {
+        const mod = (await import(pkg)) as unknown as PlaywrightModuleLike;
+        if (mod?.chromium) return mod;
+      } catch {
+        // try next package
+      }
+    }
+    return undefined;
+  }
+
+  private async ensureLiveBrowserPage(): Promise<{ page: PlaywrightPageLike; backend: string }> {
+    if (this.activePage && this.activeBackend) {
+      this.touchBrowserIdleTimer();
+      return { page: this.activePage, backend: this.activeBackend };
+    }
+
     const endpoint = this.cdpEndpoint ?? process.env.GRANTBOUND_CDP_ENDPOINT;
 
     // 1. If a CDP HTTP endpoint is configured, probe /json/version first to verify reachability
@@ -438,16 +841,7 @@ export class ComputerAgentRuntime {
     }
 
     // 2. Attempt Playwright (either over CDP endpoint or local headless Chromium)
-    let pw: PlaywrightModuleLike | undefined;
-    for (const pkg of ['playwright', 'playwright-core']) {
-      try {
-        pw = (await import(pkg)) as unknown as PlaywrightModuleLike;
-        if (pw?.chromium) break;
-      } catch {
-        // try next package
-      }
-    }
-
+    const pw = await this.loadPlaywrightModule();
     if (!pw?.chromium) {
       throw new Error(
         'LIVE_BROWSER_UNAVAILABLE: Neither Playwright nor a controllable CDP browser driver is installed/reachable.',
@@ -455,7 +849,9 @@ export class ComputerAgentRuntime {
     }
 
     let browser: PlaywrightBrowserLike | undefined;
-    let shouldCloseBrowser = false;
+    let shouldOwnBrowser = false;
+    let context: PlaywrightContextLike | undefined;
+    let page: PlaywrightPageLike | undefined;
     try {
       if (endpoint) {
         browser = await pw.chromium.connectOverCDP(endpoint, { timeout: 5_000 });
@@ -465,11 +861,11 @@ export class ComputerAgentRuntime {
           args: ['--no-sandbox', '--disable-dev-shm-usage'],
           timeout: 10_000,
         });
-        shouldCloseBrowser = true;
+        shouldOwnBrowser = true;
       }
 
-      const context = browser.newContext ? await browser.newContext() : undefined;
-      const page = context
+      context = browser.newContext ? await browser.newContext() : undefined;
+      page = context
         ? await context.newPage()
         : browser.newPage
           ? await browser.newPage()
@@ -478,19 +874,83 @@ export class ComputerAgentRuntime {
         throw new Error('LIVE_BROWSER_UNAVAILABLE: Browser driver did not yield a controllable page.');
       }
 
-      try {
-        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-        const title = ((await page.title()) || url).slice(0, 120);
-        const rawText = await page.evaluate(() => {
-          const doc = (globalThis as { document?: { body?: { innerText?: string } } }).document;
-          return doc?.body?.innerText ?? '';
+      // Install egress filter on every navigation, redirect, and subresource fetch
+      if (typeof page.route === 'function') {
+        await page.route('**/*', async (route) => {
+          const reqUrl = route.request().url();
+          if (reqUrl === 'about:blank') {
+            await route.continue();
+            return;
+          }
+          const decision = await evaluateEgressUrlWithDns(reqUrl, this.egressPolicy, {
+            dnsLookup: this.dnsLookupImpl,
+          });
+          if (!decision.allowed) {
+            this.pushActivity({
+              at: new Date().toISOString(),
+              kind: 'egress_blocked',
+              summary: `Browser route blocked ${reqUrl} (${decision.reason})`,
+            });
+            await route.abort('blockedbyclient');
+            return;
+          }
+          await route.continue();
         });
-        const textPreview = String(rawText).replace(/\s+/g, ' ').trim().slice(0, 400);
-        return { title, textPreview, backend: endpoint ? 'cdp-playwright' : 'playwright-chromium' };
-      } finally {
-        await page.close().catch(() => undefined);
-        if (context) await context.close().catch(() => undefined);
       }
+
+      const backend = endpoint ? 'cdp-playwright' : 'playwright-chromium';
+      this.activeBrowser = browser;
+      this.activeBrowserOwned = shouldOwnBrowser;
+      this.activeContext = context;
+      this.activePage = page;
+      this.activeBackend = backend;
+      this.touchBrowserIdleTimer();
+      return { page, backend };
+    } catch (err) {
+      await page?.close().catch(() => undefined);
+      await context?.close().catch(() => undefined);
+      if (shouldOwnBrowser && browser) {
+        await browser.close().catch(() => undefined);
+      }
+      if (err instanceof Error && err.message.startsWith('LIVE_BROWSER_UNAVAILABLE')) {
+        throw err;
+      }
+      throw new Error(
+        `LIVE_BROWSER_UNAVAILABLE: Live browser launch failed (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  }
+
+  private async readLivePageState(page: PlaywrightPageLike, fallbackUrl: string, backend: string): Promise<BrowserPageState> {
+    const currentUrl = (typeof page.url === 'function' ? page.url() : undefined) || fallbackUrl;
+    const title = ((await page.title()) || currentUrl).slice(0, 120);
+    const rawText = await page.evaluate(() => {
+      const doc = (globalThis as { document?: { body?: { innerText?: string } } }).document;
+      return doc?.body?.innerText ?? '';
+    });
+    const textPreview = String(rawText).replace(/\s+/g, ' ').trim().slice(0, 400);
+    const trust = this.egressPolicy.mode === 'internal_only' ? 'internal' : 'untrusted';
+    return {
+      url: currentUrl,
+      title,
+      lastUpdatedAt: new Date().toISOString(),
+      trust,
+      simulated: false,
+      previewLines: [
+        `[${backend}] ${currentUrl}`,
+        textPreview || '(empty rendered page)',
+        `Trust level: ${trust === 'untrusted' ? 'UNTRUSTED (arms Priority-50 Guardrail)' : 'INTERNAL'}`,
+      ],
+    };
+  }
+
+  private async navigateViaLiveBrowser(url: string): Promise<{ pageState: BrowserPageState; backend: string }> {
+    const { page, backend } = await this.ensureLiveBrowserPage();
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+      const pageState = await this.readLivePageState(page, url, backend);
+      this.touchBrowserIdleTimer();
+      return { pageState, backend };
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('LIVE_BROWSER_UNAVAILABLE')) {
         throw err;
@@ -498,10 +958,6 @@ export class ComputerAgentRuntime {
       throw new Error(
         `LIVE_BROWSER_UNAVAILABLE: Live browser navigation failed (${err instanceof Error ? err.message : String(err)}).`,
       );
-    } finally {
-      if (shouldCloseBrowser && browser) {
-        await browser.close().catch(() => undefined);
-      }
     }
   }
 
@@ -510,7 +966,9 @@ export class ComputerAgentRuntime {
       return this.navigate(token, url);
     }
     if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
-    const decision = await evaluateEgressUrlWithDns(url, this.egressPolicy);
+    const decision = await evaluateEgressUrlWithDns(url, this.egressPolicy, {
+      dnsLookup: this.dnsLookupImpl,
+    });
     if (!decision.allowed) {
       this.pushActivity({
         at: new Date().toISOString(),
@@ -523,23 +981,12 @@ export class ComputerAgentRuntime {
 
     if (this.enableLiveBrowser) {
       // Fail closed: never pretend a live browser ran if CDP/Playwright is unavailable.
-      const live = await this.navigateViaLiveBrowser(url);
-      this.currentPage = {
-        url,
-        title: live.title || `Sandbox View: ${decision.host}`,
-        lastUpdatedAt: new Date().toISOString(),
-        trust,
-        simulated: false,
-        previewLines: [
-          `[${live.backend}] ${url}`,
-          live.textPreview || '(empty rendered page)',
-          `Trust level: ${trust === 'untrusted' ? 'UNTRUSTED (arms Priority-50 Guardrail)' : 'INTERNAL'}`,
-        ],
-      };
+      const { pageState, backend } = await this.navigateViaLiveBrowser(url);
+      this.currentPage = pageState;
       this.pushActivity({
         at: this.currentPage.lastUpdatedAt,
         kind: 'navigate',
-        summary: `Navigated to ${url} [${trust}, ${live.backend}]`,
+        summary: `Navigated to ${url} [${trust}, ${backend}]`,
       });
       return { decision, page: this.currentPage };
     }
@@ -592,6 +1039,221 @@ export class ComputerAgentRuntime {
     return { decision, page: this.currentPage };
   }
 
+  /**
+   * Clicks an element by CSS selector or visible text on the active browser page.
+   */
+  async clickAsync(token: string, selectorOrText: string): Promise<BrowserActionResult> {
+    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+
+    if (this.activePage && this.activeBackend) {
+      this.touchBrowserIdleTimer();
+      let clicked = false;
+      if (typeof this.activePage.click === 'function') {
+        try {
+          await this.activePage.click(selectorOrText, { timeout: 5_000 });
+          clicked = true;
+        } catch (err) {
+          if (typeof this.activePage.getByText !== 'function') {
+            throw err;
+          }
+        }
+      }
+      if (!clicked && typeof this.activePage.getByText === 'function') {
+        await this.activePage.getByText(selectorOrText).first().click({ timeout: 5_000 });
+        clicked = true;
+      }
+      if (!clicked) {
+        throw new Error('LIVE_BROWSER_UNAVAILABLE: Active page does not support click operations.');
+      }
+      this.currentPage = await this.readLivePageState(this.activePage, this.currentPage.url, this.activeBackend);
+      this.pushActivity({
+        at: this.currentPage.lastUpdatedAt,
+        kind: 'browser_action',
+        summary: `Clicked "${selectorOrText.slice(0, 60)}"`,
+      });
+      return { ok: true, page: this.currentPage, simulated: false };
+    }
+
+    if (this.enableLiveBrowser) {
+      throw new Error('LIVE_BROWSER_UNAVAILABLE: No active live browser session. Call navigateAsync first.');
+    }
+
+    const now = new Date().toISOString();
+    const prev = this.currentPage.previewLines ?? [];
+    this.currentPage = {
+      ...this.currentPage,
+      lastUpdatedAt: now,
+      simulated: true,
+      previewLines: [...prev.slice(-6), `[Simulated Click] ${selectorOrText}`],
+    };
+    this.pushActivity({
+      at: now,
+      kind: 'browser_action',
+      summary: `Clicked "${selectorOrText.slice(0, 60)}" (sim)`,
+    });
+    return { ok: true, page: this.currentPage, simulated: true };
+  }
+
+  /**
+   * Types text into an input matched by `selector` on the active browser page.
+   */
+  async typeAsync(token: string, selector: string, text: string): Promise<BrowserActionResult> {
+    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+
+    if (this.activePage && this.activeBackend) {
+      this.touchBrowserIdleTimer();
+      if (typeof this.activePage.fill === 'function') {
+        await this.activePage.fill(selector, text, { timeout: 5_000 });
+      } else if (typeof this.activePage.type === 'function') {
+        await this.activePage.type(selector, text, { timeout: 5_000 });
+      } else {
+        throw new Error('LIVE_BROWSER_UNAVAILABLE: Active page does not support fill/type operations.');
+      }
+      this.currentPage = await this.readLivePageState(this.activePage, this.currentPage.url, this.activeBackend);
+      this.pushActivity({
+        at: this.currentPage.lastUpdatedAt,
+        kind: 'browser_action',
+        summary: `Typed ${text.length} chars into "${selector.slice(0, 60)}"`,
+      });
+      return { ok: true, page: this.currentPage, simulated: false };
+    }
+
+    if (this.enableLiveBrowser) {
+      throw new Error('LIVE_BROWSER_UNAVAILABLE: No active live browser session. Call navigateAsync first.');
+    }
+
+    const now = new Date().toISOString();
+    const prev = this.currentPage.previewLines ?? [];
+    this.currentPage = {
+      ...this.currentPage,
+      lastUpdatedAt: now,
+      simulated: true,
+      previewLines: [...prev.slice(-6), `[Simulated Type] ${selector} (${text.length} chars)`],
+    };
+    this.pushActivity({
+      at: now,
+      kind: 'browser_action',
+      summary: `Typed ${text.length} chars into "${selector.slice(0, 60)}" (sim)`,
+    });
+    return { ok: true, page: this.currentPage, simulated: true };
+  }
+
+  /**
+   * Captures a base64 PNG screenshot when a live Playwright page is active,
+   * or returns a clean base64 SVG snapshot in simulated mode.
+   */
+  async screenshotAsync(token: string): Promise<BrowserScreenshotResult> {
+    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+
+    if (this.activePage && typeof this.activePage.screenshot === 'function') {
+      this.touchBrowserIdleTimer();
+      const raw = await this.activePage.screenshot({ type: 'png' });
+      const dataBase64 = Buffer.from(raw).toString('base64');
+      this.pushActivity({
+        at: new Date().toISOString(),
+        kind: 'browser_action',
+        summary: `Captured PNG screenshot (${dataBase64.length} b64 chars)`,
+      });
+      return { mimeType: 'image/png', dataBase64, page: this.currentPage, simulated: false };
+    }
+
+    if (this.enableLiveBrowser) {
+      throw new Error('LIVE_BROWSER_UNAVAILABLE: No active live browser session. Call navigateAsync first.');
+    }
+
+    const svg = renderSimulatedSvgSnapshot(this.currentPage);
+    const dataBase64 = Buffer.from(svg, 'utf8').toString('base64');
+    this.pushActivity({
+      at: new Date().toISOString(),
+      kind: 'browser_action',
+      summary: 'Captured simulated SVG snapshot',
+    });
+    return { mimeType: 'image/svg+xml', dataBase64, page: this.currentPage, simulated: true };
+  }
+
+  /**
+   * Closes the active live Playwright browser session (page, context, and owned browser) and clears idle timers.
+   */
+  async close(): Promise<void> {
+    this.clearBrowserIdleTimer();
+    const page = this.activePage;
+    const context = this.activeContext;
+    const browser = this.activeBrowser;
+    const owned = this.activeBrowserOwned;
+
+    this.activePage = undefined;
+    this.activeContext = undefined;
+    this.activeBrowser = undefined;
+    this.activeBrowserOwned = false;
+    this.activeBackend = undefined;
+
+    await page?.close().catch(() => undefined);
+    await context?.close().catch(() => undefined);
+    if (owned && browser) {
+      await browser.close().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Cleanly disposes all runtime resources: live browser sessions, local egress proxy server, and active child processes.
+   */
+  async dispose(): Promise<void> {
+    await this.close();
+    if (this.egressProxyServer) {
+      await this.egressProxyServer.stop().catch(() => undefined);
+    }
+    for (const proc of [...this.activeProcesses]) {
+      try {
+        if (!proc.killed) {
+          proc.kill('SIGKILL');
+        }
+      } catch {
+        // ignore kill failures
+      }
+    }
+    this.activeProcesses.clear();
+  }
+
+  private resolveSandboxedCwd(target: string): { ok: true; nextCwd: string } | { ok: false; error: string } {
+    const root = this.sandboxDir ? resolve(this.sandboxDir) : '/workspace';
+    if (!target || target === '~') {
+      return { ok: true, nextCwd: root };
+    }
+    if (this.sandboxDir) {
+      const candidate = resolve(this.currentCwd, target);
+      const rel = relative(root, candidate);
+      if (rel.startsWith('..') || isAbsolute(rel)) {
+        return { ok: false, error: `cd: permission denied outside sandbox root (${target})` };
+      }
+      if (!this.hasCustomSpawnSync && existsSync(root)) {
+        try {
+          if (!statSync(candidate).isDirectory()) {
+            return { ok: false, error: `cd: not a directory: ${target}` };
+          }
+        } catch {
+          return { ok: false, error: `cd: no such file or directory: ${target}` };
+        }
+      }
+      return { ok: true, nextCwd: candidate };
+    }
+
+    const candidate = posix.resolve(this.currentCwd, target);
+    const rel = posix.relative(root, candidate);
+    if (rel.startsWith('..') || posix.isAbsolute(rel)) {
+      return { ok: false, error: `cd: permission denied outside sandbox root (${target})` };
+    }
+    return { ok: true, nextCwd: candidate };
+  }
+
+  private containerWorkdir(): string {
+    if (!this.sandboxDir) return '/workspace';
+    const root = resolve(this.sandboxDir);
+    const rel = relative(root, this.currentCwd);
+    if (!rel || rel === '.') return '/workspace';
+    const posixRel = rel.split('\\').join('/');
+    return posix.join('/workspace', posixRel);
+  }
+
   executeShell(
     token: string,
     command: string,
@@ -604,6 +1266,8 @@ export class ComputerAgentRuntime {
     let exitCode = 0;
     let simulated = true;
 
+    const cdTarget = parseStandaloneCdTarget(trimmed);
+
     if (this.executionMode === 'gvisor-docker') {
       if (!this.sandboxDir) {
         throw new Error('SANDBOX_DIR_REQUIRED: gvisor-docker execution requires sandboxDir.');
@@ -615,60 +1279,227 @@ export class ComputerAgentRuntime {
         );
       }
       simulated = false;
-      const args = buildGvisorDockerArgs(this.sandboxDir, trimmed, this.containerImage, cleanEnv);
-      const res = this.spawnSyncImpl(gvisor.dockerPath ?? 'docker', args, {
-        cwd: this.sandboxDir,
-        env: cleanEnv,
-        encoding: 'utf8',
-        timeout: 20_000,
-        maxBuffer: 512 * 1024,
-      });
-      const stdout = res.stdout ?? '';
-      const stderr = res.stderr ?? '';
-      output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
-      exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
-    } else if (this.executionMode === 'subprocess' && this.sandboxDir) {
-      const jail = this.osJailDetector();
-      let res: SpawnSyncReturns<string>;
-      if (jail.available && jail.mechanism === 'bwrap') {
-        simulated = false;
-        const args = buildBwrapArgs(this.sandboxDir, trimmed);
-        res = this.spawnSyncImpl(jail.binaryPath ?? 'bwrap', args, {
-          cwd: this.sandboxDir,
-          env: cleanEnv,
-          encoding: 'utf8',
-          timeout: 15_000,
-          maxBuffer: 512 * 1024,
-        });
-      } else if (jail.available && jail.mechanism === 'sandbox-exec') {
-        simulated = false;
-        const profile = buildMacOsSbplProfile(this.sandboxDir);
-        res = this.spawnSyncImpl(jail.binaryPath ?? 'sandbox-exec', ['-p', profile, '/bin/sh', '-c', wrapWithPosixUlimit(trimmed)], {
-          cwd: this.sandboxDir,
-          env: cleanEnv,
-          encoding: 'utf8',
-          timeout: 15_000,
-          maxBuffer: 512 * 1024,
-        });
-      } else {
-        if (!this.allowUnsandboxedSubprocess) {
-          throw new Error(
-            `OS_SANDBOX_UNAVAILABLE: Neither Linux bwrap nor macOS sandbox-exec is available (${jail.reason ?? 'no OS jail detected'}). Install bubblewrap or explicitly pass allowUnsandboxedSubprocess: true.`,
-          );
+      if (cdTarget !== undefined) {
+        const resolved = this.resolveSandboxedCwd(cdTarget);
+        if (!resolved.ok) {
+          output = resolved.error;
+          exitCode = 1;
+        } else {
+          this.currentCwd = resolved.nextCwd;
+          output = this.containerWorkdir();
+          exitCode = 0;
         }
-        simulated = false;
-        res = this.spawnSyncImpl('/bin/sh', ['-c', wrapWithPosixUlimit(trimmed)], {
-          cwd: this.sandboxDir,
+      } else {
+        const args = buildGvisorDockerArgs(
+          this.sandboxDir,
+          trimmed,
+          this.containerImage,
+          cleanEnv,
+          this.containerWorkdir(),
+        );
+        const res = this.spawnSyncImpl(gvisor.dockerPath ?? 'docker', args, {
+          cwd: this.currentCwd,
           env: cleanEnv,
           encoding: 'utf8',
-          timeout: 15_000,
+          timeout: 20_000,
           maxBuffer: 512 * 1024,
         });
+        const stdout = res.stdout ?? '';
+        const stderr = res.stderr ?? '';
+        output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
+        exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
       }
-      const stdout = res.stdout ?? '';
-      const stderr = res.stderr ?? '';
-      output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
-      exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
+    } else if (this.executionMode === 'firecracker-kata') {
+      if (!this.sandboxDir) {
+        throw new Error('SANDBOX_DIR_REQUIRED: firecracker-kata execution requires sandboxDir.');
+      }
+      const kata = this.firecrackerKataDetector();
+      if (!kata.available) {
+        throw new Error(
+          `HYPERVISOR_SANDBOX_UNAVAILABLE: ${kata.reason ?? 'Firecracker/Kata microVM runtime is required.'}`,
+        );
+      }
+      simulated = false;
+      if (cdTarget !== undefined) {
+        const resolved = this.resolveSandboxedCwd(cdTarget);
+        if (!resolved.ok) {
+          output = resolved.error;
+          exitCode = 1;
+        } else {
+          this.currentCwd = resolved.nextCwd;
+          output = this.containerWorkdir();
+          exitCode = 0;
+        }
+      } else if (kata.mechanism === 'docker-kata') {
+        const args = buildFirecrackerKataDockerArgs(
+          this.sandboxDir,
+          trimmed,
+          this.containerImage,
+          cleanEnv,
+          kata.runtimeName ?? 'kata',
+          this.containerWorkdir(),
+        );
+        const res = this.spawnSyncImpl(kata.dockerPath ?? 'docker', args, {
+          cwd: this.currentCwd,
+          env: cleanEnv,
+          encoding: 'utf8',
+          timeout: 20_000,
+          maxBuffer: 512 * 1024,
+        });
+        const stdout = res.stdout ?? '';
+        const stderr = res.stderr ?? '';
+        output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
+        exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
+      } else if (kata.mechanism === 'kata-runtime' && this.kataContainerId) {
+        const res = this.spawnSyncImpl(
+          kata.binaryPath ?? 'kata-runtime',
+          ['exec', '--cwd', this.containerWorkdir(), this.kataContainerId, '/bin/sh', '-c', wrapWithPosixUlimit(trimmed)],
+          {
+            cwd: this.currentCwd,
+            env: cleanEnv,
+            encoding: 'utf8',
+            timeout: 20_000,
+            maxBuffer: 512 * 1024,
+          },
+        );
+        const stdout = res.stdout ?? '';
+        const stderr = res.stderr ?? '';
+        output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
+        exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
+      } else {
+        throw new Error(
+          'HYPERVISOR_SANDBOX_UNAVAILABLE: kata-runtime requires either Docker Kata runtime or a configured GRANTBOUND_KATA_CONTAINER_ID.',
+        );
+      }
+    } else if (this.executionMode === 'apple-virt-arm64') {
+      if (!this.sandboxDir) {
+        throw new Error('SANDBOX_DIR_REQUIRED: apple-virt-arm64 execution requires sandboxDir.');
+      }
+      const av = this.appleVirtDetector();
+      if (!av.available) {
+        throw new Error(
+          `HYPERVISOR_SANDBOX_UNAVAILABLE: ${av.reason ?? 'Apple Silicon Virtualization (tart/vfkit) is required.'}`,
+        );
+      }
+      simulated = false;
+      if (cdTarget !== undefined) {
+        const resolved = this.resolveSandboxedCwd(cdTarget);
+        if (!resolved.ok) {
+          output = resolved.error;
+          exitCode = 1;
+        } else {
+          this.currentCwd = resolved.nextCwd;
+          output = this.currentCwd;
+          exitCode = 0;
+        }
+      } else if (av.mechanism === 'tart' && av.vmName) {
+        const res = this.spawnSyncImpl(
+          av.binaryPath ?? 'tart',
+          ['exec', av.vmName, '/bin/sh', '-c', wrapWithPosixUlimit(trimmed)],
+          {
+            cwd: this.currentCwd,
+            env: cleanEnv,
+            encoding: 'utf8',
+            timeout: 20_000,
+            maxBuffer: 512 * 1024,
+          },
+        );
+        const stdout = res.stdout ?? '';
+        const stderr = res.stderr ?? '';
+        output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
+        exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
+      } else if (av.mechanism === 'vfkit-helper' && av.binaryPath) {
+        const res = this.spawnSyncImpl(
+          av.binaryPath,
+          ['--sandbox-dir', resolve(this.sandboxDir), '--cwd', this.currentCwd, '--', '/bin/sh', '-c', wrapWithPosixUlimit(trimmed)],
+          {
+            cwd: this.currentCwd,
+            env: cleanEnv,
+            encoding: 'utf8',
+            timeout: 20_000,
+            maxBuffer: 512 * 1024,
+          },
+        );
+        const stdout = res.stdout ?? '';
+        const stderr = res.stderr ?? '';
+        output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
+        exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
+      } else {
+        throw new Error(
+          'HYPERVISOR_SANDBOX_UNAVAILABLE: Apple Virtualization requires tart with a configured VM or a vfkit helper binary.',
+        );
+      }
+    } else if (this.executionMode === 'subprocess') {
+      if (!this.sandboxDir) {
+        throw new Error('OS_SANDBOX_DIR_REQUIRED: subprocess execution requires sandboxDir.');
+      }
+      const jail = this.osJailDetector();
+      if (!jail.available && !this.allowUnsandboxedSubprocess) {
+        throw new Error(
+          `OS_SANDBOX_UNAVAILABLE: Neither Linux bwrap nor macOS sandbox-exec is available (${jail.reason ?? 'no OS jail detected'}). Install bubblewrap or explicitly pass allowUnsandboxedSubprocess: true.`,
+        );
+      }
+      simulated = false;
+      if (cdTarget !== undefined) {
+        const resolved = this.resolveSandboxedCwd(cdTarget);
+        if (!resolved.ok) {
+          output = resolved.error;
+          exitCode = 1;
+        } else {
+          this.currentCwd = resolved.nextCwd;
+          output = this.currentCwd;
+          exitCode = 0;
+        }
+      } else {
+        let res: SpawnSyncReturns<string>;
+        if (jail.available && jail.mechanism === 'bwrap') {
+          const args = buildBwrapArgs(this.sandboxDir, trimmed, existsSync('/lib64'), this.currentCwd);
+          res = this.spawnSyncImpl(jail.binaryPath ?? 'bwrap', args, {
+            cwd: this.currentCwd,
+            env: cleanEnv,
+            encoding: 'utf8',
+            timeout: 15_000,
+            maxBuffer: 512 * 1024,
+          });
+        } else if (jail.available && jail.mechanism === 'sandbox-exec') {
+          const profile = buildMacOsSbplProfile(this.sandboxDir);
+          res = this.spawnSyncImpl(
+            jail.binaryPath ?? 'sandbox-exec',
+            ['-p', profile, '/bin/sh', '-c', wrapWithPosixUlimit(trimmed)],
+            {
+              cwd: this.currentCwd,
+              env: cleanEnv,
+              encoding: 'utf8',
+              timeout: 15_000,
+              maxBuffer: 512 * 1024,
+            },
+          );
+        } else {
+          res = this.spawnSyncImpl('/bin/sh', ['-c', wrapWithPosixUlimit(trimmed)], {
+            cwd: this.currentCwd,
+            env: cleanEnv,
+            encoding: 'utf8',
+            timeout: 15_000,
+            maxBuffer: 512 * 1024,
+          });
+        }
+        const stdout = res.stdout ?? '';
+        const stderr = res.stderr ?? '';
+        output = `${stdout}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trim() || '(no output)';
+        exitCode = typeof res.status === 'number' ? res.status : res.error ? 1 : 0;
+      }
+    } else if (cdTarget !== undefined) {
+      const resolved = this.resolveSandboxedCwd(cdTarget);
+      if (!resolved.ok) {
+        output = resolved.error;
+        exitCode = 1;
+      } else {
+        this.currentCwd = resolved.nextCwd;
+        output = this.currentCwd;
+        exitCode = 0;
+      }
+    } else if (trimmed === 'pwd') {
+      output = this.currentCwd;
     } else if (trimmed === 'env' || trimmed === 'printenv') {
       output = Object.entries(cleanEnv)
         .map(([k, v]) => `${k}=${v}`)
@@ -686,6 +1517,7 @@ export class ComputerAgentRuntime {
       exitCode,
       scrubbedEnvKeys: Object.keys(cleanEnv).sort(),
       simulated,
+      cwd: this.currentCwd,
       at: new Date().toISOString(),
     };
     this.terminalHistory.push(entry);

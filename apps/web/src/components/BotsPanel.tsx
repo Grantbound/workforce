@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { orgApiPath } from '../api';
 import { formatRoleLabel, getCapabilityMeta, getPrimaryRole } from '../friendly';
 import {
   ALL_COWORKER_CAPABILITIES,
@@ -11,14 +12,107 @@ import {
 } from '../types';
 import { BotAvatar } from './BotAvatar';
 
+export function ImportBotYamlModal(props: {
+  onClose: () => void;
+  onImported: (bot: Bot) => Promise<void>;
+  onNotify: (msg: string) => void;
+}) {
+  const { onClose, onImported, onNotify } = props;
+  const [yamlText, setYamlText] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function handleImport(e: React.FormEvent) {
+    e.preventDefault();
+    if (!yamlText.trim()) return;
+    setBusy(true);
+    try {
+      const res = await fetch(orgApiPath('/bots/import-yaml'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ yaml: yamlText }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { bot?: Bot; detail?: string; error?: string };
+      if (res.ok && data.bot) {
+        onClose();
+        await onImported(data.bot);
+      } else {
+        onNotify(`Could not import coworker YAML: ${data.detail ?? data.error ?? 'Invalid YAML format'}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-sheet modal-sheet-lg"
+        style={{ maxWidth: 580 }}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Import Coworker YAML"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-header-sticky">
+          <div>
+            <h2 style={{ margin: 0 }}>Import Coworker YAML</h2>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+              Paste or load a portable <code>.gb-bot.yaml</code> coworker definition.
+            </div>
+          </div>
+          <button type="button" className="modal-close-btn" aria-label="Close" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+        <form id="import-bot-yaml-form" className="modal-body-scroll" onSubmit={(e) => void handleImport(e)}>
+          <label className="field-label">
+            Load .gb-bot.yaml file (optional)
+            <input
+              className="field-input"
+              type="file"
+              accept=".yaml,.yml,.gb-bot.yaml,text/yaml,text/plain"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                void file.text().then((txt) => setYamlText(txt));
+              }}
+            />
+          </label>
+          <label className="field-label">
+            Coworker YAML Content
+            <textarea
+              className="field-textarea"
+              rows={10}
+              required
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+              placeholder={'name: Deal Desk Bot\nkind: specialist\negressPolicy: allowlist_only\nrolePrompt: |\n  You help review enterprise quotes...'}
+              value={yamlText}
+              onChange={(e) => setYamlText(e.target.value)}
+            />
+          </label>
+        </form>
+        <div className="modal-footer-sticky" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="btn btn-secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" form="import-bot-yaml-form" className="btn btn-primary" disabled={busy || !yamlText.trim()}>
+            {busy ? 'Importing…' : 'Import Coworker'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function CreateBotModal(props: {
   userId: string;
   isAdmin: boolean;
   onClose: () => void;
   onCreated: (bot: Bot, channel?: Channel) => Promise<void>;
+  onOpenImportYaml?: () => void;
   onNotify: (msg: string) => void;
 }) {
-  const { userId, isAdmin, onClose, onCreated, onNotify } = props;
+  const { userId, isAdmin, onClose, onCreated, onOpenImportYaml, onNotify } = props;
   const [name, setName] = useState('');
   const [kind, setKind] = useState<'personal' | 'specialist'>(isAdmin ? 'specialist' : 'personal');
   const [prompt, setPrompt] = useState('You are a helpful AI coworker that asks for approval before sensitive actions.');
@@ -35,7 +129,7 @@ export function CreateBotModal(props: {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await fetch('/api/v1/orgs/default/bots', {
+      const res = await fetch(orgApiPath('/bots'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -70,9 +164,20 @@ export function CreateBotModal(props: {
               Create an AI coworker with its own private chat, instructions, and safety rules.
             </div>
           </div>
-          <button type="button" className="modal-close-btn" aria-label="Close" onClick={onClose}>
-            ✕
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {onOpenImportYaml && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={onOpenImportYaml}
+              >
+                Import Coworker YAML
+              </button>
+            )}
+            <button type="button" className="modal-close-btn" aria-label="Close" onClick={onClose}>
+              ✕
+            </button>
+          </div>
         </div>
         <form id="create-coworker-form" className="modal-body-scroll" onSubmit={(e) => void handleSubmit(e)}>
           <div className={isAdmin ? 'form-grid-2' : undefined}>
@@ -187,7 +292,7 @@ export function EditBotModal(props: {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await fetch(`/api/v1/orgs/default/bots/${encodeURIComponent(bot.id)}`, {
+      const res = await fetch(orgApiPath(`/bots/${encodeURIComponent(bot.id)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -218,11 +323,11 @@ export function EditBotModal(props: {
   async function handleShareBot(e: React.FormEvent) {
     e.preventDefault();
     if (!userId) return;
-    const tid = shareTargetType === 'org' ? 'default' : shareTargetId.trim();
+    const tid = shareTargetType === 'org' ? state.orgId || 'default' : shareTargetId.trim();
     if (!tid) return;
     setBusy(true);
     try {
-      const res = await fetch(`/api/v1/orgs/default/bots/${encodeURIComponent(bot.id)}/share`, {
+      const res = await fetch(orgApiPath(`/bots/${encodeURIComponent(bot.id)}/share`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -246,7 +351,7 @@ export function EditBotModal(props: {
   async function handleRevokeBotShare(shareId: string) {
     if (!userId) return;
     const res = await fetch(
-      `/api/v1/orgs/default/bots/${encodeURIComponent(bot.id)}/shares/${encodeURIComponent(shareId)}?actorUserId=${encodeURIComponent(userId)}`,
+      orgApiPath(`/bots/${encodeURIComponent(bot.id)}/shares/${encodeURIComponent(shareId)}?actorUserId=${encodeURIComponent(userId)}`),
       { method: 'DELETE' },
     );
     if (res.ok) {
@@ -264,7 +369,7 @@ export function EditBotModal(props: {
     setBusy(true);
     try {
       const res = await fetch(
-        `/api/v1/orgs/default/bots/${encodeURIComponent(bot.id)}?actorUserId=${encodeURIComponent(userId)}`,
+        orgApiPath(`/bots/${encodeURIComponent(bot.id)}?actorUserId=${encodeURIComponent(userId)}`),
         { method: 'DELETE' },
       );
       if (res.ok) {
@@ -321,7 +426,7 @@ export function EditBotModal(props: {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
             <a
               className="btn btn-secondary btn-sm"
-              href={`/api/v1/orgs/default/bots/${encodeURIComponent(bot.id)}/yaml`}
+              href={orgApiPath(`/bots/${encodeURIComponent(bot.id)}/yaml`)}
               download={`${bot.slug}.gb-bot.yaml`}
             >
               Export YAML
@@ -780,7 +885,7 @@ export function ChannelModal(props: {
         allowedCapabilities: allowedCaps.length > 0 ? allowedCaps : undefined,
       };
       if (mode === 'edit' && channel) {
-        const res = await fetch(`/api/v1/orgs/default/channels/${encodeURIComponent(channel.id)}`, {
+        const res = await fetch(orgApiPath(`/channels/${encodeURIComponent(channel.id)}`), {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -801,7 +906,7 @@ export function ChannelModal(props: {
           onNotify(`Could not update channel: ${err.detail ?? 'Permission denied'}`);
         }
       } else {
-        const res = await fetch('/api/v1/orgs/default/channels', {
+        const res = await fetch(orgApiPath('/channels'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -835,7 +940,7 @@ export function ChannelModal(props: {
     setBusy(true);
     try {
       const res = await fetch(
-        `/api/v1/orgs/default/channels/${encodeURIComponent(channel.id)}?actorUserId=${encodeURIComponent(userId)}`,
+        orgApiPath(`/channels/${encodeURIComponent(channel.id)}?actorUserId=${encodeURIComponent(userId)}`),
         { method: 'DELETE' },
       );
       if (res.ok) {

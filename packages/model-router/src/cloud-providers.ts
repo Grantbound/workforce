@@ -7,6 +7,7 @@
 
 import { createHash, createHmac, createSign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { crc32 } from 'node:zlib';
 import type { ModelEndpoint, RouterMessage, RouterToolCall, RouterToolSpec } from './index.js';
 import { assertSafeOutboundUrl, sanitizeUpstreamErrorBody } from './ssrf.js';
 
@@ -68,13 +69,24 @@ export interface GcpAuthResolutionHooks {
   enableMetadataFallback?: boolean;
 }
 
-let cachedAwsCreds: AwsCredentials | undefined;
-let cachedGcpToken: { scope: string; token: GcpAccessTokenResult } | undefined;
+const MAX_CLOUD_AUTH_CACHE_ENTRIES = 256;
+const cachedAwsCreds = new Map<string, AwsCredentials>();
+const cachedGcpTokens = new Map<string, GcpAccessTokenResult>();
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_CLOUD_AUTH_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
 
 /** Clears cached dynamic cloud credentials (AWS STS/IMDS and GCP ADC tokens). */
 export function clearCloudAuthCaches(): void {
-  cachedAwsCreds = undefined;
-  cachedGcpToken = undefined;
+  cachedAwsCreds.clear();
+  cachedGcpTokens.clear();
 }
 
 function sha256Hex(data: string): string {
@@ -83,6 +95,36 @@ function sha256Hex(data: string): string {
 
 function hmacSha256(key: Buffer | string, data: string): Buffer {
   return createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+/**
+ * RFC 3986 URI encoding required by AWS SigV4 (also encodes `! ' ( ) *`).
+ */
+function awsUriEncode(input: string): string {
+  return encodeURIComponent(input).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/**
+ * Builds the AWS SigV4 Canonical URI.
+ * Per AWS SigV4 spec, every non-S3 service (including `bedrock`) requires each path segment
+ * to be URI-encoded twice (e.g. `:` is `%3A` on the wire and `%253A` in the canonical request).
+ */
+function buildCanonicalUri(pathname: string, service: string): string {
+  if (!pathname || pathname === '/') return '/';
+  const doubleEncode = service.toLowerCase() !== 's3';
+  return pathname
+    .split('/')
+    .map((segment) => {
+      let decoded = segment;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        // Keep malformed percent sequences verbatim
+      }
+      const encodedOnce = awsUriEncode(decoded);
+      return doubleEncode ? awsUriEncode(encodedOnce) : encodedOnce;
+    })
+    .join('/');
 }
 
 /**
@@ -116,14 +158,15 @@ export function signAwsSigV4Headers(params: {
   if (params.sessionToken) {
     canonicalHeadersList.push(['x-amz-security-token', params.sessionToken]);
   }
-  canonicalHeadersList.sort(([a], [b]) => a.localeCompare(b));
+  canonicalHeadersList.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
   const canonicalHeaders = canonicalHeadersList.map(([k, v]) => `${k}:${v}\n`).join('');
   const signedHeaders = canonicalHeadersList.map(([k]) => k).join(';');
-  const canonicalUri = parsed.pathname || '/';
+  const canonicalUri = buildCanonicalUri(parsed.pathname || '/', params.service);
   const canonicalQuery = [...parsed.searchParams.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .map(([k, v]) => [awsUriEncode(k), awsUriEncode(v)] as const)
+    .sort(([ka, va], [kb, vb]) => (ka === kb ? (va < vb ? -1 : va > vb ? 1 : 0) : ka < kb ? -1 : 1))
+    .map(([k, v]) => `${k}=${v}`)
     .join('&');
 
   const canonicalRequest = [
@@ -176,6 +219,9 @@ function extractXmlTag(xml: string, tag: string): string | undefined {
  */
 export async function resolveAwsCredentials(options: {
   region?: string;
+  roleArn?: string;
+  endpoint?: string;
+  cacheKey?: string;
   signal?: AbortSignal;
   hooks?: AwsCredentialResolutionHooks;
 } = {}): Promise<AwsCredentials | undefined> {
@@ -195,21 +241,33 @@ export async function resolveAwsCredentials(options: {
     };
   }
 
-  if (cachedAwsCreds && (!cachedAwsCreds.expirationMs || cachedAwsCreds.expirationMs > Date.now() + 60_000)) {
-    return cachedAwsCreds;
+  const region = options.region ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
+  const roleArn = options.roleArn?.trim() || process.env.AWS_ROLE_ARN?.trim();
+  const tokenFile = process.env.AWS_WEB_IDENTITY_TOKEN_FILE?.trim();
+  const roleSessionName = process.env.AWS_ROLE_SESSION_NAME?.trim() || 'grantbound-workforce';
+  const ecsRel = process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim();
+  const ecsFull = process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim();
+  const ecsUri = ecsRel ? `http://169.254.170.2${ecsRel}` : ecsFull;
+
+  const awsCacheKey = [
+    options.cacheKey ?? options.endpoint ?? '',
+    region,
+    roleArn ?? '',
+    tokenFile ?? '',
+    ecsUri ?? '',
+  ].join('|');
+
+  const cached = cachedAwsCreds.get(awsCacheKey);
+  if (cached && (!cached.expirationMs || cached.expirationMs > Date.now() + 60_000)) {
+    return cached;
   }
 
-  const region = options.region ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
-
   // 3. IRSA / WebIdentity STS AssumeRoleWithWebIdentity
-  const roleArn = process.env.AWS_ROLE_ARN?.trim();
-  const tokenFile = process.env.AWS_WEB_IDENTITY_TOKEN_FILE?.trim();
   if (roleArn && tokenFile) {
-    const roleSessionName = process.env.AWS_ROLE_SESSION_NAME?.trim() || 'grantbound-workforce';
     if (hooks?.resolveWebIdentity) {
       const creds = await hooks.resolveWebIdentity({ roleArn, tokenFile, roleSessionName, region, signal: options.signal });
       if (creds) {
-        cachedAwsCreds = creds;
+        setBoundedCache(cachedAwsCreds, awsCacheKey, creds);
         return creds;
       }
     } else {
@@ -243,7 +301,7 @@ export async function resolveAwsCredentials(options: {
             sessionToken,
             expirationMs: expiration ? Date.parse(expiration) : Date.now() + 15 * 60_000,
           };
-          cachedAwsCreds = creds;
+          setBoundedCache(cachedAwsCreds, awsCacheKey, creds);
           return creds;
         }
       }
@@ -251,15 +309,12 @@ export async function resolveAwsCredentials(options: {
   }
 
   // 4. ECS Container Credentials
-  const ecsRel = process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim();
-  const ecsFull = process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim();
-  const ecsUri = ecsRel ? `http://169.254.170.2${ecsRel}` : ecsFull;
   if (ecsUri) {
     const authToken = process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN?.trim();
     if (hooks?.resolveEcsMetadata) {
       const creds = await hooks.resolveEcsMetadata({ uri: ecsUri, authToken, signal: options.signal });
       if (creds) {
-        cachedAwsCreds = creds;
+        setBoundedCache(cachedAwsCreds, awsCacheKey, creds);
         return creds;
       }
     } else {
@@ -289,7 +344,7 @@ export async function resolveAwsCredentials(options: {
               sessionToken: json.Token,
               expirationMs: json.Expiration ? Date.parse(json.Expiration) : Date.now() + 15 * 60_000,
             };
-            cachedAwsCreds = creds;
+            setBoundedCache(cachedAwsCreds, awsCacheKey, creds);
             return creds;
           }
         }
@@ -302,7 +357,7 @@ export async function resolveAwsCredentials(options: {
     if (hooks?.resolveEc2Imds) {
       const creds = await hooks.resolveEc2Imds({ signal: options.signal });
       if (creds) {
-        cachedAwsCreds = creds;
+        setBoundedCache(cachedAwsCreds, awsCacheKey, creds);
         return creds;
       }
     } else {
@@ -345,7 +400,7 @@ export async function resolveAwsCredentials(options: {
                     sessionToken: json.Token,
                     expirationMs: json.Expiration ? Date.parse(json.Expiration) : Date.now() + 15 * 60_000,
                   };
-                  cachedAwsCreds = creds;
+                  setBoundedCache(cachedAwsCreds, awsCacheKey, creds);
                   return creds;
                 }
               }
@@ -394,12 +449,16 @@ export function createServiceAccountJwtAssertion(
 /**
  * Resolves a Google Cloud OAuth2 access token for Vertex AI via Application Default Credentials (ADC):
  * 1. Custom hook (`hooks.resolveCustom`)
- * 2. Cached token (if >60s remaining)
+ * 2. Scoped cached token (if >60s remaining)
  * 3. `GOOGLE_APPLICATION_CREDENTIALS` JSON file (Service Account JWT exchange or Authorized User refresh token)
  * 4. GCE Metadata Server fallback (`http://metadata.google.internal/...`)
  */
 export async function resolveGcpAccessToken(options: {
   scope?: string;
+  credentialsPath?: string;
+  serviceAccountEmail?: string;
+  endpoint?: string;
+  cacheKey?: string;
   signal?: AbortSignal;
   hooks?: GcpAuthResolutionHooks;
 } = {}): Promise<GcpAccessTokenResult | undefined> {
@@ -411,20 +470,25 @@ export async function resolveGcpAccessToken(options: {
     if (custom) return custom;
   }
 
-  if (
-    cachedGcpToken &&
-    cachedGcpToken.scope === scope &&
-    (!cachedGcpToken.token.expiresAtMs || cachedGcpToken.token.expiresAtMs > Date.now() + 60_000)
-  ) {
-    return cachedGcpToken.token;
+  const credPath = options.credentialsPath?.trim() || process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+  const saEmail = options.serviceAccountEmail?.trim() || '';
+  const gcpCacheKey = [
+    options.cacheKey ?? options.endpoint ?? '',
+    scope,
+    credPath ?? '',
+    saEmail,
+  ].join('|');
+
+  const cached = cachedGcpTokens.get(gcpCacheKey);
+  if (cached && (!cached.expiresAtMs || cached.expiresAtMs > Date.now() + 60_000)) {
+    return cached;
   }
 
-  const credPath = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
   if (credPath) {
     if (hooks?.resolveServiceAccount) {
       const tok = await hooks.resolveServiceAccount({ credentialsPath: credPath, scope, signal: options.signal });
       if (tok) {
-        cachedGcpToken = { scope, token: tok };
+        setBoundedCache(cachedGcpTokens, gcpCacheKey, tok);
         return tok;
       }
     } else {
@@ -440,6 +504,11 @@ export async function resolveGcpAccessToken(options: {
       };
 
       if (parsed.type === 'service_account' && parsed.client_email && parsed.private_key) {
+        const saScopedKey = [options.cacheKey ?? options.endpoint ?? '', scope, credPath, parsed.client_email].join('|');
+        const saCached = cachedGcpTokens.get(saScopedKey);
+        if (saCached && (!saCached.expiresAtMs || saCached.expiresAtMs > Date.now() + 60_000)) {
+          return saCached;
+        }
         const tokenUri = parsed.token_uri || 'https://oauth2.googleapis.com/token';
         await assertSafeOutboundUrl(tokenUri, { allowHttpLoopback: false, allowPrivateVpc: false });
         const assertion = createServiceAccountJwtAssertion(
@@ -466,7 +535,8 @@ export async function resolveGcpAccessToken(options: {
             accessToken: json.access_token,
             expiresAtMs: Date.now() + (json.expires_in ?? 3600) * 1000,
           };
-          cachedGcpToken = { scope, token: tok };
+          setBoundedCache(cachedGcpTokens, gcpCacheKey, tok);
+          setBoundedCache(cachedGcpTokens, saScopedKey, tok);
           return tok;
         }
       } else if (parsed.type === 'authorized_user' && parsed.client_id && parsed.client_secret && parsed.refresh_token) {
@@ -494,7 +564,7 @@ export async function resolveGcpAccessToken(options: {
             accessToken: json.access_token,
             expiresAtMs: Date.now() + (json.expires_in ?? 3600) * 1000,
           };
-          cachedGcpToken = { scope, token: tok };
+          setBoundedCache(cachedGcpTokens, gcpCacheKey, tok);
           return tok;
         }
       }
@@ -506,13 +576,14 @@ export async function resolveGcpAccessToken(options: {
     if (hooks?.resolveGceMetadata) {
       const tok = await hooks.resolveGceMetadata({ signal: options.signal });
       if (tok) {
-        cachedGcpToken = { scope, token: tok };
+        setBoundedCache(cachedGcpTokens, gcpCacheKey, tok);
         return tok;
       }
     } else {
       try {
+        const saSegment = encodeURIComponent(saEmail || 'default');
         const res = await fetch(
-          'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+          `http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/${saSegment}/token`,
           {
             method: 'GET',
             headers: { 'Metadata-Flavor': 'Google' },
@@ -527,7 +598,7 @@ export async function resolveGcpAccessToken(options: {
               accessToken: json.access_token,
               expiresAtMs: Date.now() + (json.expires_in ?? 3600) * 1000,
             };
-            cachedGcpToken = { scope, token: tok };
+            setBoundedCache(cachedGcpTokens, gcpCacheKey, tok);
             return tok;
           }
         }
@@ -581,14 +652,19 @@ function buildBedrockMessages(messages: RouterMessage[]): Array<Record<string, u
 
 function buildGeminiContents(messages: RouterMessage[]): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
+  const toolCallIdToName = new Map<string, string>();
   for (const m of messages) {
     if (m.role === 'system') continue;
     if (m.role === 'assistant') {
       const parts: Array<Record<string, unknown>> = [];
       if (m.content) parts.push({ text: m.content });
       for (const tc of m.toolCalls ?? []) {
+        if (tc.id && tc.name) {
+          toolCallIdToName.set(tc.id, tc.name);
+        }
         parts.push({
           functionCall: {
+            ...(tc.id ? { id: tc.id } : {}),
             name: tc.name,
             args: tc.arguments ?? {},
           },
@@ -605,9 +681,12 @@ function buildGeminiContents(messages: RouterMessage[]): Array<Record<string, un
       } catch {
         parsedResp = { result: m.content };
       }
+      const resolvedName =
+        m.toolName ?? (m.toolCallId ? toolCallIdToName.get(m.toolCallId) : undefined) ?? 'tool';
       const part = {
         functionResponse: {
-          name: m.toolName ?? 'tool',
+          ...(m.toolCallId ? { id: m.toolCallId } : {}),
+          name: resolvedName,
           response: parsedResp,
         },
       };
@@ -698,19 +777,343 @@ async function readGeminiSseResponse(
   };
 }
 
+export type AwsEventStreamHeaderValue = string | boolean | number | bigint | Uint8Array | Date;
+
+export interface AwsEventStreamFrame {
+  headers: Record<string, AwsEventStreamHeaderValue>;
+  payload: Uint8Array;
+}
+
+const MAX_EVENTSTREAM_FRAME_BYTES = 16 * 1024 * 1024;
+
 /**
- * Calls AWS Bedrock Runtime Converse API (or VPC PrivateLink endpoint).
- * Supports native AWS SigV4 (IAM/STS/IRSA/ECS/EC2 with `x-amz-security-token`) AND Bearer token auth.
+ * Encodes a single AWS EventStream binary frame (`application/vnd.amazon.eventstream`)
+ * with IEEE CRC32 prelude and message checksums.
+ */
+export function encodeAwsEventStreamFrame(
+  headers: Record<string, string>,
+  payload: Uint8Array | string = '',
+): Uint8Array {
+  const headerChunks: Buffer[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const valBuf = Buffer.from(value, 'utf8');
+    if (nameBuf.length > 255) {
+      throw new Error(`BEDROCK_EVENTSTREAM_HEADER_TOO_LONG: Header name "${name}" exceeds 255 bytes.`);
+    }
+    if (valBuf.length > 65535) {
+      throw new Error(`BEDROCK_EVENTSTREAM_HEADER_TOO_LONG: Header value for "${name}" exceeds 65535 bytes.`);
+    }
+    const entry = Buffer.allocUnsafe(1 + nameBuf.length + 1 + 2 + valBuf.length);
+    let pos = 0;
+    entry.writeUInt8(nameBuf.length, pos);
+    pos += 1;
+    nameBuf.copy(entry, pos);
+    pos += nameBuf.length;
+    entry.writeUInt8(7, pos); // type 7 = UTF-8 string
+    pos += 1;
+    entry.writeUInt16BE(valBuf.length, pos);
+    pos += 2;
+    valBuf.copy(entry, pos);
+    headerChunks.push(entry);
+  }
+  const headersBuf = Buffer.concat(headerChunks);
+  const payloadBuf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : Buffer.from(payload);
+  const totalLength = 12 + headersBuf.length + payloadBuf.length + 4;
+
+  const frame = Buffer.allocUnsafe(totalLength);
+  frame.writeUInt32BE(totalLength, 0);
+  frame.writeUInt32BE(headersBuf.length, 4);
+  const preludeCrc = crc32(frame.subarray(0, 8)) >>> 0;
+  frame.writeUInt32BE(preludeCrc, 8);
+  headersBuf.copy(frame, 12);
+  payloadBuf.copy(frame, 12 + headersBuf.length);
+  const messageCrc = crc32(frame.subarray(0, totalLength - 4)) >>> 0;
+  frame.writeUInt32BE(messageCrc, totalLength - 4);
+  return new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
+}
+
+/**
+ * Decodes a single AWS EventStream binary frame starting at `offset`.
+ * Returns `undefined` when more bytes are needed; throws on malformed frames or CRC mismatch.
+ */
+export function decodeAwsEventStreamFrame(
+  data: Uint8Array,
+  offset = 0,
+): { frame: AwsEventStreamFrame; bytesRead: number } | undefined {
+  const remaining = data.byteLength - offset;
+  if (remaining < 12) return undefined;
+
+  const view = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const totalLength = view.readUInt32BE(offset);
+  const headersLength = view.readUInt32BE(offset + 4);
+  const preludeCrc = view.readUInt32BE(offset + 8);
+
+  if (totalLength < 16 || totalLength > MAX_EVENTSTREAM_FRAME_BYTES) {
+    throw new Error(`BEDROCK_EVENTSTREAM_INVALID_LENGTH: Invalid frame length ${totalLength}.`);
+  }
+  if (headersLength > totalLength - 16) {
+    throw new Error(`BEDROCK_EVENTSTREAM_INVALID_HEADERS: Headers length ${headersLength} exceeds frame bounds.`);
+  }
+  const actualPreludeCrc = crc32(view.subarray(offset, offset + 8)) >>> 0;
+  if (actualPreludeCrc !== preludeCrc) {
+    throw new Error('BEDROCK_EVENTSTREAM_CRC_MISMATCH: EventStream prelude CRC32 verification failed.');
+  }
+
+  if (remaining < totalLength) return undefined;
+
+  const messageCrc = view.readUInt32BE(offset + totalLength - 4);
+  const actualMessageCrc = crc32(view.subarray(offset, offset + totalLength - 4)) >>> 0;
+  if (actualMessageCrc !== messageCrc) {
+    throw new Error('BEDROCK_EVENTSTREAM_CRC_MISMATCH: EventStream message CRC32 verification failed.');
+  }
+
+  const headers: Record<string, AwsEventStreamHeaderValue> = {};
+  let pos = offset + 12;
+  const headersEnd = pos + headersLength;
+
+  while (pos < headersEnd) {
+    const nameLen = view.readUInt8(pos);
+    pos += 1;
+    if (pos + nameLen + 1 > headersEnd) {
+      throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Header name exceeds header section bounds.');
+    }
+    const name = view.toString('utf8', pos, pos + nameLen);
+    pos += nameLen;
+    const valueType = view.readUInt8(pos);
+    pos += 1;
+
+    switch (valueType) {
+      case 0:
+        headers[name] = true;
+        break;
+      case 1:
+        headers[name] = false;
+        break;
+      case 2:
+        if (pos + 1 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated byte header.');
+        headers[name] = view.readInt8(pos);
+        pos += 1;
+        break;
+      case 3:
+        if (pos + 2 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated short header.');
+        headers[name] = view.readInt16BE(pos);
+        pos += 2;
+        break;
+      case 4:
+        if (pos + 4 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated int header.');
+        headers[name] = view.readInt32BE(pos);
+        pos += 4;
+        break;
+      case 5:
+        if (pos + 8 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated long header.');
+        headers[name] = view.readBigInt64BE(pos);
+        pos += 8;
+        break;
+      case 6: {
+        if (pos + 2 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated bytes length.');
+        const len = view.readUInt16BE(pos);
+        pos += 2;
+        if (pos + len > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated bytes value.');
+        headers[name] = Uint8Array.from(view.subarray(pos, pos + len));
+        pos += len;
+        break;
+      }
+      case 7: {
+        if (pos + 2 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated string length.');
+        const len = view.readUInt16BE(pos);
+        pos += 2;
+        if (pos + len > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated string value.');
+        headers[name] = view.toString('utf8', pos, pos + len);
+        pos += len;
+        break;
+      }
+      case 8:
+        if (pos + 8 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated timestamp header.');
+        headers[name] = new Date(Number(view.readBigInt64BE(pos)));
+        pos += 8;
+        break;
+      case 9:
+        if (pos + 16 > headersEnd) throw new Error('BEDROCK_EVENTSTREAM_INVALID_HEADERS: Truncated uuid header.');
+        headers[name] = Uint8Array.from(view.subarray(pos, pos + 16));
+        pos += 16;
+        break;
+      default:
+        throw new Error(`BEDROCK_EVENTSTREAM_INVALID_HEADER_TYPE: Unknown header value type ${valueType}.`);
+    }
+  }
+
+  const payload = Uint8Array.from(view.subarray(headersEnd, offset + totalLength - 4));
+  return { frame: { headers, payload }, bytesRead: totalLength };
+}
+
+function safeParseJsonObject(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+async function readBedrockEventStreamResponse(
+  res: Response,
+  onTextDelta?: (delta: string) => void,
+): Promise<CloudTurnResult> {
+  if (!res.body) {
+    return { text: '', toolCalls: [], inputTokens: 0, outputTokens: 0, streamed: true };
+  }
+
+  const reader = res.body.getReader();
+  let pending: Buffer = Buffer.alloc(0);
+  let fullText = '';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  const toolBlocks = new Map<
+    number,
+    { id: string; name: string; inputJson: string; initialInput?: Record<string, unknown> }
+  >();
+
+  const processFrame = (frame: AwsEventStreamFrame) => {
+    const messageType = String(frame.headers[':message-type'] ?? 'event');
+    const eventType = String(frame.headers[':event-type'] ?? '');
+    const payloadText = Buffer.from(frame.payload).toString('utf8').trim();
+
+    if (messageType === 'exception' || messageType === 'error') {
+      const exceptionType = String(frame.headers[':exception-type'] ?? frame.headers[':error-code'] ?? 'unknown');
+      let message = payloadText;
+      if (payloadText) {
+        try {
+          const parsedErr = JSON.parse(payloadText) as { message?: string; Message?: string };
+          message = parsedErr.message ?? parsedErr.Message ?? payloadText;
+        } catch {
+          // keep raw payloadText
+        }
+      }
+      throw new Error(`BEDROCK_STREAM_EXCEPTION_${exceptionType}: ${sanitizeUpstreamErrorBody(message)}`);
+    }
+
+    if (!payloadText) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(payloadText) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (eventType === 'contentBlockStart') {
+      const ev = (payload.contentBlockStart as Record<string, unknown> | undefined) ?? payload;
+      const idx = typeof ev.contentBlockIndex === 'number' ? ev.contentBlockIndex : toolBlocks.size;
+      const start = ev.start as { toolUse?: { toolUseId?: string; name?: string } } | undefined;
+      if (start?.toolUse?.name) {
+        toolBlocks.set(idx, {
+          id: start.toolUse.toolUseId || `bedrock_tc_${Date.now()}_${idx}`,
+          name: start.toolUse.name,
+          inputJson: '',
+        });
+      }
+      return;
+    }
+
+    if (eventType === 'contentBlockDelta') {
+      const ev = (payload.contentBlockDelta as Record<string, unknown> | undefined) ?? payload;
+      const delta = ev.delta as { text?: string; toolUse?: { input?: string | Record<string, unknown> } } | undefined;
+      if (typeof delta?.text === 'string' && delta.text.length > 0) {
+        fullText += delta.text;
+        onTextDelta?.(delta.text);
+      }
+      if (delta?.toolUse) {
+        const idx = typeof ev.contentBlockIndex === 'number' ? ev.contentBlockIndex : toolBlocks.size - 1;
+        const block = toolBlocks.get(idx);
+        if (block) {
+          if (typeof delta.toolUse.input === 'string') {
+            block.inputJson += delta.toolUse.input;
+          } else if (delta.toolUse.input && typeof delta.toolUse.input === 'object') {
+            block.initialInput = delta.toolUse.input;
+          }
+        }
+      }
+      return;
+    }
+
+    if (eventType === 'metadata') {
+      const ev = (payload.metadata as Record<string, unknown> | undefined) ?? payload;
+      const usage = ev.usage as { inputTokens?: number; outputTokens?: number } | undefined;
+      if (typeof usage?.inputTokens === 'number') inputTokens = usage.inputTokens;
+      if (typeof usage?.outputTokens === 'number') outputTokens = usage.outputTokens;
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    pending = pending.length === 0 ? Buffer.from(value) : Buffer.concat([pending, Buffer.from(value)]);
+
+    let offset = 0;
+    while (offset < pending.length) {
+      const decoded = decodeAwsEventStreamFrame(pending, offset);
+      if (!decoded) break;
+      processFrame(decoded.frame);
+      offset += decoded.bytesRead;
+    }
+    if (offset > 0) {
+      pending = pending.subarray(offset);
+    }
+  }
+
+  if (pending.length > 0) {
+    throw new Error('BEDROCK_EVENTSTREAM_TRUNCATED: Incomplete trailing AWS EventStream frame.');
+  }
+
+  const toolCalls: RouterToolCall[] = [...toolBlocks.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([, block]) => ({
+      id: block.id,
+      name: block.name,
+      arguments: block.inputJson.trim() ? safeParseJsonObject(block.inputJson) : (block.initialInput ?? {}),
+    }));
+
+  return {
+    text: fullText,
+    toolCalls,
+    inputTokens,
+    outputTokens,
+    streamed: true,
+  };
+}
+
+export interface BedrockConverseOptions {
+  awsAuthHooks?: AwsCredentialResolutionHooks;
+  onTextDelta?: (delta: string) => void;
+}
+
+/**
+ * Calls AWS Bedrock Runtime Converse / ConverseStream API (or VPC PrivateLink endpoint).
+ * Supports native AWS SigV4 (IAM/STS/IRSA/ECS/EC2 with `x-amz-security-token`), Bearer token auth,
+ * and real AWS EventStream binary streaming (`/converse-stream`) with clean JSON fallback.
  */
 export async function callBedrockConverse(
   endpoint: ModelEndpoint,
   messages: RouterMessage[],
   tools: RouterToolSpec[],
   signal?: AbortSignal,
-  options?: { awsAuthHooks?: AwsCredentialResolutionHooks },
+  onTextDeltaOrOptions?: ((delta: string) => void) | BedrockConverseOptions,
+  extraOptions?: { awsAuthHooks?: AwsCredentialResolutionHooks },
 ): Promise<CloudTurnResult> {
+  const onTextDelta =
+    typeof onTextDeltaOrOptions === 'function' ? onTextDeltaOrOptions : onTextDeltaOrOptions?.onTextDelta;
+  const awsAuthHooks =
+    typeof onTextDeltaOrOptions === 'function'
+      ? extraOptions?.awsAuthHooks
+      : (onTextDeltaOrOptions?.awsAuthHooks ?? extraOptions?.awsAuthHooks);
+
+  const wantStream = Boolean(onTextDelta);
   const base = (endpoint.baseUrl ?? 'https://bedrock-runtime.us-east-1.amazonaws.com').replace(/\/$/, '');
-  const targetUrl = `${base}/model/${encodeURIComponent(endpoint.model)}/converse`;
+  const actionPath = wantStream ? 'converse-stream' : 'converse';
+  const targetUrl = `${base}/model/${awsUriEncode(endpoint.model)}/${actionPath}`;
   await assertSafeOutboundUrl(targetUrl, {
     allowHttpLoopback: false,
     allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
@@ -741,7 +1144,7 @@ export async function callBedrockConverse(
     headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
   } else {
     const region = inferAwsRegion(targetUrl);
-    const awsCreds = await resolveAwsCredentials({ region, signal, hooks: options?.awsAuthHooks });
+    const awsCreds = await resolveAwsCredentials({ region, endpoint: base, signal, hooks: awsAuthHooks });
     if (awsCreds) {
       headers = signAwsSigV4Headers({
         method: 'POST',
@@ -765,6 +1168,11 @@ export async function callBedrockConverse(
   });
   if (!res.ok) throw new Error(`BEDROCK_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
 
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  if (wantStream && contentType.includes('application/vnd.amazon.eventstream') && res.body) {
+    return readBedrockEventStreamResponse(res, onTextDelta);
+  }
+
   const json = (await res.json()) as {
     output?: {
       message?: {
@@ -782,8 +1190,10 @@ export async function callBedrockConverse(
       toolCalls.push({ id: c.toolUse.toolUseId, name: c.toolUse.name, arguments: c.toolUse.input ?? {} });
     }
   }
+  const fullText = textParts.join('\n');
+  if (wantStream && fullText) onTextDelta?.(fullText);
   return {
-    text: textParts.join('\n'),
+    text: fullText,
     toolCalls,
     inputTokens: json.usage?.inputTokens ?? 0,
     outputTokens: json.usage?.outputTokens ?? 0,
@@ -848,7 +1258,7 @@ export async function callVertexGenerateContent(
   if (endpoint.apiKey) {
     headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
   } else {
-    const adcToken = await resolveGcpAccessToken({ signal, hooks: options?.gcpAuthHooks });
+    const adcToken = await resolveGcpAccessToken({ endpoint: base, signal, hooks: options?.gcpAuthHooks });
     if (adcToken?.accessToken) {
       headers['Authorization'] = `Bearer ${adcToken.accessToken}`;
     }
@@ -910,7 +1320,10 @@ export async function callGeminiGenerateContent(
   const targetUrl = wantStream
     ? `${base}/models/${encodeURIComponent(endpoint.model)}:streamGenerateContent?alt=sse`
     : `${base}/models/${encodeURIComponent(endpoint.model)}:generateContent`;
-  await assertSafeOutboundUrl(targetUrl, { allowHttpLoopback: false, allowPrivateVpc: false });
+  await assertSafeOutboundUrl(targetUrl, {
+    allowHttpLoopback: false,
+    allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+  });
 
   const systemInstruction = messages
     .filter((m) => m.role === 'system')

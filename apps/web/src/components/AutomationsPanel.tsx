@@ -1,3 +1,4 @@
+import { orgApiPath } from '../api';
 import type { Bot, Memory, Routine, WorkspaceState } from '../types';
 
 export interface AutomationsPanelProps {
@@ -14,6 +15,7 @@ export interface AutomationsPanelProps {
   onToggleRoutine: (r: Routine) => void;
   onDeleteRoutine: (r: Routine) => void;
   onReviewMemory: (id: string, status: 'approved' | 'paused') => void;
+  onDeleteMemory: (m: Memory) => void;
 }
 
 export function AutomationsPanel(props: AutomationsPanelProps) {
@@ -31,6 +33,7 @@ export function AutomationsPanel(props: AutomationsPanelProps) {
     onToggleRoutine,
     onDeleteRoutine,
     onReviewMemory,
+    onDeleteMemory,
   } = props;
 
   return (
@@ -84,7 +87,7 @@ export function AutomationsPanel(props: AutomationsPanelProps) {
                     r.triggerKind === 'cron'
                       ? `Cron: ${r.cronExpression ?? '* * * * *'}${r.timezone ? ` (${r.timezone})` : ''}`
                       : r.triggerKind === 'webhook'
-                        ? `Webhook: POST ${origin}/api/v1/orgs/${state.orgId}/webhooks/routines/${r.id}`
+                        ? `Webhook: POST ${origin}${orgApiPath(`/webhooks/routines/${encodeURIComponent(r.id)}`, state.orgId)}`
                         : `Every ${Math.max(1, Math.round((r.intervalMs ?? 3_600_000) / 60_000))} min`;
                   return (
                     <tr key={r.id}>
@@ -150,7 +153,7 @@ export function AutomationsPanel(props: AutomationsPanelProps) {
           <div>
             <h2 className="panel-title">Saved Knowledge</h2>
             <div className="pane-subtitle">
-              Review notes and facts coworkers propose saving for future conversations.
+              Review, pause, re-approve, or permanently delete facts coworkers have saved (GDPR erasure supported).
             </div>
           </div>
           <span className={`pill ${pendingMemories.length > 0 ? 'pill-amber' : 'pill-green'}`}>
@@ -170,61 +173,83 @@ export function AutomationsPanel(props: AutomationsPanelProps) {
                   <th>Note</th>
                   <th>Expires</th>
                   <th>Status</th>
-                  <th>Review</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {state.memories.map((m) => (
-                  <tr key={m.id}>
-                    <td>
-                      <span className="pill pill-slate">{m.scope.replace(/_/g, ' ')}</span>
-                    </td>
-                    <td>
-                      <div>{m.content}</div>
-                      {m.provenanceSource && (
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                          Source: {m.provenanceSource}
-                        </div>
-                      )}
-                    </td>
-                    <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleDateString() : 'Never'}</td>
-                    <td>
-                      <span
-                        className={`pill ${
-                          m.status === 'approved'
-                            ? 'pill-green'
-                            : m.status === 'pending_review'
-                              ? 'pill-amber'
-                              : 'pill-slate'
-                        }`}
-                      >
-                        {m.status === 'pending_review'
-                          ? 'Needs Review'
-                          : m.status === 'approved'
-                            ? 'Approved'
-                            : 'Paused'}
-                      </span>
-                    </td>
-                    <td>
-                      {m.status === 'pending_review' ? (
-                        isSecurityAdmin || (canWriteWorkspace && m.scope === 'personal' && m.ownerUserId === userId) ? (
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            <button className="btn btn-primary btn-sm" onClick={() => onReviewMemory(m.id, 'approved')}>
-                              Approve
-                            </button>
-                            <button className="btn btn-secondary btn-sm" onClick={() => onReviewMemory(m.id, 'paused')}>
-                              Pause
+                {state.memories.map((m) => {
+                  const canManageMemory =
+                    isSecurityAdmin || (canWriteWorkspace && m.scope === 'personal' && m.ownerUserId === userId);
+                  return (
+                    <tr key={m.id}>
+                      <td>
+                        <span className="pill pill-slate">{m.scope.replace(/_/g, ' ')}</span>
+                      </td>
+                      <td>
+                        <div>{m.content}</div>
+                        {m.provenanceSource && (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                            Source: {m.provenanceSource}
+                          </div>
+                        )}
+                      </td>
+                      <td>{m.expiresAt ? new Date(m.expiresAt).toLocaleDateString() : 'Never'}</td>
+                      <td>
+                        <span
+                          className={`pill ${
+                            m.status === 'approved'
+                              ? 'pill-green'
+                              : m.status === 'pending_review'
+                                ? 'pill-amber'
+                                : 'pill-slate'
+                          }`}
+                        >
+                          {m.status === 'pending_review'
+                            ? 'Needs Review'
+                            : m.status === 'approved'
+                              ? 'Approved'
+                              : 'Paused'}
+                        </span>
+                      </td>
+                      <td>
+                        {canManageMemory ? (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {m.status !== 'approved' && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() => onReviewMemory(m.id, 'approved')}
+                              >
+                                Approve
+                              </button>
+                            )}
+                            {m.status !== 'paused' && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => onReviewMemory(m.id, 'paused')}
+                              >
+                                Pause
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-danger-outline btn-sm"
+                              onClick={() => onDeleteMemory(m)}
+                              title="Permanently delete this saved knowledge item"
+                            >
+                              Delete
                             </button>
                           </div>
                         ) : (
-                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Awaiting admin/owner review</span>
-                        )
-                      ) : (
-                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Reviewed</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {m.status === 'pending_review' ? 'Awaiting admin/owner review' : 'Managed by admin/owner'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

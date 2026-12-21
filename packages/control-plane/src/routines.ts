@@ -439,6 +439,12 @@ export class RoutineScheduler {
     }
     this.engine.store.saveRoutine(r);
 
+    const span = this.engine.tracer.startSpan('routine.fire', {
+      orgId: r.orgId,
+      routineId: r.id,
+      botId: r.botId,
+      triggerKind: r.triggerKind,
+    });
     try {
       const content = webhookPayload ? `${r.prompt}\n\nWebhook payload:\n${webhookPayload}` : r.prompt;
       await this.engine.sendMessage({
@@ -456,12 +462,14 @@ export class RoutineScheduler {
       r.lastError = undefined;
       r.runCount = (r.runCount ?? 0) + 1;
       this.engine.store.saveRoutine(r);
+      span.end('OK', { runCount: r.runCount });
       return { fired: true };
     } catch (err) {
       r.lastRunAt = new Date().toISOString();
       r.lastStatus = 'error';
       r.lastError = err instanceof Error ? err.message : String(err);
       this.engine.store.saveRoutine(r);
+      span.end('ERROR', { error: r.lastError });
       throw err;
     } finally {
       this.inFlight.delete(r.id);
@@ -469,15 +477,53 @@ export class RoutineScheduler {
   }
 
   async sweepDue(now = new Date()): Promise<string[]> {
-    const dueIds: string[] = [];
+    const dueRoutines: RoutineDefinition[] = [];
     for (const r of this.routines.values()) {
       if (!r.enabled || (r.triggerKind !== 'interval' && r.triggerKind !== 'cron') || !r.nextRunAt) continue;
       if (this.inFlight.has(r.id)) continue;
       if (new Date(r.nextRunAt).getTime() <= now.getTime()) {
-        dueIds.push(r.id);
+        dueRoutines.push(r);
       }
     }
-    const results = await Promise.allSettled(dueIds.map((id) => this.fireRoutine(id).then((res) => (res.fired ? id : null))));
+    if (dueRoutines.length === 0) return [];
+
+    // Multi-replica safe scheduling: when PostgreSQL is active, enqueue idempotent ticks into
+    // `ws_work_items` and claim atomically via `FOR UPDATE SKIP LOCKED` so >1 replica never double-fires.
+    const pgStore = this.engine.pgStore;
+    if (pgStore) {
+      const workerId = `worker:${process.pid}:${this.engine.orgId}`;
+      for (const r of dueRoutines) {
+        const tickId = `routine:${r.orgId}:${r.id}:${r.nextRunAt}`;
+        await pgStore.enqueueRoutineWorkItem({
+          id: tickId,
+          orgId: r.orgId,
+          kind: 'routine_tick',
+          payload: { routineId: r.id, nextRunAt: r.nextRunAt },
+        });
+      }
+      const firedIds: string[] = [];
+      for (let i = 0; i < dueRoutines.length; i += 1) {
+        const claimed = await pgStore.claimNextRoutineWorkItem(workerId);
+        if (!claimed) break;
+        const routineId = String((claimed.payload as Record<string, unknown> | undefined)?.routineId ?? '');
+        if (!routineId) {
+          await pgStore.completeRoutineWorkItem(claimed.id, 'failed').catch(() => {});
+          continue;
+        }
+        try {
+          const res = await this.fireRoutine(routineId);
+          await pgStore.completeRoutineWorkItem(claimed.id, res.fired ? 'done' : 'failed').catch(() => {});
+          if (res.fired) firedIds.push(routineId);
+        } catch {
+          await pgStore.completeRoutineWorkItem(claimed.id, 'failed').catch(() => {});
+        }
+      }
+      return firedIds;
+    }
+
+    const results = await Promise.allSettled(
+      dueRoutines.map((r) => this.fireRoutine(r.id).then((res) => (res.fired ? r.id : null))),
+    );
     return results
       .filter((r): r is PromiseFulfilledResult<string | null> => r.status === 'fulfilled' && r.value !== null)
       .map((r) => r.value!);

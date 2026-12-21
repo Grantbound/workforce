@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
+import { orgApiPath } from '../api';
 import { formatDecision, formatInitiator, formatPolicyMode, getCapabilityMeta } from '../friendly';
 import type { Checkpoint, ModelEndpoint, PolicySimulation, WorkspaceState } from '../types';
 
@@ -60,7 +61,7 @@ export function SecurityPanel(props: SecurityPanelProps) {
     : state.auditEvents;
 
   async function runSimulation() {
-    const res = await fetch('/api/v1/orgs/default/policies/simulate', {
+    const res = await fetch(orgApiPath('/policies/simulate', state.orgId), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -95,7 +96,7 @@ export function SecurityPanel(props: SecurityPanelProps) {
           {canReadOrgAudit ? (
             <a
               className="btn btn-secondary btn-sm"
-              href="/api/v1/orgs/default/audit/export.csv"
+              href={orgApiPath('/audit/export.csv', state.orgId)}
               download="grantbound-audit.csv"
             >
               Export Activity CSV
@@ -182,13 +183,27 @@ export function SecurityPanel(props: SecurityPanelProps) {
               <label className="field-label">
                 Action
                 <select className="field-select" value={simCapability} onChange={(e) => setSimCapability(e.target.value)}>
-                  {['workspace_read', 'workspace_write', 'workspace_delete', 'mail_send', 'computer_navigate', 'computer_shell', 'connector_invoke', 'bot_handoff'].map(
-                    (c) => (
-                      <option key={c} value={c}>
-                        {getCapabilityMeta(c).shortLabel}
-                      </option>
-                    ),
-                  )}
+                  {[
+                    'workspace_list',
+                    'workspace_grep',
+                    'workspace_read',
+                    'workspace_write',
+                    'workspace_edit',
+                    'workspace_delete',
+                    'mail_send',
+                    'computer_navigate',
+                    'computer_shell',
+                    'connector_invoke',
+                    'bot_handoff',
+                    'propose_memory',
+                    'workforce_admin_read',
+                    'workforce_admin_routine',
+                    'workforce_admin_high_risk',
+                  ].map((c) => (
+                    <option key={c} value={c}>
+                      {getCapabilityMeta(c).shortLabel}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label className="field-label">

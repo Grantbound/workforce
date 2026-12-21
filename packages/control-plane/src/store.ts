@@ -2393,6 +2393,88 @@ export class WorkforceStore {
       restoredAt: r.restored_at ? String(r.restored_at) : undefined,
     };
   }
+
+  private ensurePushTable(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS ws_push_subscriptions (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        user_agent TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ws_push_subs_org_user ON ws_push_subscriptions (org_id, user_id);
+    `);
+  }
+
+  savePushSubscription(sub: {
+    id: string;
+    orgId: string;
+    userId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent?: string;
+    createdAt?: string;
+  }): void {
+    this.ensurePushTable();
+    const createdAt = sub.createdAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO ws_push_subscriptions (id, org_id, user_id, endpoint, p256dh, auth, user_agent, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(endpoint) DO UPDATE SET
+           org_id = excluded.org_id,
+           user_id = excluded.user_id,
+           p256dh = excluded.p256dh,
+           auth = excluded.auth,
+           user_agent = excluded.user_agent`,
+      )
+      .run(sub.id, sub.orgId, sub.userId, sub.endpoint, sub.p256dh, sub.auth, sub.userAgent ?? null, createdAt);
+  }
+
+  listPushSubscriptions(
+    orgId: string,
+    userIds?: string[],
+  ): Array<{
+    id: string;
+    orgId: string;
+    userId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent?: string;
+    createdAt: string;
+  }> {
+    this.ensurePushTable();
+    const rows = this.db
+      .prepare('SELECT * FROM ws_push_subscriptions WHERE org_id = ? ORDER BY created_at DESC')
+      .all(orgId) as Record<string, unknown>[];
+    const allow = userIds && userIds.length > 0 ? new Set(userIds) : undefined;
+    return rows
+      .filter((r) => !allow || allow.has(String(r.user_id)))
+      .map((r) => ({
+        id: String(r.id),
+        orgId: String(r.org_id),
+        userId: String(r.user_id),
+        endpoint: String(r.endpoint),
+        p256dh: String(r.p256dh),
+        auth: String(r.auth),
+        userAgent: r.user_agent ? String(r.user_agent) : undefined,
+        createdAt: String(r.created_at),
+      }));
+  }
+
+  deletePushSubscription(endpoint: string, orgId?: string): boolean {
+    this.ensurePushTable();
+    const res = orgId
+      ? this.db.prepare('DELETE FROM ws_push_subscriptions WHERE endpoint = ? AND org_id = ?').run(endpoint, orgId)
+      : this.db.prepare('DELETE FROM ws_push_subscriptions WHERE endpoint = ?').run(endpoint);
+    return Number(res.changes ?? 0) > 0;
+  }
 }
 
 

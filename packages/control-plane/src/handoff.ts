@@ -24,10 +24,12 @@ export interface TypedHandoffResult {
 }
 
 export const HANDOFF_MAX_DEPTH = 3;
+export const HANDOFF_MAX_PER_RUN = 5;
 
-// Per-engine active handoff depth per org:channel so callers cannot reset depth to 0 during nested handoffs
-// and separate engine instances never collide.
+// Per-engine active handoff depth & per-run fan-out count per org:channel so callers cannot reset depth
+// or fan out unboundedly during nested handoffs, and separate engine instances never collide.
 const engineHandoffDepths = new WeakMap<WorkforceEngine, Map<string, number>>();
+const engineHandoffRunCounts = new WeakMap<WorkforceEngine, Map<string, number>>();
 
 function getDepthMap(engine: WorkforceEngine): Map<string, number> {
   let m = engineHandoffDepths.get(engine);
@@ -38,20 +40,31 @@ function getDepthMap(engine: WorkforceEngine): Map<string, number> {
   return m;
 }
 
+function getRunCountMap(engine: WorkforceEngine): Map<string, number> {
+  let m = engineHandoffRunCounts.get(engine);
+  if (!m) {
+    m = new Map<string, number>();
+    engineHandoffRunCounts.set(engine, m);
+  }
+  return m;
+}
+
 /**
  * Typed Multi-Bot Handoff (`bot.handoff`) & Safe Exit (`human.ask`).
- * Enforces five Control Plane invariants (never trusted to the LLM):
+ * Enforces six Control Plane invariants (never trusted to the LLM):
  * 1. Write-role check: read-only roles (`viewer`, `auditor`) cannot trigger handoffs.
  * 2. Visibility check: actor must have access to both bots and be a member of channelId.
  * 3. Depth ceiling: refuses when `effectiveDepth >= HANDOFF_MAX_DEPTH`.
- * 4. Attenuated `@grantbound/core` delegation grant (`maxDepth: 0`, shared capability only, fail-closed, revoked in `finally`).
- * 5. Transitive Priority-50 External-Input Guardrail propagation (cannot be stripped by caller).
+ * 4. Fan-out ceiling: refuses when active run handoff count >= `HANDOFF_MAX_PER_RUN`.
+ * 5. Attenuated `@grantbound/core` delegation grant (`maxDepth: 0`, shared capability only, fail-closed, revoked in `finally`).
+ * 6. Transitive Priority-50 External-Input Guardrail propagation (cannot be stripped by caller).
  */
 export async function executeTypedBotHandoff(
   engine: WorkforceEngine,
   req: TypedHandoffRequest,
 ): Promise<TypedHandoffResult> {
   const depthMap = getDepthMap(engine);
+  const runCountMap = getRunCountMap(engine);
   const depthKey = `${engine.orgId}:${req.channelId}`;
   const trackedDepth = depthMap.get(depthKey) ?? 0;
   const requestedDepth =
@@ -59,6 +72,7 @@ export async function executeTypedBotHandoff(
       ? Math.floor(req.currentDepth)
       : 0;
   const depth = Math.max(trackedDepth, requestedDepth);
+  const activeRunCount = runCountMap.get(depthKey) ?? 0;
 
   const liveChannelGuardrail = Boolean(engine.store.getChannelGuardrail(req.channelId, engine.orgId)?.armed);
   const inheritedGuardrail = Boolean(req.externalInputGuardrail) || liveChannelGuardrail;
@@ -77,6 +91,22 @@ export async function executeTypedBotHandoff(
       summary: `Refused bot.handoff to ${req.targetBotId}: max depth ${HANDOFF_MAX_DEPTH} reached`,
     });
     return { allowed: false, reason: 'HANDOFF_MAX_DEPTH_EXCEEDED', inheritedGuardrail };
+  }
+
+  if (activeRunCount >= HANDOFF_MAX_PER_RUN) {
+    engine.store.appendAuditEvent({
+      orgId: engine.orgId,
+      channelId: req.channelId,
+      botId: req.fromBotId,
+      actorId: req.actorUserId,
+      initiatorKind: 'handoff',
+      credentialKind: 'system',
+      guardrailTriggered: inheritedGuardrail,
+      capability: 'bot.handoff',
+      decision: 'denied',
+      summary: `Refused bot.handoff to ${req.targetBotId}: max per-run handoffs (${HANDOFF_MAX_PER_RUN}) reached`,
+    });
+    return { allowed: false, reason: 'HANDOFF_MAX_PER_RUN_EXCEEDED', inheritedGuardrail };
   }
 
   const channel = engine.store.getChannel(req.channelId, engine.orgId);
@@ -209,6 +239,7 @@ export async function executeTypedBotHandoff(
 
   const nextDepth = depth + 1;
   depthMap.set(depthKey, nextDepth);
+  runCountMap.set(depthKey, activeRunCount + 1);
   try {
     const prompt = [
       `@${targetBot.slug} [Handoff from ${fromBot.name} | depth=${nextDepth} | guardrail=${inheritedGuardrail}]`,
@@ -253,6 +284,7 @@ export async function executeTypedBotHandoff(
     const cur = depthMap.get(depthKey) ?? nextDepth;
     if (cur <= 1) {
       depthMap.delete(depthKey);
+      runCountMap.delete(depthKey);
     } else {
       depthMap.set(depthKey, cur - 1);
     }

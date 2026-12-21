@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises';
 import { stdin as inputStream, stdout as outputStream } from 'node:process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isLoopbackUrl, ModelRouter, type ModelProviderKind } from '@grantbound/workforce-model-router';
@@ -552,10 +552,50 @@ async function main(): Promise<void> {
     console.log(printLinuxSystemdUnit(dataDir, 4110));
     return;
   }
+  if (cmd === 'daemon' && args[0] === 'install') {
+    const portIdx = args.indexOf('--port');
+    const port = portIdx >= 0 ? Number(args[portIdx + 1]) || 4110 : 4110;
+    const dryRun = args.includes('--dry-run');
+    const isMac = process.platform === 'darwin';
+    const content = isMac ? printMacOsLaunchdPlist(dataDir, port) : printLinuxSystemdUnit(dataDir, port);
+    const targetPath = isMac
+      ? join(homedir(), 'Library', 'LaunchAgents', 'io.grantbound.workforce.plist')
+      : join(homedir(), '.config', 'systemd', 'user', 'grantbound-workforce.service');
+    if (dryRun) {
+      printJson({ installed: false, dryRun: true, platform: process.platform, targetPath, content });
+      return;
+    }
+    mkdirSync(resolve(targetPath, '..'), { recursive: true });
+    writeFileSync(targetPath, content, { mode: 0o600 });
+    printJson({
+      installed: true,
+      platform: process.platform,
+      targetPath,
+      nextStep: isMac
+        ? `launchctl load -w "${targetPath}"`
+        : 'systemctl --user daemon-reload && systemctl --user enable --now grantbound-workforce.service',
+    });
+    return;
+  }
+
+  let pgStore: Awaited<ReturnType<typeof import('./postgres-adapter.js').PostgresWorkforceStore.connect>> | undefined;
+  let pgRealtimeBus: Awaited<ReturnType<NonNullable<typeof pgStore>['createNotifyRealtimeBus']>> | undefined;
+  if (process.env.DATABASE_URL && cmd === 'serve') {
+    const { PostgresWorkforceStore } = await import('./postgres-adapter.js');
+    // Fail closed if DATABASE_URL is configured but unreachable (never silently fall back to SQLite)
+    pgStore = await PostgresWorkforceStore.connect(process.env.DATABASE_URL);
+    await pgStore.migrate();
+    pgRealtimeBus = await pgStore.createNotifyRealtimeBus();
+    console.log(
+      `[grantbound-workforce] Connected to PostgreSQL${pgRealtimeBus ? ' + LISTEN/NOTIFY multi-replica bus' : ''} and verified schema migrations.`,
+    );
+  }
 
   const engine = new WorkforceEngine({
     dataDir,
     modelRouter: buildRouterFromEnv(),
+    pgStore,
+    realtime: pgRealtimeBus,
   });
   const shouldSeedDemo =
     args.includes('--demo') ||
@@ -815,7 +855,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === 'models') {
+  if (cmd === 'models' || cmd === 'model') {
     if (sub === 'list') {
       printJson(await runCliTool('workforce_list_models'));
     } else if (sub === 'detect-local') {
@@ -1078,7 +1118,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === 'setup') {
+  if (cmd === 'setup' || cmd === 'init') {
     const rl = createInterface({ input: inputStream, output: outputStream });
     try {
       console.log('\nGrantbound Workforce — Interactive CLI Setup (Encrypted Vault, Zero Telemetry)\n');
@@ -1166,7 +1206,14 @@ async function main(): Promise<void> {
   if (cmd === 'bridges') {
     if (sub === 'list') {
       printJson(await runCliTool('workforce_list_bridges'));
-    } else if (sub === 'add' && (positional[1] === 'slack' || positional[1] === 'teams')) {
+    } else if (
+      sub === 'add' &&
+      (positional[1] === 'slack' ||
+        positional[1] === 'teams' ||
+        positional[1] === 'email' ||
+        positional[1] === 'telegram' ||
+        positional[1] === 'whatsapp')
+    ) {
       const provider = positional[1];
       const allowlist =
         typeof flags.channels === 'string'
@@ -1197,7 +1244,9 @@ async function main(): Promise<void> {
     } else if (sub === 'remove' && positional[1]) {
       printJson(await runCliTool('workforce_remove_bridge', { bridgeId: positional[1] }));
     } else {
-      console.error('Usage: bridges list | bridges add slack|teams --bot <id> ... | enable <id> | disable <id> | remove <id>');
+      console.error(
+        'Usage: bridges list | bridges add slack|teams|email|telegram|whatsapp --bot <id> ... | enable <id> | disable <id> | remove <id>',
+      );
       process.exitCode = 1;
     }
     engine.close();
@@ -1228,15 +1277,6 @@ async function main(): Promise<void> {
       requireAuth: true,
     });
 
-    let pgStore: Awaited<ReturnType<typeof import('./postgres-adapter.js').PostgresWorkforceStore.connect>> | undefined;
-    if (process.env.DATABASE_URL) {
-      const { PostgresWorkforceStore } = await import('./postgres-adapter.js');
-      // Fail closed if DATABASE_URL is configured but unreachable (never silently fall back to SQLite)
-      pgStore = await PostgresWorkforceStore.connect(process.env.DATABASE_URL);
-      await pgStore.migrate();
-      console.log('[grantbound-workforce] Connected to PostgreSQL and verified schema migrations.');
-    }
-
     engine.routines.start(15_000);
     const maintenanceTimer = setInterval(() => {
       engine.supervisor.cullIdle(10 * 60_000);
@@ -1259,7 +1299,9 @@ async function main(): Promise<void> {
     server.listen(port, host, () => {
       console.log(`Grantbound Workforce Control Plane listening on http://${host}:${port}`);
       console.log(`HTTP MCP endpoint: http://${host}:${port}/mcp · AG-UI: /api/v1/orgs/default/channels/:id/agui`);
-      console.log(`Data directory: ${dataDir} (${pgStore ? 'PostgreSQL + SQLite state' : 'embedded node:sqlite'} · zero telemetry)`);
+      console.log(
+        `Data directory: ${dataDir} (${pgStore ? 'PostgreSQL + LISTEN/NOTIFY + SKIP LOCKED' : 'embedded node:sqlite'} · zero telemetry)`,
+      );
       if (engine.store.listUsers(engine.orgId).length === 0) {
         console.log(`First-run setup ready — open http://${host}:${port} to configure your admin account, AI model, and Setup Architect.`);
       }

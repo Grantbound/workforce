@@ -1071,17 +1071,18 @@ export const WORKFORCE_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'workforce_configure_bridge',
-    description: 'Connect a coworker to Slack (Socket Mode or Events API) or Microsoft Teams (Bot Framework) with encrypted credential storage.',
+    description:
+      'Connect a coworker to Slack, Microsoft Teams, Email (SMTP/IMAP/Webhook), Telegram, or WhatsApp with encrypted credential storage.',
     inputSchema: {
       type: 'object',
       required: ['provider', 'botId'],
       properties: {
         id: { type: 'string' },
-        provider: { type: 'string', enum: ['slack', 'teams'] },
+        provider: { type: 'string', enum: ['slack', 'teams', 'email', 'telegram', 'whatsapp'] },
         name: { type: 'string' },
         botId: { type: 'string' },
         targetChannelId: { type: 'string' },
-        mode: { type: 'string', enum: ['socket_mode', 'events_api', 'bot_framework'] },
+        mode: { type: 'string', enum: ['socket_mode', 'events_api', 'bot_framework', 'webhook', 'smtp_imap'] },
         enabled: { type: 'boolean' },
         externalSenderPolicy: { type: 'string', enum: ['deny', 'guardrail_p50'] },
         externalChannelAllowlist: { type: 'array', items: { type: 'string' } },
@@ -2824,13 +2825,21 @@ export async function executeWorkforceMcpTool(
 
     case 'workforce_configure_bridge': {
       await assertAdminMcp(engine, context, 'cp.admin.bridges');
+      const rawProv = String(args.provider ?? 'slack');
+      const provider =
+        rawProv === 'teams' || rawProv === 'email' || rawProv === 'telegram' || rawProv === 'whatsapp'
+          ? rawProv
+          : 'slack';
       const bridge = engine.bridges.configureBridge({
         id: typeof args.id === 'string' ? args.id : undefined,
-        provider: args.provider === 'teams' ? 'teams' : 'slack',
+        provider,
         name: typeof args.name === 'string' ? args.name : undefined,
         botId: String(args.botId),
         targetChannelId: typeof args.targetChannelId === 'string' ? args.targetChannelId : undefined,
-        mode: typeof args.mode === 'string' ? (args.mode as 'socket_mode' | 'events_api' | 'bot_framework') : undefined,
+        mode:
+          typeof args.mode === 'string'
+            ? (args.mode as 'socket_mode' | 'events_api' | 'bot_framework' | 'webhook' | 'smtp_imap')
+            : undefined,
         enabled: args.enabled !== false,
         externalSenderPolicy: args.externalSenderPolicy === 'guardrail_p50' ? 'guardrail_p50' : 'deny',
         externalChannelAllowlist: Array.isArray(args.externalChannelAllowlist)

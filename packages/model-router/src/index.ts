@@ -8,44 +8,68 @@
  * - Deterministic local fallback provider for zero-key offline demos & tests
  */
 
-import { BudgetCircuitBreaker, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
+import { BudgetCircuitBreaker, type BudgetCircuitBreakerOptions, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
 import { callBedrockConverse, callGeminiGenerateContent, callVertexGenerateContent } from './cloud-providers.js';
-import { redactText, DEFAULT_DLP_RULES, type DlpRule } from './dlp.js';
+import { redactText, redactValue, DEFAULT_DLP_RULES, type DlpRule } from './dlp.js';
 import {
   assertSafeOutboundUrl,
   isCloudMetadataHost,
   isLoopbackHost,
   isLoopbackUrl,
+  isMulticastOrReservedHost,
   isPrivateOrLoopbackHost,
   sanitizeUpstreamErrorBody,
+  setDefaultDnsLookup,
   validateOutboundUrlSync,
 } from './ssrf.js';
 
-export { BudgetCircuitBreaker, DEFAULT_BUDGET_POLICY, type BudgetPolicy, type CircuitBreakerCheck, type UsageRecord } from './circuit-breaker.js';
+export {
+  BudgetCircuitBreaker,
+  DEFAULT_BUDGET_POLICY,
+  type BudgetCircuitBreakerOptions,
+  type BudgetPolicy,
+  type CircuitBreakerCheck,
+  type UsageRecord,
+} from './circuit-breaker.js';
 export {
   callBedrockConverse,
   callGeminiGenerateContent,
   callVertexGenerateContent,
   clearCloudAuthCaches,
   createServiceAccountJwtAssertion,
+  decodeAwsEventStreamFrame,
+  encodeAwsEventStreamFrame,
   resolveAwsCredentials,
   resolveGcpAccessToken,
   signAwsSigV4Headers,
   type AwsCredentialResolutionHooks,
   type AwsCredentials,
+  type AwsEventStreamFrame,
+  type AwsEventStreamHeaderValue,
+  type BedrockConverseOptions,
   type CloudTurnResult,
   type GcpAccessTokenResult,
   type GcpAuthResolutionHooks,
 } from './cloud-providers.js';
-export { redactText, DEFAULT_DLP_RULES, type DlpRule, type RedactionResult } from './dlp.js';
+export {
+  redactText,
+  redactValue,
+  DEFAULT_DLP_RULES,
+  type DlpRule,
+  type RedactionResult,
+  type ValueRedactionResult,
+} from './dlp.js';
 export {
   assertSafeOutboundUrl,
   isCloudMetadataHost,
   isLoopbackHost,
   isLoopbackUrl,
+  isMulticastOrReservedHost,
   isPrivateOrLoopbackHost,
   sanitizeUpstreamErrorBody,
+  setDefaultDnsLookup,
   validateOutboundUrlSync,
+  type DnsLookupFn,
   type OutboundUrlValidationOptions,
 } from './ssrf.js';
 
@@ -66,6 +90,8 @@ export interface ModelEndpoint {
   zeroDataRetention?: boolean;
   /** Capability/latency tier for automatic model tiering. */
   tier?: ModelTier;
+  /** Optional default max output tokens for this endpoint (used by Anthropic; defaults to 4096). */
+  maxTokens?: number;
   costPer1kInputUsd?: number;
   costPer1kOutputUsd?: number;
 }
@@ -113,6 +139,8 @@ export interface ModelTurnRequest {
   requireZdr?: boolean;
   /** Preferred model capability/latency tier ('fast' | 'balanced' | 'reasoning'). */
   preferredTier?: ModelTier;
+  /** Optional per-turn max output tokens override (takes precedence over endpoint.maxTokens). */
+  maxTokens?: number;
   toolCallsInRun?: number;
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
@@ -396,6 +424,7 @@ export class ModelRouter {
     signal: AbortSignal | undefined,
     timeoutMs: number,
     onTextDelta?: (delta: string) => void,
+    maxTokens?: number,
   ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
     if (endpoint.provider === 'local-sim') {
       return this.runLocalSim(messages, tools);
@@ -404,13 +433,13 @@ export class ModelRouter {
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
     if (endpoint.provider === 'anthropic') {
-      return this.callAnthropic(endpoint, messages, tools, combinedSignal, onTextDelta);
+      return this.callAnthropic(endpoint, messages, tools, combinedSignal, onTextDelta, maxTokens);
     }
     if (endpoint.provider === 'gemini') {
       return callGeminiGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta);
     }
     if (endpoint.provider === 'bedrock') {
-      return callBedrockConverse(endpoint, messages, tools, combinedSignal);
+      return callBedrockConverse(endpoint, messages, tools, combinedSignal, onTextDelta);
     }
     if (endpoint.provider === 'vertex') {
       return callVertexGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta);
@@ -438,7 +467,21 @@ export class ModelRouter {
       if (req.enableDlp === false) return m;
       const res = redactText(m.content, req.extraSecrets);
       dlpRedactions += res.redactions.reduce((acc, r) => acc + r.count, 0);
-      return { ...m, content: res.text };
+
+      let sanitizedToolCalls = m.toolCalls;
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        sanitizedToolCalls = m.toolCalls.map((tc) => {
+          const argRes = redactValue(tc.arguments, req.extraSecrets);
+          dlpRedactions += argRes.totalRedactions;
+          return { ...tc, arguments: argRes.value };
+        });
+      }
+
+      return {
+        ...m,
+        content: res.text,
+        ...(sanitizedToolCalls !== undefined ? { toolCalls: sanitizedToolCalls } : {}),
+      };
     });
     this.dlpRedactionTotal += dlpRedactions;
 
@@ -446,8 +489,16 @@ export class ModelRouter {
     let chosenEndpoint = candidates[0]!;
     let result: { text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean } | undefined;
     let lastError: unknown;
+    let emittedAnyDelta = false;
+    const trackedOnTextDelta = req.onTextDelta
+      ? (delta: string) => {
+          if (delta.length > 0) emittedAnyDelta = true;
+          req.onTextDelta?.(delta);
+        }
+      : undefined;
 
     for (const endpoint of candidates) {
+      if (emittedAnyDelta) break;
       chosenEndpoint = endpoint;
       const maxAttempts = endpoint.provider === 'local-sim' ? 1 : 3;
       let endpointSucceeded = false;
@@ -463,20 +514,22 @@ export class ModelRouter {
             req.tools ?? [],
             req.signal,
             timeoutMs,
-            req.onTextDelta,
+            trackedOnTextDelta,
+            req.maxTokens,
           );
           endpointSucceeded = true;
           break;
         } catch (err) {
           lastError = err;
-          if (req.signal?.aborted || !isRetryableModelError(err) || attempt === maxAttempts) {
+          // Never retry or failover once any streamed text delta was already delivered to the caller
+          if (emittedAnyDelta || req.signal?.aborted || !isRetryableModelError(err) || attempt === maxAttempts) {
             break;
           }
           const backoffMs = Math.min(2000, 250 * 2 ** (attempt - 1));
           await sleepWithAbort(backoffMs, req.signal);
         }
       }
-      if (endpointSucceeded) break;
+      if (endpointSucceeded || emittedAnyDelta) break;
     }
 
     if (!result) {
@@ -567,7 +620,7 @@ export class ModelRouter {
     const body: Record<string, unknown> = {
       model: endpoint.model,
       messages: serializedMessages,
-      ...(wantStream ? { stream: true } : {}),
+      ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
     };
     if (tools.length > 0) {
       body['tools'] = tools.map((t) => ({
@@ -614,7 +667,7 @@ export class ModelRouter {
                 }>;
               };
             }>;
-            usage?: { prompt_tokens?: number; completion_tokens?: number };
+            usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
           };
           const deltaObj = chunk.choices?.[0]?.delta;
           if (deltaObj?.content) {
@@ -631,8 +684,14 @@ export class ModelRouter {
               toolCallMap.set(idx, entry);
             }
           }
-          if (chunk.usage?.prompt_tokens) promptTokens = chunk.usage.prompt_tokens;
-          if (chunk.usage?.completion_tokens) completionTokens = chunk.usage.completion_tokens;
+          if (chunk.usage && typeof chunk.usage === 'object') {
+            if (typeof chunk.usage.prompt_tokens === 'number' && Number.isFinite(chunk.usage.prompt_tokens)) {
+              promptTokens = chunk.usage.prompt_tokens;
+            }
+            if (typeof chunk.usage.completion_tokens === 'number' && Number.isFinite(chunk.usage.completion_tokens)) {
+              completionTokens = chunk.usage.completion_tokens;
+            }
+          }
         } catch {
           // ignore partial SSE comments
         }
@@ -682,11 +741,13 @@ export class ModelRouter {
       name: tc.function.name,
       arguments: safeJsonParse(tc.function.arguments),
     }));
+    const fullText = msg?.content ?? '';
+    if (wantStream && fullText) onTextDelta?.(fullText);
     return {
-      text: msg?.content ?? '',
+      text: fullText,
       toolCalls,
       inputTokens: json.usage?.prompt_tokens ?? estimateTokens(messages),
-      outputTokens: json.usage?.completion_tokens ?? Math.ceil((msg?.content?.length ?? 0) / 4),
+      outputTokens: json.usage?.completion_tokens ?? Math.ceil(fullText.length / 4),
       streamed: false,
     };
   }
@@ -697,6 +758,7 @@ export class ModelRouter {
     tools: RouterToolSpec[],
     signal?: AbortSignal,
     onTextDelta?: (delta: string) => void,
+    maxTokens?: number,
   ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
     const base = (endpoint.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
     const targetUrl = `${base}/v1/messages`;
@@ -742,9 +804,15 @@ export class ModelRouter {
     }
 
     const wantStream = Boolean(onTextDelta);
+    const resolvedMaxTokens =
+      typeof maxTokens === 'number' && Number.isInteger(maxTokens) && maxTokens > 0
+        ? maxTokens
+        : typeof endpoint.maxTokens === 'number' && Number.isInteger(endpoint.maxTokens) && endpoint.maxTokens > 0
+          ? endpoint.maxTokens
+          : 4096;
     const body: Record<string, unknown> = {
       model: endpoint.model,
-      max_tokens: 2048,
+      max_tokens: resolvedMaxTokens,
       ...(systemPrompt ? { system: systemPrompt } : {}),
       messages: anthropicMessages,
       ...(wantStream ? { stream: true } : {}),
@@ -880,11 +948,13 @@ export class ModelRouter {
         toolCalls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
       }
     }
+    const fullText = textParts.join('\n');
+    if (wantStream && fullText) onTextDelta?.(fullText);
     return {
-      text: textParts.join('\n'),
+      text: fullText,
       toolCalls,
       inputTokens: json.usage?.input_tokens ?? estimateTokens(messages),
-      outputTokens: json.usage?.output_tokens ?? Math.ceil(textParts.join('').length / 4),
+      outputTokens: json.usage?.output_tokens ?? Math.ceil(fullText.length / 4),
       streamed: false,
     };
   }

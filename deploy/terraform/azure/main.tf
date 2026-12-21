@@ -50,6 +50,26 @@ variable "control_plane_service_account" {
   default = "grantbound-control-plane"
 }
 
+variable "sandbox_workload_runtime" {
+  description = "AKS sandbox node pool workload runtime (KataMshvVmIsolation for Kata microVMs or OCIContainer)."
+  type        = string
+  default     = "KataMshvVmIsolation"
+  validation {
+    condition     = contains(["OCIContainer", "KataMshvVmIsolation"], var.sandbox_workload_runtime)
+    error_message = "sandbox_workload_runtime must be OCIContainer or KataMshvVmIsolation."
+  }
+}
+
+variable "audit_immutability_state" {
+  description = "Storage account WORM immutability policy state: Locked (production compliance) or Unlocked (staging)."
+  type        = string
+  default     = "Locked"
+  validation {
+    condition     = contains(["Unlocked", "Locked"], var.audit_immutability_state)
+    error_message = "audit_immutability_state must be Unlocked or Locked."
+  }
+}
+
 provider "azurerm" {
   features {
     key_vault {
@@ -172,6 +192,8 @@ resource "azurerm_kubernetes_cluster_node_pool" "sandbox" {
   vm_size               = "Standard_D4s_v5"
   node_count            = 2
   vnet_subnet_id        = azurerm_subnet.aks.id
+  os_sku                = "AzureLinux"
+  workload_runtime      = var.sandbox_workload_runtime
   node_labels = {
     "grantbound.workforce/plane" = "sandbox"
   }
@@ -313,7 +335,7 @@ resource "azurerm_storage_account" "audit" {
 
   immutability_policy {
     allow_protected_append_writes = true
-    state                         = "Unlocked"
+    state                         = var.audit_immutability_state
     period_since_creation_in_days = var.audit_retention_days
   }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { orgApiPath } from '../api';
 import { formatDecision, formatInitiator, formatWebAccess, getCapabilityMeta } from '../friendly';
 
 interface SimpleUser {
@@ -50,6 +51,7 @@ interface AuditRow {
   initiatorKind: string;
   decision: string;
   guardrailTriggered: boolean;
+  receiptId?: string;
   checkpointId?: string;
   summary: string;
   eventHash: string;
@@ -110,6 +112,8 @@ export function AuditAndSpendView(props: Props) {
 
   const [chainResult, setChainResult] = useState<{ valid: boolean; checked: number }>(auditChainSummary);
   const [verifying, setVerifying] = useState(false);
+  const [archivingS3, setArchivingS3] = useState(false);
+  const [reversingReceiptId, setReversingReceiptId] = useState<string | null>(null);
 
   useEffect(() => {
     setChainResult(auditChainSummary);
@@ -131,7 +135,7 @@ export function AuditAndSpendView(props: Props) {
 
   function exportHref(ext: 'csv' | 'ocsf' | 'cef' | 'json'): string {
     const qs = buildFilterParams().toString();
-    return `/api/v1/orgs/${encodeURIComponent(orgId)}/audit/export.${ext}${qs ? `?${qs}` : ''}`;
+    return `${orgApiPath(`/audit/export.${ext}`, orgId)}${qs ? `?${qs}` : ''}`;
   }
 
   async function fetchAuditPage(append: boolean, beforeSeq?: number) {
@@ -140,7 +144,7 @@ export function AuditAndSpendView(props: Props) {
       const qs = buildFilterParams({ limit: '50' });
       if (beforeSeq) qs.set('beforeSeq', String(beforeSeq));
 
-      const res = await fetch(`/api/v1/orgs/${encodeURIComponent(orgId)}/audit?${qs.toString()}`);
+      const res = await fetch(orgApiPath(`/audit?${qs.toString()}`, orgId));
       if (res.ok) {
         const data = (await res.json()) as {
           events: AuditRow[];
@@ -164,7 +168,7 @@ export function AuditAndSpendView(props: Props) {
   async function handleVerifyChain() {
     setVerifying(true);
     try {
-      const res = await fetch(`/api/v1/orgs/${encodeURIComponent(orgId)}/audit/verify`);
+      const res = await fetch(orgApiPath('/audit/verify', orgId));
       if (res.ok) {
         const data = (await res.json()) as { auditChain: { valid: boolean; checked: number } };
         setChainResult(data.auditChain);
@@ -181,9 +185,58 @@ export function AuditAndSpendView(props: Props) {
     }
   }
 
+  async function handleArchiveS3() {
+    setArchivingS3(true);
+    try {
+      const res = await fetch(orgApiPath('/audit/archive-s3', orgId), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 5000 }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        archived?: { bucket?: string; key?: string; eventCount?: number };
+        detail?: string;
+        error?: string;
+      };
+      if (res.ok) {
+        const info = data.archived;
+        onNotify(
+          info?.key
+            ? `Archived ${info.eventCount ?? 0} audit event(s) to S3 WORM (${info.bucket ?? 's3'}/${info.key}).`
+            : 'Archived audit log to S3 WORM storage.',
+        );
+      } else {
+        onNotify(`Could not archive to S3 WORM: ${data.detail ?? data.error ?? 'S3 archiver not configured'}`);
+      }
+    } finally {
+      setArchivingS3(false);
+    }
+  }
+
   async function handleUndo(checkpointId: string) {
     await onRevertCheckpoint(checkpointId);
     await fetchAuditPage(false);
+  }
+
+  async function handleReverseReceipt(receiptId: string) {
+    if (!window.confirm(`Reverse Grantbound receipt ${receiptId}?`)) return;
+    setReversingReceiptId(receiptId);
+    try {
+      const res = await fetch(orgApiPath(`/receipts/${encodeURIComponent(receiptId)}/reverse`, orgId), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+      if (res.ok) {
+        onNotify(`Reversed receipt ${receiptId}.`);
+        await fetchAuditPage(false);
+      } else {
+        onNotify(`Could not reverse receipt: ${data.detail ?? data.error ?? 'Not reversible or permission denied'}`);
+      }
+    } finally {
+      setReversingReceiptId(null);
+    }
   }
 
   const userById = new Map(users.map((u) => [u.id, u]));
@@ -329,6 +382,15 @@ export function AuditAndSpendView(props: Props) {
                 >
                   {verifying ? 'Verifying…' : 'Verify Full Chain'}
                 </button>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  disabled={archivingS3}
+                  onClick={() => void handleArchiveS3()}
+                  title="Archive tamper-evident audit ledger to S3 / MinIO WORM Object Lock"
+                >
+                  {archivingS3 ? 'Archiving…' : 'Archive Audit to S3 WORM'}
+                </button>
                 <a className="btn-secondary btn-sm" href={exportHref('csv')} download={`grantbound-audit-${orgId}.csv`}>
                   CSV
                 </a>
@@ -464,7 +526,7 @@ export function AuditAndSpendView(props: Props) {
                 <th>Coworker &amp; Action</th>
                 <th>Outcome</th>
                 <th>Summary</th>
-                <th>Undo</th>
+                <th>Undo / Reverse</th>
               </tr>
             </thead>
             <tbody>
@@ -488,6 +550,14 @@ export function AuditAndSpendView(props: Props) {
                           ? 'blue'
                           : 'green';
                   const cp = ev.checkpointId ? cpById.get(ev.checkpointId) : undefined;
+                  const canReverseReceipt = Boolean(
+                    canWriteWorkspace &&
+                      ev.receiptId &&
+                      ev.decision !== 'reversed' &&
+                      ev.decision !== 'denied' &&
+                      ev.decision !== 'killed' &&
+                      ev.decision !== 'pending_approval',
+                  );
                   return (
                     <tr key={ev.id}>
                       <td style={{ color: 'var(--text-muted)' }}>#{ev.seq}</td>
@@ -515,19 +585,31 @@ export function AuditAndSpendView(props: Props) {
                         <code style={{ fontSize: 10, color: 'var(--text-muted)' }}>{ev.eventHash.slice(0, 14)}…</code>
                       </td>
                       <td>
-                        {canWriteWorkspace && ev.checkpointId && cp && !cp.revertedAt ? (
-                          <button
-                            type="button"
-                            className="btn-secondary btn-sm"
-                            onClick={() => void handleUndo(ev.checkpointId!)}
-                          >
-                            Undo
-                          </button>
-                        ) : ev.checkpointId && cp?.revertedAt ? (
-                          <span style={{ fontSize: 11, color: 'var(--accent-emerald)', fontWeight: 600 }}>Reverted</span>
-                        ) : (
-                          '—'
-                        )}
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          {canWriteWorkspace && ev.checkpointId && cp && !cp.revertedAt ? (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-sm"
+                              onClick={() => void handleUndo(ev.checkpointId!)}
+                            >
+                              Undo
+                            </button>
+                          ) : ev.checkpointId && cp?.revertedAt ? (
+                            <span style={{ fontSize: 11, color: 'var(--accent-emerald)', fontWeight: 600 }}>Reverted</span>
+                          ) : null}
+                          {canReverseReceipt && ev.receiptId ? (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-sm"
+                              disabled={reversingReceiptId === ev.receiptId}
+                              onClick={() => void handleReverseReceipt(ev.receiptId!)}
+                            >
+                              {reversingReceiptId === ev.receiptId ? 'Reversing…' : 'Reverse Receipt'}
+                            </button>
+                          ) : !ev.checkpointId ? (
+                            '—'
+                          ) : null}
+                        </div>
                       </td>
                     </tr>
                   );

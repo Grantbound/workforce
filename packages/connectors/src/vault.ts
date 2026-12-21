@@ -1,4 +1,9 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  isCloudMetadataHost,
+  isLoopbackHost,
+  isPrivateOrLoopbackHost,
+} from '@grantbound/workforce-model-router';
 
 export type KmsProviderKind = 'local-aes256' | 'aws-kms' | 'gcp-kms' | 'azure-keyvault' | 'hashicorp-vault';
 
@@ -10,6 +15,11 @@ export interface KmsEnvelope {
   ciphertext: string;
   /** KMS-wrapped 32-byte DEK (base64, base64url, or Vault transit ciphertext) for remote KMS providers. */
   wrappedDek?: string;
+  /**
+   * HMAC-SHA256 binding of `(provider, keyId, orgId, secretName, wrappedDek)` keyed by the DEK.
+   * Enforces AAD/context integrity across ALL KMS providers, including Vault Transit and Azure Key Vault.
+   */
+  contextMac?: string;
 }
 
 export interface SecretRecord {
@@ -20,31 +30,66 @@ export interface SecretRecord {
   createdAt: string;
 }
 
+export interface AwsResolvedCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
+export interface ResolvedAccessToken {
+  accessToken: string;
+  /** Optional expiration timestamp in epoch milliseconds. */
+  expiresAt?: number;
+}
+
+export type AccessTokenProvider = () => Promise<string | ResolvedAccessToken> | string | ResolvedAccessToken;
+export type AwsCredentialsProvider = () => Promise<AwsResolvedCredentials> | AwsResolvedCredentials;
+
 export interface KmsSecretBrokerOptions {
   provider?: KmsProviderKind;
   keyId?: string;
-  /** Master key material required for `local-aes256` embedded mode. */
+  /** Master key material required for `local-aes256` embedded mode (or migrating legacy local envelopes). */
   masterKey?: string;
+  /**
+   * Allow private RFC1918/VPC endpoint addresses for custom KMS/Vault endpoints.
+   * Defaults to `true` for self-hosted `hashicorp-vault` and `false` for cloud KMS endpoints.
+   * Cloud IMDS (e.g. `169.254.169.254`) is ALWAYS unconditionally blocked.
+   */
+  allowPrivateVpc?: boolean;
   // HashiCorp Vault Transit configuration
   vaultAddr?: string;
   vaultToken?: string;
+  vaultTokenProvider?: AccessTokenProvider;
   transitKey?: string;
   vaultNamespace?: string;
+  /** Send Vault Transit `context` parameter for derived keys in addition to envelope `contextMac`. */
+  vaultTransitDerivedContext?: boolean;
   // AWS KMS configuration
   awsRegion?: string;
   awsAccessKeyId?: string;
   awsSecretAccessKey?: string;
   awsSessionToken?: string;
+  awsCredentialsProvider?: AwsCredentialsProvider;
+  /** Opt in to resolving AWS credentials and region from standard `AWS_*` environment variables. */
+  useAwsEnvCredentials?: boolean;
   awsEndpoint?: string;
   // GCP Cloud KMS configuration
   gcpKeyResourceName?: string;
   gcpAccessToken?: string;
+  gcpTokenProvider?: AccessTokenProvider;
+  /** Opt in to automatic token acquisition via GCP Compute/GKE Metadata Server (`fetchGcpMetadataToken`). */
+  useGcpMetadataToken?: boolean;
+  gcpServiceAccount?: string;
   gcpEndpoint?: string;
   // Azure Key Vault configuration
   azureVaultUrl?: string;
   azureKeyName?: string;
   azureKeyVersion?: string;
   azureAccessToken?: string;
+  azureTokenProvider?: AccessTokenProvider;
+  /** Opt in to automatic token acquisition via Azure Managed Identity IMDS (`fetchAzureManagedIdentityToken`). */
+  useAzureManagedIdentity?: boolean;
+  azureManagedIdentityClientId?: string;
   /** Injectable fetch implementation for deterministic unit tests. */
   fetchImpl?: typeof fetch;
 }
@@ -55,6 +100,150 @@ function sha256Hex(data: string): string {
 
 function hmacSha256(key: Buffer | string, data: string): Buffer {
   return createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+function normalizeHost(host: string): string {
+  return host.toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
+
+/**
+ * Validates custom KMS/Vault endpoint URLs against SSRF rules:
+ * - Unconditionally blocks cloud metadata endpoints (IMDS `169.254.169.254`, `metadata.google.internal`, etc.).
+ * - Blocks embedded URL credentials and non-HTTP(S) schemes.
+ * - Requires HTTPS outside localhost.
+ * - Blocks private RFC1918/link-local hosts unless `allowPrivateVpc` is enabled (e.g. self-hosted Vault or PrivateLink).
+ */
+export function validateKmsEndpointUrl(
+  raw: string,
+  label: string,
+  options: { allowPrivateVpc?: boolean } = {},
+): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`KMS_CONFIG_INVALID: Invalid ${label} URL.`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`KMS_CONFIG_INVALID: Unsupported protocol "${parsed.protocol}" for ${label}.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`KMS_CONFIG_INVALID: Embedded credentials in ${label} URL are forbidden.`);
+  }
+  const host = normalizeHost(parsed.hostname);
+  if (!host) {
+    throw new Error(`KMS_CONFIG_INVALID: Missing hostname in ${label} URL.`);
+  }
+  if (isCloudMetadataHost(host)) {
+    throw new Error(`KMS_SSRF_IMDS_BLOCKED: Cloud metadata URLs are unconditionally forbidden for ${label}.`);
+  }
+  const loopback = isLoopbackHost(host);
+  if (parsed.protocol !== 'https:' && !loopback) {
+    throw new Error(`KMS_HTTPS_REQUIRED: ${label} must use HTTPS outside localhost.`);
+  }
+  if (isPrivateOrLoopbackHost(host) && !loopback && !options.allowPrivateVpc) {
+    throw new Error(
+      `KMS_SSRF_PRIVATE_BLOCKED: Private network address "${host}" is not permitted for ${label} unless allowPrivateVpc is enabled.`,
+    );
+  }
+  return parsed.toString().replace(/\/$/, '');
+}
+
+/**
+ * Resolves AWS credentials (including optional `AWS_SESSION_TOKEN`) and region from environment variables.
+ */
+export function resolveAwsCredentialsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): (AwsResolvedCredentials & { region?: string }) | undefined {
+  const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+  if (!accessKeyId || !secretAccessKey) return undefined;
+  const sessionToken = env.AWS_SESSION_TOKEN?.trim() || undefined;
+  const region = env.AWS_REGION?.trim() || env.AWS_DEFAULT_REGION?.trim() || undefined;
+  return { accessKeyId, secretAccessKey, sessionToken, region };
+}
+
+/**
+ * Fetches an OAuth2 access token from the GCP Compute/GKE Metadata Server for Workload Identity / attached service accounts.
+ */
+export async function fetchGcpMetadataToken(options?: {
+  fetchImpl?: typeof fetch;
+  serviceAccount?: string;
+}): Promise<{ accessToken: string; expiresAt: number }> {
+  const doFetch = options?.fetchImpl ?? fetch;
+  const serviceAccount = options?.serviceAccount ?? 'default';
+  const url = `http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/${encodeURIComponent(serviceAccount)}/token`;
+  const res = await doFetch(url, {
+    method: 'GET',
+    headers: { 'Metadata-Flavor': 'Google' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    throw new Error(`KMS_AUTH_FAILED: GCP metadata token endpoint returned HTTP ${res.status}.`);
+  }
+  const json = (await res.json()) as { access_token?: string; expires_in?: number };
+  if (!json.access_token) {
+    throw new Error('KMS_AUTH_FAILED: GCP metadata token response missing access_token.');
+  }
+  const expiresInSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 300;
+  return {
+    accessToken: json.access_token,
+    expiresAt: Date.now() + expiresInSec * 1000,
+  };
+}
+
+/**
+ * Fetches an OAuth2 access token from the Azure Managed Identity IMDS endpoint for Key Vault access.
+ */
+export async function fetchAzureManagedIdentityToken(options?: {
+  fetchImpl?: typeof fetch;
+  resource?: string;
+  clientId?: string;
+}): Promise<{ accessToken: string; expiresAt: number }> {
+  const doFetch = options?.fetchImpl ?? fetch;
+  const resource = options?.resource ?? 'https://vault.azure.net';
+  const query = new URLSearchParams({
+    'api-version': '2018-02-01',
+    resource,
+  });
+  if (options?.clientId) {
+    query.set('client_id', options.clientId);
+  }
+  const url = `http://169.254.169.254/metadata/identity/oauth2/token?${query.toString()}`;
+  const res = await doFetch(url, {
+    method: 'GET',
+    headers: { Metadata: 'true' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    throw new Error(`KMS_AUTH_FAILED: Azure Managed Identity endpoint returned HTTP ${res.status}.`);
+  }
+  const json = (await res.json()) as {
+    access_token?: string;
+    expires_on?: string | number;
+    expires_in?: string | number;
+  };
+  if (!json.access_token) {
+    throw new Error('KMS_AUTH_FAILED: Azure Managed Identity response missing access_token.');
+  }
+  let expiresAt = Date.now() + 300_000;
+  if (json.expires_on !== undefined) {
+    const parsedEpochSec = Number(json.expires_on);
+    if (Number.isFinite(parsedEpochSec) && parsedEpochSec > 0) {
+      expiresAt = parsedEpochSec * 1000;
+    }
+  } else if (json.expires_in !== undefined) {
+    const parsedInSec = Number(json.expires_in);
+    if (Number.isFinite(parsedInSec) && parsedInSec > 0) {
+      expiresAt = Date.now() + parsedInSec * 1000;
+    }
+  }
+  return {
+    accessToken: json.access_token,
+    expiresAt,
+  };
 }
 
 function signAwsKmsSigV4(params: {
@@ -119,16 +308,9 @@ function signAwsKmsSigV4(params: {
   return out;
 }
 
-function assertValidUrl(raw: string, label: string): string {
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      throw new Error('bad protocol');
-    }
-    return parsed.toString().replace(/\/$/, '');
-  } catch {
-    throw new Error(`KMS_CONFIG_INVALID: Invalid ${label} URL.`);
-  }
+interface CachedTokenState {
+  token?: string;
+  expiresAt?: number;
 }
 
 /**
@@ -136,6 +318,11 @@ function assertValidUrl(raw: string, label: string): string {
  * - Supports synchronous `local-aes256` encryption for embedded/local mode.
  * - Supports real async envelope encryption (`setSecretAsync` / `resolveSecretForTargetAsync`)
  *   for HashiCorp Vault Transit, AWS KMS, GCP Cloud KMS, and Azure Key Vault.
+ * - Binds AAD / context across ALL providers (including HMAC `contextMac` binding for Vault Transit
+ *   and Azure Key Vault alongside AWS `EncryptionContext` and GCP `additionalAuthenticatedData`).
+ * - Dispatches `unwrapDek` using `envelope.provider` so envelopes survive KMS provider migrations.
+ * - Validates custom KMS/Vault endpoint URLs against SSRF (unconditionally blocking IMDS).
+ * - Supports automatic dynamic token resolution (GCP metadata server, Azure Managed Identity, AWS env/provider).
  * - Never fakes local AES under a cloud KMS provider label; fails closed with `KMS_CONFIG_INVALID`
  *   or `KMS_ASYNC_REQUIRED`.
  * - Never returns raw plaintext from listing APIs.
@@ -148,108 +335,333 @@ export class KmsSecretBroker {
   private readonly fetchImpl: typeof fetch;
   private readonly secrets = new Map<string, SecretRecord>();
 
-  // Provider-specific validated configs
-  private readonly vaultConfig?: { addr: string; token: string; transitKey: string; namespace?: string };
+  // Provider-specific validated configs (multiple may be populated simultaneously to support provider migration)
+  private readonly vaultConfig?: {
+    addr: string;
+    token?: string;
+    tokenProvider?: AccessTokenProvider;
+    transitKey: string;
+    namespace?: string;
+    derivedContext?: boolean;
+    cache: CachedTokenState;
+  };
   private readonly awsConfig?: {
     region: string;
-    accessKeyId: string;
-    secretAccessKey: string;
+    accessKeyId?: string;
+    secretAccessKey?: string;
     sessionToken?: string;
+    credentialsProvider?: AwsCredentialsProvider;
+    useEnvCredentials?: boolean;
     endpoint: string;
   };
-  private readonly gcpConfig?: { keyResourceName: string; accessToken: string; endpoint: string };
-  private readonly azureConfig?: { vaultUrl: string; keyName: string; keyVersion?: string; accessToken: string };
+  private readonly gcpConfig?: {
+    keyResourceName: string;
+    accessToken?: string;
+    tokenProvider?: AccessTokenProvider;
+    useMetadataToken?: boolean;
+    serviceAccount?: string;
+    endpoint: string;
+    cache: CachedTokenState;
+  };
+  private readonly azureConfig?: {
+    vaultUrl: string;
+    keyName: string;
+    keyVersion?: string;
+    accessToken?: string;
+    tokenProvider?: AccessTokenProvider;
+    useManagedIdentity?: boolean;
+    managedIdentityClientId?: string;
+    cache: CachedTokenState;
+  };
 
   constructor(options: KmsSecretBrokerOptions) {
-    this.provider = options.provider ?? 'local-aes256';
+    const provider = options.provider ?? 'local-aes256';
+    const validProviders: readonly KmsProviderKind[] = [
+      'local-aes256',
+      'hashicorp-vault',
+      'aws-kms',
+      'gcp-kms',
+      'azure-keyvault',
+    ];
+    if (!validProviders.includes(provider)) {
+      throw new Error(`KMS_CONFIG_INVALID: Unsupported KMS provider "${String(provider)}".`);
+    }
+
+    this.provider = provider;
     this.fetchImpl = options.fetchImpl ?? fetch;
 
-    if (this.provider === 'local-aes256') {
-      if (!options.masterKey) {
+    // 1. Optional or primary local-aes256 key material
+    if (options.masterKey) {
+      this.keyMaterial = createHash('sha256').update(options.masterKey).digest();
+    }
+
+    // 2. Optional or primary HashiCorp Vault Transit config
+    const hasVaultPartial =
+      provider === 'hashicorp-vault' ||
+      Boolean(options.vaultAddr && options.transitKey && (options.vaultToken || options.vaultTokenProvider));
+    if (hasVaultPartial) {
+      const vaultToken = options.vaultToken ?? (options.vaultTokenProvider ? undefined : undefined);
+      if (!options.vaultAddr || (!vaultToken && !options.vaultTokenProvider) || !options.transitKey) {
+        if (provider === 'hashicorp-vault') {
+          throw new Error(
+            'KMS_CONFIG_INVALID: hashicorp-vault requires vaultAddr, transitKey, and vaultToken (or vaultTokenProvider).',
+          );
+        }
+      } else {
+        const addr = validateKmsEndpointUrl(options.vaultAddr, 'vaultAddr', {
+          allowPrivateVpc: options.allowPrivateVpc ?? true,
+        });
+        this.vaultConfig = {
+          addr,
+          token: vaultToken,
+          tokenProvider: options.vaultTokenProvider,
+          transitKey: options.transitKey,
+          namespace: options.vaultNamespace,
+          derivedContext: Boolean(options.vaultTransitDerivedContext),
+          cache: {},
+        };
+      }
+    }
+
+    // 3. Optional or primary AWS KMS config
+    const envAws = options.useAwsEnvCredentials ? resolveAwsCredentialsFromEnv() : undefined;
+    const hasAwsPartial =
+      provider === 'aws-kms' ||
+      Boolean(
+        (options.awsRegion || envAws?.region) &&
+          (options.awsCredentialsProvider ||
+            (options.awsAccessKeyId && options.awsSecretAccessKey) ||
+            envAws),
+      );
+    if (hasAwsPartial) {
+      const region = options.awsRegion ?? envAws?.region;
+      const hasCreds = Boolean(
+        options.awsCredentialsProvider ||
+          (options.awsAccessKeyId && options.awsSecretAccessKey) ||
+          envAws,
+      );
+      if (!region || !hasCreds || (provider === 'aws-kms' && !options.keyId)) {
+        if (provider === 'aws-kms') {
+          throw new Error(
+            'KMS_CONFIG_INVALID: aws-kms requires awsRegion, keyId, and awsAccessKeyId/awsSecretAccessKey (or awsCredentialsProvider / useAwsEnvCredentials).',
+          );
+        }
+      } else {
+        const endpoint = options.awsEndpoint
+          ? validateKmsEndpointUrl(options.awsEndpoint, 'awsEndpoint', {
+              allowPrivateVpc: options.allowPrivateVpc ?? false,
+            })
+          : `https://kms.${region}.amazonaws.com`;
+        this.awsConfig = {
+          region,
+          accessKeyId: options.awsAccessKeyId ?? envAws?.accessKeyId,
+          secretAccessKey: options.awsSecretAccessKey ?? envAws?.secretAccessKey,
+          sessionToken: options.awsSessionToken ?? envAws?.sessionToken,
+          credentialsProvider: options.awsCredentialsProvider,
+          useEnvCredentials: Boolean(options.useAwsEnvCredentials),
+          endpoint,
+        };
+      }
+    }
+
+    // 4. Optional or primary GCP Cloud KMS config
+    const hasGcpPartial =
+      provider === 'gcp-kms' ||
+      Boolean(
+        options.gcpKeyResourceName &&
+          (options.gcpAccessToken || options.gcpTokenProvider || options.useGcpMetadataToken),
+      );
+    if (hasGcpPartial) {
+      const gcpAccessToken = options.gcpAccessToken;
+      const hasGcpAuth = Boolean(gcpAccessToken || options.gcpTokenProvider || options.useGcpMetadataToken);
+      if (!options.gcpKeyResourceName || !hasGcpAuth) {
+        if (provider === 'gcp-kms') {
+          throw new Error(
+            'KMS_CONFIG_INVALID: gcp-kms requires gcpKeyResourceName and gcpAccessToken (or gcpTokenProvider / useGcpMetadataToken).',
+          );
+        }
+      } else {
+        const endpoint = options.gcpEndpoint
+          ? validateKmsEndpointUrl(options.gcpEndpoint, 'gcpEndpoint', {
+              allowPrivateVpc: options.allowPrivateVpc ?? false,
+            })
+          : 'https://cloudkms.googleapis.com';
+        this.gcpConfig = {
+          keyResourceName: options.gcpKeyResourceName.replace(/^\/+/, ''),
+          accessToken: gcpAccessToken,
+          tokenProvider: options.gcpTokenProvider,
+          useMetadataToken: Boolean(options.useGcpMetadataToken),
+          serviceAccount: options.gcpServiceAccount,
+          endpoint,
+          cache: {},
+        };
+      }
+    }
+
+    // 5. Optional or primary Azure Key Vault config
+    const hasAzurePartial =
+      provider === 'azure-keyvault' ||
+      Boolean(
+        options.azureVaultUrl &&
+          options.azureKeyName &&
+          (options.azureAccessToken || options.azureTokenProvider || options.useAzureManagedIdentity),
+      );
+    if (hasAzurePartial) {
+      const azureAccessToken = options.azureAccessToken;
+      const hasAzureAuth = Boolean(
+        azureAccessToken || options.azureTokenProvider || options.useAzureManagedIdentity,
+      );
+      if (!options.azureVaultUrl || !options.azureKeyName || !hasAzureAuth) {
+        if (provider === 'azure-keyvault') {
+          throw new Error(
+            'KMS_CONFIG_INVALID: azure-keyvault requires azureVaultUrl, azureKeyName, and azureAccessToken (or azureTokenProvider / useAzureManagedIdentity).',
+          );
+        }
+      } else {
+        const vaultUrl = validateKmsEndpointUrl(options.azureVaultUrl, 'azureVaultUrl', {
+          allowPrivateVpc: options.allowPrivateVpc ?? false,
+        });
+        this.azureConfig = {
+          vaultUrl,
+          keyName: options.azureKeyName,
+          keyVersion: options.azureKeyVersion,
+          accessToken: azureAccessToken,
+          tokenProvider: options.azureTokenProvider,
+          useManagedIdentity: Boolean(options.useAzureManagedIdentity),
+          managedIdentityClientId: options.azureManagedIdentityClientId,
+          cache: {},
+        };
+      }
+    }
+
+    // Enforce active provider readiness (fail closed)
+    if (provider === 'local-aes256') {
+      if (!this.keyMaterial) {
         throw new Error('KMS_CONFIG_INVALID: local-aes256 requires masterKey.');
       }
       this.keyId = options.keyId ?? 'local-master-v1';
-      this.keyMaterial = createHash('sha256').update(options.masterKey).digest();
-      return;
-    }
-
-    if (this.provider === 'hashicorp-vault') {
-      if (!options.vaultAddr || !options.vaultToken || !options.transitKey) {
-        throw new Error(
-          'KMS_CONFIG_INVALID: hashicorp-vault requires vaultAddr, vaultToken, and transitKey.',
-        );
+    } else if (provider === 'hashicorp-vault') {
+      if (!this.vaultConfig) {
+        throw new Error('KMS_CONFIG_INVALID: hashicorp-vault configuration is incomplete.');
       }
-      const addr = assertValidUrl(options.vaultAddr, 'vaultAddr');
-      this.vaultConfig = {
-        addr,
-        token: options.vaultToken,
-        transitKey: options.transitKey,
-        namespace: options.vaultNamespace,
-      };
-      this.keyId = options.keyId ?? options.transitKey;
-      return;
-    }
-
-    if (this.provider === 'aws-kms') {
-      if (!options.awsRegion || !options.keyId || !options.awsAccessKeyId || !options.awsSecretAccessKey) {
-        throw new Error(
-          'KMS_CONFIG_INVALID: aws-kms requires awsRegion, keyId, awsAccessKeyId, and awsSecretAccessKey.',
-        );
+      this.keyId = options.keyId ?? this.vaultConfig.transitKey;
+    } else if (provider === 'aws-kms') {
+      if (!this.awsConfig || !options.keyId) {
+        throw new Error('KMS_CONFIG_INVALID: aws-kms configuration is incomplete.');
       }
-      const endpoint = options.awsEndpoint
-        ? assertValidUrl(options.awsEndpoint, 'awsEndpoint')
-        : `https://kms.${options.awsRegion}.amazonaws.com`;
-      this.awsConfig = {
-        region: options.awsRegion,
-        accessKeyId: options.awsAccessKeyId,
-        secretAccessKey: options.awsSecretAccessKey,
-        sessionToken: options.awsSessionToken,
-        endpoint,
-      };
       this.keyId = options.keyId;
-      return;
-    }
-
-    if (this.provider === 'gcp-kms') {
-      if (!options.gcpKeyResourceName || !options.gcpAccessToken) {
-        throw new Error(
-          'KMS_CONFIG_INVALID: gcp-kms requires gcpKeyResourceName and gcpAccessToken.',
-        );
+    } else if (provider === 'gcp-kms') {
+      if (!this.gcpConfig) {
+        throw new Error('KMS_CONFIG_INVALID: gcp-kms configuration is incomplete.');
       }
-      const endpoint = options.gcpEndpoint
-        ? assertValidUrl(options.gcpEndpoint, 'gcpEndpoint')
-        : 'https://cloudkms.googleapis.com';
-      this.gcpConfig = {
-        keyResourceName: options.gcpKeyResourceName.replace(/^\/+/, ''),
-        accessToken: options.gcpAccessToken,
-        endpoint,
-      };
       this.keyId = options.keyId ?? this.gcpConfig.keyResourceName;
-      return;
-    }
-
-    if (this.provider === 'azure-keyvault') {
-      if (!options.azureVaultUrl || !options.azureKeyName || !options.azureAccessToken) {
-        throw new Error(
-          'KMS_CONFIG_INVALID: azure-keyvault requires azureVaultUrl, azureKeyName, and azureAccessToken.',
-        );
+    } else {
+      if (!this.azureConfig) {
+        throw new Error('KMS_CONFIG_INVALID: azure-keyvault configuration is incomplete.');
       }
-      const vaultUrl = assertValidUrl(options.azureVaultUrl, 'azureVaultUrl');
-      this.azureConfig = {
-        vaultUrl,
-        keyName: options.azureKeyName,
-        keyVersion: options.azureKeyVersion,
-        accessToken: options.azureAccessToken,
-      };
-      this.keyId = options.keyId ?? options.azureKeyName;
-      return;
+      this.keyId = options.keyId ?? this.azureConfig.keyName;
     }
-
-    throw new Error(`KMS_CONFIG_INVALID: Unsupported KMS provider "${String(this.provider)}".`);
   }
 
   private aad(orgId: string, name: string): Buffer {
     return Buffer.from(`grantbound:vault:v1:${orgId}:${name}`, 'utf8');
+  }
+
+  private computeContextMac(
+    dek: Buffer,
+    orgId: string,
+    name: string,
+    env: Pick<KmsEnvelope, 'provider' | 'keyId' | 'wrappedDek'>,
+  ): string {
+    return createHmac('sha256', dek)
+      .update(
+        `grantbound:kms-ctx:v1:${env.provider}:${env.keyId}:${orgId}:${name}:${env.wrappedDek ?? ''}`,
+        'utf8',
+      )
+      .digest('base64');
+  }
+
+  private verifyContextMac(dek: Buffer, orgId: string, name: string, env: KmsEnvelope): void {
+    const requiresMac = env.provider === 'hashicorp-vault' || env.provider === 'azure-keyvault';
+    if (!env.contextMac) {
+      if (requiresMac) {
+        throw new Error(
+          `KMS_AAD_MISMATCH: Envelope for "${name}" (${env.provider}) is missing required contextMac binding.`,
+        );
+      }
+      return;
+    }
+    const expected = Buffer.from(this.computeContextMac(dek, orgId, name, env), 'base64');
+    const actual = Buffer.from(env.contextMac, 'base64');
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+      throw new Error(
+        `KMS_AAD_MISMATCH: Context binding verification failed for secret "${name}" (possible AAD mismatch or envelope tampering).`,
+      );
+    }
+  }
+
+  private async resolveDynamicToken(
+    staticToken: string | undefined,
+    providerFn: AccessTokenProvider | undefined,
+    fallbackFetcher: (() => Promise<{ accessToken: string; expiresAt: number }>) | undefined,
+    cache: CachedTokenState,
+    label: string,
+  ): Promise<string> {
+    const now = Date.now();
+    if (cache.token && (!cache.expiresAt || cache.expiresAt > now + 60_000)) {
+      return cache.token;
+    }
+    if (providerFn) {
+      const resolved = await providerFn();
+      if (typeof resolved === 'string') {
+        if (!resolved) throw new Error(`KMS_AUTH_FAILED: ${label} token provider returned empty token.`);
+        return resolved;
+      }
+      if (!resolved?.accessToken) {
+        throw new Error(`KMS_AUTH_FAILED: ${label} token provider returned empty accessToken.`);
+      }
+      if (resolved.expiresAt) {
+        cache.token = resolved.accessToken;
+        cache.expiresAt = resolved.expiresAt;
+      }
+      return resolved.accessToken;
+    }
+    if (fallbackFetcher) {
+      const fetched = await fallbackFetcher();
+      cache.token = fetched.accessToken;
+      cache.expiresAt = fetched.expiresAt;
+      return fetched.accessToken;
+    }
+    if (staticToken) return staticToken;
+    throw new Error(`KMS_AUTH_FAILED: No access token available for ${label}.`);
+  }
+
+  private async resolveAwsCredentials(): Promise<AwsResolvedCredentials> {
+    if (!this.awsConfig) {
+      throw new Error('KMS_CONFIG_INVALID: AWS KMS is not configured.');
+    }
+    if (this.awsConfig.credentialsProvider) {
+      const creds = await this.awsConfig.credentialsProvider();
+      if (!creds.accessKeyId || !creds.secretAccessKey) {
+        throw new Error('KMS_AUTH_FAILED: AWS credentials provider returned incomplete credentials.');
+      }
+      return creds;
+    }
+    if (this.awsConfig.useEnvCredentials) {
+      const envCreds = resolveAwsCredentialsFromEnv();
+      if (!envCreds) {
+        throw new Error('KMS_AUTH_FAILED: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set in environment.');
+      }
+      return envCreds;
+    }
+    if (this.awsConfig.accessKeyId && this.awsConfig.secretAccessKey) {
+      return {
+        accessKeyId: this.awsConfig.accessKeyId,
+        secretAccessKey: this.awsConfig.secretAccessKey,
+        sessionToken: this.awsConfig.sessionToken,
+      };
+    }
+    throw new Error('KMS_AUTH_FAILED: No AWS credentials available.');
   }
 
   private assertTargetAuthorized(rec: SecretRecord, target: string): void {
@@ -310,16 +722,27 @@ export class KmsSecretBroker {
   private async generateAndWrapDek(orgId: string, name: string): Promise<{ dek: Buffer; wrappedDek: string; keyId: string }> {
     if (this.provider === 'hashicorp-vault' && this.vaultConfig) {
       const dek = randomBytes(32);
+      const vaultToken = await this.resolveDynamicToken(
+        this.vaultConfig.token,
+        this.vaultConfig.tokenProvider,
+        undefined,
+        this.vaultConfig.cache,
+        'hashicorp-vault',
+      );
       const url = `${this.vaultConfig.addr}/v1/transit/encrypt/${encodeURIComponent(this.vaultConfig.transitKey)}`;
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        'X-Vault-Token': this.vaultConfig.token,
+        'X-Vault-Token': vaultToken,
       };
       if (this.vaultConfig.namespace) headers['X-Vault-Namespace'] = this.vaultConfig.namespace;
+      const payload: Record<string, string> = { plaintext: dek.toString('base64') };
+      if (this.vaultConfig.derivedContext) {
+        payload.context = this.aad(orgId, name).toString('base64');
+      }
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ plaintext: dek.toString('base64') }),
+        body: JSON.stringify(payload),
         redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
@@ -337,6 +760,7 @@ export class KmsSecretBroker {
     }
 
     if (this.provider === 'aws-kms' && this.awsConfig) {
+      const awsCreds = await this.resolveAwsCredentials();
       const url = `${this.awsConfig.endpoint}/`;
       const body = JSON.stringify({
         KeyId: this.keyId,
@@ -348,9 +772,9 @@ export class KmsSecretBroker {
         body,
         amzTarget: 'TrentService.GenerateDataKey',
         region: this.awsConfig.region,
-        accessKeyId: this.awsConfig.accessKeyId,
-        secretAccessKey: this.awsConfig.secretAccessKey,
-        sessionToken: this.awsConfig.sessionToken,
+        accessKeyId: awsCreds.accessKeyId,
+        secretAccessKey: awsCreds.secretAccessKey,
+        sessionToken: awsCreds.sessionToken,
       });
       const res = await this.fetchImpl(url, {
         method: 'POST',
@@ -376,12 +800,21 @@ export class KmsSecretBroker {
 
     if (this.provider === 'gcp-kms' && this.gcpConfig) {
       const dek = randomBytes(32);
+      const accessToken = await this.resolveDynamicToken(
+        this.gcpConfig.accessToken,
+        this.gcpConfig.tokenProvider,
+        this.gcpConfig.useMetadataToken
+          ? () => fetchGcpMetadataToken({ fetchImpl: this.fetchImpl, serviceAccount: this.gcpConfig?.serviceAccount })
+          : undefined,
+        this.gcpConfig.cache,
+        'gcp-kms',
+      );
       const url = `${this.gcpConfig.endpoint}/v1/${this.gcpConfig.keyResourceName}:encrypt`;
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.gcpConfig.accessToken}`,
+          Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
           plaintext: dek.toString('base64'),
@@ -404,13 +837,26 @@ export class KmsSecretBroker {
 
     if (this.provider === 'azure-keyvault' && this.azureConfig) {
       const dek = randomBytes(32);
+      const accessToken = await this.resolveDynamicToken(
+        this.azureConfig.accessToken,
+        this.azureConfig.tokenProvider,
+        this.azureConfig.useManagedIdentity
+          ? () =>
+              fetchAzureManagedIdentityToken({
+                fetchImpl: this.fetchImpl,
+                clientId: this.azureConfig?.managedIdentityClientId,
+              })
+          : undefined,
+        this.azureConfig.cache,
+        'azure-keyvault',
+      );
       const versionSegment = this.azureConfig.keyVersion ? `/${encodeURIComponent(this.azureConfig.keyVersion)}` : '';
       const url = `${this.azureConfig.vaultUrl}/keys/${encodeURIComponent(this.azureConfig.keyName)}${versionSegment}/wrapkey?api-version=7.4`;
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.azureConfig.accessToken}`,
+          Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
           alg: 'RSA-OAEP-256',
@@ -439,17 +885,29 @@ export class KmsSecretBroker {
       throw new Error('KMS_ENVELOPE_INVALID: Missing wrappedDek in KMS envelope.');
     }
 
-    if (this.provider === 'hashicorp-vault' && this.vaultConfig) {
+    // Dispatch on env.provider (not this.provider) so envelopes remain decryptable across KMS provider migrations.
+    if (env.provider === 'hashicorp-vault' && this.vaultConfig) {
+      const vaultToken = await this.resolveDynamicToken(
+        this.vaultConfig.token,
+        this.vaultConfig.tokenProvider,
+        undefined,
+        this.vaultConfig.cache,
+        'hashicorp-vault',
+      );
       const url = `${this.vaultConfig.addr}/v1/transit/decrypt/${encodeURIComponent(this.vaultConfig.transitKey)}`;
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        'X-Vault-Token': this.vaultConfig.token,
+        'X-Vault-Token': vaultToken,
       };
       if (this.vaultConfig.namespace) headers['X-Vault-Namespace'] = this.vaultConfig.namespace;
+      const payload: Record<string, string> = { ciphertext: env.wrappedDek };
+      if (this.vaultConfig.derivedContext) {
+        payload.context = this.aad(orgId, name).toString('base64');
+      }
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ ciphertext: env.wrappedDek }),
+        body: JSON.stringify(payload),
         redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
@@ -463,7 +921,8 @@ export class KmsSecretBroker {
       return Buffer.from(json.data.plaintext, 'base64');
     }
 
-    if (this.provider === 'aws-kms' && this.awsConfig) {
+    if (env.provider === 'aws-kms' && this.awsConfig) {
+      const awsCreds = await this.resolveAwsCredentials();
       const url = `${this.awsConfig.endpoint}/`;
       const body = JSON.stringify({
         CiphertextBlob: env.wrappedDek,
@@ -475,9 +934,9 @@ export class KmsSecretBroker {
         body,
         amzTarget: 'TrentService.Decrypt',
         region: this.awsConfig.region,
-        accessKeyId: this.awsConfig.accessKeyId,
-        secretAccessKey: this.awsConfig.secretAccessKey,
-        sessionToken: this.awsConfig.sessionToken,
+        accessKeyId: awsCreds.accessKeyId,
+        secretAccessKey: awsCreds.secretAccessKey,
+        sessionToken: awsCreds.sessionToken,
       });
       const res = await this.fetchImpl(url, {
         method: 'POST',
@@ -496,13 +955,23 @@ export class KmsSecretBroker {
       return Buffer.from(json.Plaintext, 'base64');
     }
 
-    if (this.provider === 'gcp-kms' && this.gcpConfig) {
-      const url = `${this.gcpConfig.endpoint}/v1/${this.gcpConfig.keyResourceName}:decrypt`;
+    if (env.provider === 'gcp-kms' && this.gcpConfig) {
+      const accessToken = await this.resolveDynamicToken(
+        this.gcpConfig.accessToken,
+        this.gcpConfig.tokenProvider,
+        this.gcpConfig.useMetadataToken
+          ? () => fetchGcpMetadataToken({ fetchImpl: this.fetchImpl, serviceAccount: this.gcpConfig?.serviceAccount })
+          : undefined,
+        this.gcpConfig.cache,
+        'gcp-kms',
+      );
+      const resourcePath = env.keyId.startsWith('projects/') ? env.keyId : this.gcpConfig.keyResourceName;
+      const url = `${this.gcpConfig.endpoint}/v1/${resourcePath}:decrypt`;
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.gcpConfig.accessToken}`,
+          Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
           ciphertext: env.wrappedDek,
@@ -521,14 +990,27 @@ export class KmsSecretBroker {
       return Buffer.from(json.plaintext, 'base64');
     }
 
-    if (this.provider === 'azure-keyvault' && this.azureConfig) {
+    if (env.provider === 'azure-keyvault' && this.azureConfig) {
+      const accessToken = await this.resolveDynamicToken(
+        this.azureConfig.accessToken,
+        this.azureConfig.tokenProvider,
+        this.azureConfig.useManagedIdentity
+          ? () =>
+              fetchAzureManagedIdentityToken({
+                fetchImpl: this.fetchImpl,
+                clientId: this.azureConfig?.managedIdentityClientId,
+              })
+          : undefined,
+        this.azureConfig.cache,
+        'azure-keyvault',
+      );
       const versionSegment = this.azureConfig.keyVersion ? `/${encodeURIComponent(this.azureConfig.keyVersion)}` : '';
       const url = `${this.azureConfig.vaultUrl}/keys/${encodeURIComponent(this.azureConfig.keyName)}${versionSegment}/unwrapkey?api-version=7.4`;
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.azureConfig.accessToken}`,
+          Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
           alg: 'RSA-OAEP-256',
@@ -547,7 +1029,7 @@ export class KmsSecretBroker {
       return Buffer.from(json.value, 'base64url');
     }
 
-    throw new Error(`KMS_CONFIG_INVALID: Provider "${this.provider}" is not configured for remote unwrapping.`);
+    throw new Error(`KMS_CONFIG_INVALID: Envelope provider "${env.provider}" is not configured for remote unwrapping.`);
   }
 
   async setSecretAsync(
@@ -562,6 +1044,11 @@ export class KmsSecretBroker {
     const { dek, wrappedDek, keyId } = await this.generateAndWrapDek(orgId, name);
     try {
       const enc = this.encryptWithKey(dek, orgId, name, plaintextValue);
+      const contextMac = this.computeContextMac(dek, orgId, name, {
+        provider: this.provider,
+        keyId,
+        wrappedDek,
+      });
       const rec: SecretRecord = {
         name,
         orgId,
@@ -571,6 +1058,7 @@ export class KmsSecretBroker {
           keyId,
           ...enc,
           wrappedDek,
+          contextMac,
         },
         createdAt: new Date().toISOString(),
       };
@@ -600,22 +1088,36 @@ export class KmsSecretBroker {
     }
     const rec = this.secrets.get(`${orgId}:${name}`);
     if (!rec) throw new Error(`SECRET_NOT_FOUND: ${name}`);
+    if (rec.envelope.provider !== 'local-aes256') {
+      throw new Error(
+        `KMS_ASYNC_REQUIRED: Secret "${name}" uses provider "${rec.envelope.provider}" and requires resolveSecretForTargetAsync().`,
+      );
+    }
     this.assertTargetAuthorized(rec, target);
     return this.decryptWithKey(this.keyMaterial, orgId, name, rec.envelope);
   }
 
   async resolveSecretForTargetAsync(orgId: string, name: string, target: string): Promise<string> {
-    if (this.provider === 'local-aes256') {
-      return this.resolveSecretForTarget(orgId, name, target);
-    }
     const rec = this.secrets.get(`${orgId}:${name}`);
     if (!rec) throw new Error(`SECRET_NOT_FOUND: ${name}`);
     this.assertTargetAuthorized(rec, target);
+
+    // Dispatch based on rec.envelope.provider so secrets encrypted before a provider migration still decrypt.
+    if (rec.envelope.provider === 'local-aes256') {
+      if (!this.keyMaterial) {
+        throw new Error(
+          `KMS_CONFIG_INVALID: Secret "${name}" was encrypted with "local-aes256" but masterKey is not configured on this broker.`,
+        );
+      }
+      return this.decryptWithKey(this.keyMaterial, orgId, name, rec.envelope);
+    }
+
     const dek = await this.unwrapDek(orgId, name, rec.envelope);
     try {
       if (dek.length !== 32) {
         throw new Error(`KMS_UNWRAP_FAILED: Unwrapped DEK must be 32 bytes, got ${dek.length}.`);
       }
+      this.verifyContextMac(dek, orgId, name, rec.envelope);
       return this.decryptWithKey(dek, orgId, name, rec.envelope);
     } finally {
       dek.fill(0);

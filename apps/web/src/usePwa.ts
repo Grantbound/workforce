@@ -23,6 +23,7 @@ export interface PwaState {
   triggerInstall: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
   applyUpdate: () => void;
   syncAppBadge: (pendingCount: number) => void;
+  getSwRegistration: () => Promise<ServiceWorkerRegistration | null>;
 }
 
 function detectStandalone(): boolean {
@@ -45,6 +46,7 @@ function detectIosSafari(): boolean {
 export function usePwa(): PwaState {
   const deferredPromptRef = useRef<BeforeInstallPromptEvent | null>(null);
   const waitingWorkerRef = useRef<ServiceWorker | null>(null);
+  const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
 
   const [isInstalled, setIsInstalled] = useState<boolean>(() => detectStandalone());
   const [canPromptInstall, setCanPromptInstall] = useState<boolean>(false);
@@ -80,6 +82,7 @@ export function usePwa(): PwaState {
       navigator.serviceWorker
         .register('/sw.js', { scope: '/' })
         .then((reg) => {
+          swRegRef.current = reg;
           setSwRegistered(true);
           if (reg.waiting) {
             waitingWorkerRef.current = reg.waiting;
@@ -149,6 +152,26 @@ export function usePwa(): PwaState {
     }
   }, []);
 
+  const getSwRegistration = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
+    if (swRegRef.current) return swRegRef.current;
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+    try {
+      const existing = await navigator.serviceWorker.getRegistration();
+      if (existing) {
+        swRegRef.current = existing;
+        return existing;
+      }
+      const ready = await Promise.race<ServiceWorkerRegistration | null>([
+        navigator.serviceWorker.ready,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      ]);
+      if (ready) swRegRef.current = ready;
+      return ready;
+    } catch {
+      return null;
+    }
+  }, []);
+
   return useMemo(
     () => ({
       isInstalled,
@@ -160,7 +183,19 @@ export function usePwa(): PwaState {
       triggerInstall,
       applyUpdate,
       syncAppBadge,
+      getSwRegistration,
     }),
-    [isInstalled, canPromptInstall, isIosInstallable, isOnline, swRegistered, updateAvailable, triggerInstall, applyUpdate, syncAppBadge],
+    [
+      isInstalled,
+      canPromptInstall,
+      isIosInstallable,
+      isOnline,
+      swRegistered,
+      updateAvailable,
+      triggerInstall,
+      applyUpdate,
+      syncAppBadge,
+      getSwRegistration,
+    ],
   );
 }

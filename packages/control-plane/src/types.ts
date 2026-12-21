@@ -254,6 +254,7 @@ export interface ChannelMessage {
   authorName: string;
   content: string;
   runId?: string;
+  authorizedView?: import('./generative-ui.js').AuthorizedView;
   createdAt: string;
 }
 
@@ -290,6 +291,7 @@ export interface PendingApproval {
   status: 'pending' | 'approved' | 'denied' | 'expired';
   resolvedByUserId?: string;
   resolvedAt?: string;
+  authorizedView?: import('./generative-ui.js').AuthorizedView;
   createdAt: string;
 }
 
@@ -405,8 +407,8 @@ export interface WorkspaceArchiveRecord {
   restoredAt?: string;
 }
 
-export type MessagingBridgeProvider = 'slack' | 'teams';
-export type MessagingBridgeMode = 'socket_mode' | 'events_api' | 'bot_framework';
+export type MessagingBridgeProvider = 'slack' | 'teams' | 'email' | 'telegram' | 'whatsapp';
+export type MessagingBridgeMode = 'socket_mode' | 'events_api' | 'bot_framework' | 'webhook' | 'smtp_imap';
 export type ExternalSenderPolicy = 'deny' | 'guardrail_p50';
 
 export interface MessagingBridgeConfig {

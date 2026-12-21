@@ -22,12 +22,19 @@ persistence:
   existingClaim: ""
 
 sandbox:
-  # Use "firecracker-kata" for Firecracker/Kata microVMs on AWS/Bare-Metal or "gvisor" on GKE Sandbox
-  runtimeClassName: firecracker-kata
+  # Use "firecracker-kata" for Firecracker/Kata microVMs on AWS/Bare-Metal, "gvisor" on GKE Sandbox, or "subprocess-jail"
+  runtimeClassName: subprocess-jail
   allowSimulated: false
   egressProxyCidr: "10.0.10.0/24"
   egressProxyIpv6Cidr: ""
   egressProxyPort: 3128
+  dedicatedDeployment:
+    enabled: true
+    replicaCount: 1
+    # Set to "kata" or "gvisor" when running on Kata/Firecracker or GKE Sandbox nodes
+    k8sRuntimeClassName: ""
+    nodeSelector:
+      grantbound.workforce/plane: sandbox
 
 networkPolicy:
   enabled: true
@@ -97,9 +104,11 @@ secrets:
   scimTokenKey: GRANTBOUND_SCIM_TOKEN
   setupTokenKey: GRANTBOUND_SETUP_TOKEN
   vaultTokenKey: VAULT_TOKEN
+  s3AccessKeyIdKey: S3_ACCESS_KEY_ID
+  s3SecretAccessKeyKey: S3_SECRET_ACCESS_KEY
 
 kms:
-  provider: aws-kms
+  provider: local-aes256
   keyId: ""
   keyArn: ""
   vaultAddr: ""

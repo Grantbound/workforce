@@ -8,8 +8,8 @@
  * async approval pause/resume).
  */
 
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, mkdirSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import type { ActorType, AuthorizedCapability, Grantbound, Subject } from '@grantbound/core';
 import {
   SessionLog,
@@ -25,6 +25,7 @@ import {
   type LifecycleHooks,
   type LoopCallbacks,
   type LoopResult,
+  type SkillIndexEntry,
   type StreamOptions,
   type ToolCall,
   type ToolSpec,
@@ -33,6 +34,8 @@ import type {
   BudgetPolicy,
   DataSensitivity,
   ModelRouter,
+  ModelTier,
+  ModelTurnRequest,
   ModelTurnResponse,
   RouterMessage,
   RouterToolSpec,
@@ -43,9 +46,12 @@ export type {
   ApprovalResponse,
   ChatMessage,
   DeferredApprovalCall,
+  HarnessState,
   LifecycleHooks,
   LoopCallbacks,
   LoopResult,
+  ModelTier,
+  SkillIndexEntry,
   ToolCall,
   ToolSpec,
 };
@@ -55,12 +61,21 @@ export interface ModelRouterBridgeOptions {
   scopeKey: string;
   sensitivity?: DataSensitivity;
   preferredEndpointId?: string;
+  requireZdr?: boolean;
+  preferredTier?: ModelTier;
+  timeoutMs?: number;
+  maxTokens?: number;
+  initialToolCallsExecuted?: number;
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
   extraSecrets?: readonly { name: string; value: string }[];
   getToolCallsInRun?: () => number;
   onTurnCompleted?: (turn: ModelTurnResponse) => void;
 }
+
+const MAX_HARNESS_FILE_BYTES = 64 * 1024;
+const MAX_SKILL_FILES = 64;
+const SKILL_DESCRIPTION_CAP = 240;
 
 function parseToolArgsSafe(raw: string): Record<string, unknown> {
   try {
@@ -70,6 +85,37 @@ function parseToolArgsSafe(raw: string): Record<string, unknown> {
       : { value: parsed };
   } catch {
     return { _raw: raw };
+  }
+}
+
+export function mapUpstreamStopReason(upstream: string | undefined, hasToolCalls: boolean): string {
+  const raw = typeof upstream === 'string' ? upstream.trim() : '';
+  if (!raw) {
+    return hasToolCalls ? 'tool_calls' : 'stop';
+  }
+  switch (raw) {
+    case 'end_turn':
+    case 'stop':
+    case 'STOP':
+      return 'stop';
+    case 'tool_use':
+    case 'tool_calls':
+    case 'TOOL_CALLS':
+      return 'tool_calls';
+    case 'max_tokens':
+    case 'MAX_TOKENS':
+      return 'max_tokens';
+    case 'length':
+      return 'length';
+    case 'content_filter':
+    case 'SAFETY':
+      return 'content_filter';
+    case 'stop_sequence':
+      return 'stop_sequence';
+    case 'refusal':
+      return 'refusal';
+    default:
+      return raw;
   }
 }
 
@@ -159,19 +205,29 @@ export class ModelRouterLanguageModel implements LanguageModel {
           }))
         : undefined;
 
-    const turn = await this.opts.modelRouter.complete({
+    const toolCallsInRun = this.opts.getToolCallsInRun
+      ? this.opts.getToolCallsInRun()
+      : Math.max(0, Math.floor(this.opts.initialToolCallsExecuted ?? 0));
+
+    const routerRequest: ModelTurnRequest & { maxTokens?: number } = {
       scopeKey: this.opts.scopeKey,
       messages: chatMessagesToRouterMessages(messages),
       tools: routerTools,
       sensitivity: this.opts.sensitivity ?? 'confidential',
       preferredEndpointId: this.opts.preferredEndpointId,
+      requireZdr: this.opts.requireZdr,
+      preferredTier: this.opts.preferredTier,
       budgetPolicy: this.opts.budgetPolicy,
       enableDlp: this.opts.enableDlp ?? true,
       extraSecrets: this.opts.extraSecrets,
-      toolCallsInRun: this.opts.getToolCallsInRun?.() ?? 0,
+      toolCallsInRun,
+      timeoutMs: this.opts.timeoutMs,
+      ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
       signal,
       onTextDelta,
-    });
+    };
+
+    const turn = await this.opts.modelRouter.complete(routerRequest);
 
     this.opts.onTurnCompleted?.(turn);
 
@@ -181,6 +237,8 @@ export class ModelRouterLanguageModel implements LanguageModel {
       arguments: JSON.stringify(tc.arguments ?? {}),
     }));
 
+    const upstreamStopReason = (turn as ModelTurnResponse & { stopReason?: string }).stopReason;
+
     return {
       text: turn.text ?? '',
       toolCalls,
@@ -188,7 +246,7 @@ export class ModelRouterLanguageModel implements LanguageModel {
         inputTokens: turn.usage.inputTokens,
         outputTokens: turn.usage.outputTokens,
       },
-      stopReason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+      stopReason: mapUpstreamStopReason(upstreamStopReason, toolCalls.length > 0),
     };
   }
 
@@ -208,7 +266,7 @@ export interface RunWorkforceBotTurnOptions {
   sessionId: string;
   modelRouter: ModelRouter;
   scopeKey: string;
-  initialMessages: ChatMessage[];
+  initialMessages?: ChatMessage[];
   goal?: string;
   channel: string;
   purpose: string;
@@ -218,6 +276,11 @@ export interface RunWorkforceBotTurnOptions {
   toolDeferralThreshold?: number;
   sensitivity?: DataSensitivity;
   preferredEndpointId?: string;
+  requireZdr?: boolean;
+  preferredTier?: ModelTier;
+  timeoutMs?: number;
+  maxTokens?: number;
+  initialToolCallsExecuted?: number;
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
   extraSecrets?: readonly { name: string; value: string }[];
@@ -235,6 +298,7 @@ export interface WorkforceBotTurnResult extends LoopResult {
   messages: ChatMessage[];
   toolCallsExecuted: number;
   dlpRedactions: number;
+  harnessState?: HarnessState;
 }
 
 function emptyHarnessState(): HarnessState {
@@ -249,6 +313,192 @@ function emptyHarnessState(): HarnessState {
   };
 }
 
+function isWithinRoot(rootReal: string, candidateReal: string): boolean {
+  return candidateReal === rootReal || candidateReal.startsWith(`${rootReal}${sep}`);
+}
+
+function readBoundedFileWithinRoot(
+  rootReal: string,
+  targetPath: string,
+  maxBytes = MAX_HARNESS_FILE_BYTES,
+): { text: string; realPath: string } | undefined {
+  let fileReal: string;
+  try {
+    fileReal = realpathSync(targetPath);
+  } catch {
+    return undefined;
+  }
+  if (!isWithinRoot(rootReal, fileReal)) {
+    return undefined;
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(fileReal, 'r');
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    return { text: buf.subarray(0, bytesRead).toString('utf8'), realPath: fileReal };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+function stripMarkdownFrontmatter(raw: string): { meta: Record<string, string>; body: string } {
+  if (!raw.startsWith('---')) {
+    return { meta: {}, body: raw };
+  }
+  const end = raw.indexOf('\n---', 3);
+  if (end < 0) {
+    return { meta: {}, body: raw };
+  }
+  const block = raw.slice(4, end).trim();
+  const body = raw.slice(end + 4).replace(/^\s+/, '');
+  const meta: Record<string, string> = {};
+  for (const line of block.split('\n')) {
+    const idx = line.indexOf(':');
+    if (idx < 0) continue;
+    const key = line.slice(0, idx).trim();
+    const value = line.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+    if (key) meta[key] = value;
+  }
+  return { meta, body };
+}
+
+function readMarkdownCatalog(
+  rootReal: string,
+  candidateDirs: readonly string[],
+  maxEntries = MAX_SKILL_FILES,
+): SkillIndexEntry[] {
+  const entries: SkillIndexEntry[] = [];
+  const seenPaths = new Set<string>();
+
+  for (const dir of candidateDirs) {
+    if (entries.length >= maxEntries) break;
+    let dirReal: string;
+    try {
+      dirReal = realpathSync(dir);
+    } catch {
+      continue;
+    }
+    if (!isWithinRoot(rootReal, dirReal)) continue;
+
+    let names: string[];
+    try {
+      names = readdirSync(dirReal).sort();
+    } catch {
+      continue;
+    }
+
+    for (const name of names) {
+      if (entries.length >= maxEntries) break;
+      const target = name.endsWith('.md') ? join(dirReal, name) : join(dirReal, name, 'SKILL.md');
+      const loaded = readBoundedFileWithinRoot(rootReal, target, MAX_HARNESS_FILE_BYTES);
+      if (!loaded || !loaded.text.trim() || seenPaths.has(loaded.realPath)) continue;
+      seenPaths.add(loaded.realPath);
+
+      const { meta, body } = stripMarkdownFrontmatter(loaded.text);
+      const firstLine = body
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? '';
+      entries.push({
+        name: meta.name || name.replace(/\.md$/i, ''),
+        description: (meta.description || firstLine).slice(0, SKILL_DESCRIPTION_CAP),
+        path: loaded.realPath,
+      });
+    }
+  }
+
+  return entries;
+}
+
+function parseJsonObjectSafe(raw: string | undefined): Record<string, unknown> | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Loads real workspace harness state (`AGENTS.md`, `.grantbound/prompt.md`, `.grantbound/progress.md`,
+ * `.grantbound/memory.md`, `skills/*.md`, etc.) from `workspaceDir` with bounded reads and symlink
+ * containment checks. Missing or unreadable files are safely ignored.
+ */
+export function loadWorkspaceHarnessState(workspaceDir: string): HarnessState {
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(workspaceDir);
+  } catch {
+    return emptyHarnessState();
+  }
+
+  const readFirst = (relPaths: readonly string[]): string => {
+    for (const rel of relPaths) {
+      const loaded = readBoundedFileWithinRoot(rootReal, join(rootReal, rel));
+      if (loaded && loaded.text.trim().length > 0) {
+        return loaded.text;
+      }
+    }
+    return '';
+  };
+
+  const agentsMd = readFirst(['AGENTS.md']);
+  const prompt = readFirst(['.grantbound/prompt.md', '.harness/prompt.md']);
+  const progress = readFirst(['.grantbound/progress.md', '.harness/progress.md']);
+
+  const memoryJsonRaw = readFirst(['.grantbound/memory.json', '.harness/memory.json']);
+  const memoryMd = readFirst(['.grantbound/memory.md']);
+  const parsedMemoryJson = parseJsonObjectSafe(memoryJsonRaw);
+  const memory: Record<string, unknown> = {
+    ...(parsedMemoryJson ?? {}),
+    ...(memoryMd ? { markdown: memoryMd } : {}),
+  };
+
+  let featureList: unknown = { features: [] };
+  const featureListRaw = readFirst(['.grantbound/feature-list.json', '.harness/feature_list.json']);
+  if (featureListRaw) {
+    try {
+      featureList = JSON.parse(featureListRaw) as unknown;
+    } catch {
+      featureList = { features: [] };
+    }
+  }
+
+  const skills = readMarkdownCatalog(rootReal, [
+    join(rootReal, 'skills'),
+    join(rootReal, '.grantbound', 'skills'),
+    join(rootReal, '.harness', 'skills'),
+  ]);
+
+  const subagents = readMarkdownCatalog(rootReal, [
+    join(rootReal, '.grantbound', 'agents'),
+    join(rootReal, '.harness', 'agents'),
+  ]);
+
+  return {
+    prompt,
+    progress,
+    memory,
+    featureList,
+    skills,
+    subagents,
+    agentsMd,
+  };
+}
+
 /**
  * Executes a single Workforce bot turn (or resumes a checkpointed turn after human approval)
  * directly through `@grantbound/harness-engine`'s `runAgentLoop`.
@@ -258,8 +508,9 @@ export async function runWorkforceBotTurn(options: RunWorkforceBotTurnOptions): 
   const workspace = new Workspace(options.sandboxRoot);
   mkdirSync(join(options.sandboxRoot, '.harness', 'sessions'), { recursive: true });
   const session = new SessionLog(workspace, options.sessionId);
+  const state = loadWorkspaceHarnessState(options.sandboxRoot);
 
-  let toolCallsExecuted = 0;
+  let toolCallsExecuted = Math.max(0, Math.floor(options.initialToolCallsExecuted ?? 0));
   let dlpRedactions = 0;
 
   const model = new ModelRouterLanguageModel({
@@ -267,6 +518,11 @@ export async function runWorkforceBotTurn(options: RunWorkforceBotTurnOptions): 
     scopeKey: options.scopeKey,
     sensitivity: options.sensitivity,
     preferredEndpointId: options.preferredEndpointId,
+    requireZdr: options.requireZdr,
+    preferredTier: options.preferredTier,
+    timeoutMs: options.timeoutMs,
+    maxTokens: options.maxTokens,
+    initialToolCallsExecuted: toolCallsExecuted,
     budgetPolicy: options.budgetPolicy,
     enableDlp: options.enableDlp ?? true,
     extraSecrets: options.extraSecrets,
@@ -285,11 +541,13 @@ export async function runWorkforceBotTurn(options: RunWorkforceBotTurnOptions): 
     },
   };
 
+  const hasInitialMessages = Boolean(options.initialMessages && options.initialMessages.length > 0);
+
   const result = await runAgentLoop({
     grantbound: options.grantbound,
     coder: options.botSubject,
     workspace,
-    state: emptyHarnessState(),
+    state,
     model,
     goal: options.goal ?? '',
     maxTurns: options.maxTurns ?? 6,
@@ -299,7 +557,7 @@ export async function runWorkforceBotTurn(options: RunWorkforceBotTurnOptions): 
     channel: options.channel,
     purpose: options.purpose,
     onBehalfOf: options.onBehalfOf,
-    initialMessages: options.initialMessages,
+    initialMessages: hasInitialMessages ? options.initialMessages : undefined,
     initialProvenance: options.initialProvenance,
     extraContext: options.extraContext,
     filterCapabilities: options.filterCapabilities,
@@ -311,9 +569,10 @@ export async function runWorkforceBotTurn(options: RunWorkforceBotTurnOptions): 
 
   return {
     ...result,
-    messages: result.messages ?? options.initialMessages,
+    messages: result.messages ?? options.initialMessages ?? [],
     toolCallsExecuted,
     dlpRedactions,
+    harnessState: state,
   };
 }
 

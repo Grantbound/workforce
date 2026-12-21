@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVerify, generateKeyPairSync } from 'node:crypto';
+import { createHash, createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  BudgetCircuitBreaker,
   ModelRouter,
   assertSafeOutboundUrl,
   callBedrockConverse,
@@ -12,7 +13,13 @@ import {
   callVertexGenerateContent,
   clearCloudAuthCaches,
   createServiceAccountJwtAssertion,
+  decodeAwsEventStreamFrame,
+  encodeAwsEventStreamFrame,
+  isCloudMetadataHost,
+  isMulticastOrReservedHost,
+  isPrivateOrLoopbackHost,
   redactText,
+  redactValue,
   resolveAwsCredentials,
   resolveGcpAccessToken,
   signAwsSigV4Headers,
@@ -565,3 +572,799 @@ test('Model router SSRF protection unconditionally blocks cloud IMDS, non-HTTPS 
   const localParsed = await assertSafeOutboundUrl('http://127.0.0.1:11434/v1', { allowHttpLoopback: true });
   assert.equal(localParsed.hostname, '127.0.0.1');
 });
+
+// ============================================================================
+// 6. AWS Bedrock SigV4 Double-Encoding with `:`
+// ============================================================================
+
+test('AWS Bedrock SigV4 double-encodes canonical URI path segments for non-S3 services (model IDs with colons)', () => {
+  const fixedNow = new Date('2026-12-20T15:00:00.000Z');
+  const amzDate = '20261220T150000Z';
+  const dateStamp = '20261220';
+  const body = JSON.stringify({ messages: [{ role: 'user', content: [{ text: 'hello' }] }] });
+  const encodedUrl =
+    'https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse';
+  const rawColonUrl =
+    'https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-3-5-sonnet-20241022-v2:0/converse';
+
+  // Independently compute expected AWS SigV4 signature with double-encoded canonical URI (`%253A`)
+  const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
+  const hmac = (k: Buffer | string, d: string) => createHmac('sha256', k).update(d, 'utf8').digest();
+  const payloadHash = sha256(body);
+  const canonicalHeaders = [
+    'content-type:application/json',
+    'host:bedrock-runtime.us-east-1.amazonaws.com',
+    `x-amz-content-sha256:${payloadHash}`,
+    `x-amz-date:${amzDate}`,
+  ].join('\n') + '\n';
+  const signedHeaders = 'content-type;host;x-amz-content-sha256;x-amz-date';
+  const expectedCanonicalUri = '/model/anthropic.claude-3-5-sonnet-20241022-v2%253A0/converse';
+  const canonicalRequest = ['POST', expectedCanonicalUri, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
+  const scope = `${dateStamp}/us-east-1/bedrock/aws4_request`;
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256(canonicalRequest)].join('\n');
+  const kDate = hmac('AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', dateStamp);
+  const kRegion = hmac(kDate, 'us-east-1');
+  const kService = hmac(kRegion, 'bedrock');
+  const kSigning = hmac(kService, 'aws4_request');
+  const expectedSig = hmac(kSigning, stringToSign).toString('hex');
+
+  const signedFromEncoded = signAwsSigV4Headers({
+    method: 'POST',
+    url: encodedUrl,
+    body,
+    service: 'bedrock',
+    region: 'us-east-1',
+    accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+    secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    now: fixedNow,
+  });
+
+  const signedFromRawColon = signAwsSigV4Headers({
+    method: 'POST',
+    url: rawColonUrl,
+    body,
+    service: 'bedrock',
+    region: 'us-east-1',
+    accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+    secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    now: fixedNow,
+  });
+
+  assert.ok(
+    signedFromEncoded.Authorization?.endsWith(`Signature=${expectedSig}`),
+    `Expected Bedrock double-encoded signature ${expectedSig}, got ${signedFromEncoded.Authorization}`,
+  );
+  assert.equal(signedFromRawColon.Authorization, signedFromEncoded.Authorization);
+
+  // S3 must single-encode (`%3A`), NOT double-encode (`%253A`)
+  const s3Url = 'https://my-bucket.s3.us-east-1.amazonaws.com/path/item:1.json';
+  const s3CanonicalHeaders = [
+    'content-type:application/json',
+    'host:my-bucket.s3.us-east-1.amazonaws.com',
+    `x-amz-content-sha256:${payloadHash}`,
+    `x-amz-date:${amzDate}`,
+  ].join('\n') + '\n';
+  const s3CanonicalReq = ['POST', '/path/item%3A1.json', '', s3CanonicalHeaders, signedHeaders, payloadHash].join('\n');
+  const s3Scope = `${dateStamp}/us-east-1/s3/aws4_request`;
+  const s3StringToSign = ['AWS4-HMAC-SHA256', amzDate, s3Scope, sha256(s3CanonicalReq)].join('\n');
+  const s3ExpectedSig = hmac(hmac(hmac(kDate, 'us-east-1'), 's3'), 'aws4_request');
+  const s3ExpectedHex = hmac(s3ExpectedSig, s3StringToSign).toString('hex');
+
+  const s3Signed = signAwsSigV4Headers({
+    method: 'POST',
+    url: s3Url,
+    body,
+    service: 's3',
+    region: 'us-east-1',
+    accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+    secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    now: fixedNow,
+  });
+  assert.ok(s3Signed.Authorization?.endsWith(`Signature=${s3ExpectedHex}`));
+});
+
+// ============================================================================
+// 7. AWS Bedrock EventStream Binary Frame Streaming & Fallback
+// ============================================================================
+
+test('Bedrock converse-stream decodes chunked AWS EventStream binary frames with text deltas, toolUse, and usage', async () => {
+  const frames = [
+    encodeAwsEventStreamFrame(
+      { ':message-type': 'event', ':event-type': 'messageStart', ':content-type': 'application/json' },
+      JSON.stringify({ role: 'assistant' }),
+    ),
+    encodeAwsEventStreamFrame(
+      { ':message-type': 'event', ':event-type': 'contentBlockDelta', ':content-type': 'application/json' },
+      JSON.stringify({ contentBlockIndex: 0, delta: { text: 'Inspecting ' } }),
+    ),
+    encodeAwsEventStreamFrame(
+      { ':message-type': 'event', ':event-type': 'contentBlockDelta', ':content-type': 'application/json' },
+      JSON.stringify({ contentBlockIndex: 0, delta: { text: 'repo files...' } }),
+    ),
+    encodeAwsEventStreamFrame(
+      { ':message-type': 'event', ':event-type': 'contentBlockStart', ':content-type': 'application/json' },
+      JSON.stringify({
+        contentBlockIndex: 1,
+        start: { toolUse: { toolUseId: 'tooluse_bdrk_1', name: 'workspace_read' } },
+      }),
+    ),
+    encodeAwsEventStreamFrame(
+      { ':message-type': 'event', ':event-type': 'contentBlockDelta', ':content-type': 'application/json' },
+      JSON.stringify({ contentBlockIndex: 1, delta: { toolUse: { input: '{"pa' } } }),
+    ),
+    encodeAwsEventStreamFrame(
+      { ':message-type': 'event', ':event-type': 'contentBlockDelta', ':content-type': 'application/json' },
+      JSON.stringify({ contentBlockIndex: 1, delta: { toolUse: { input: 'th":"README.md"}' } } }),
+    ),
+    encodeAwsEventStreamFrame(
+      { ':message-type': 'event', ':event-type': 'metadata', ':content-type': 'application/json' },
+      JSON.stringify({ usage: { inputTokens: 64, outputTokens: 29 } }),
+    ),
+  ];
+
+  // Concatenate and slice into tiny 7-byte network chunks to verify boundary-spanning decoding
+  const combined = Buffer.concat(frames);
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+
+  try {
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      capturedUrl = String(url);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < combined.length; i += 7) {
+            controller.enqueue(combined.subarray(i, Math.min(combined.length, i + 7)));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'application/vnd.amazon.eventstream' },
+      });
+    }) as typeof fetch;
+
+    const router = new ModelRouter([
+      {
+        id: 'bedrock-stream',
+        label: 'Bedrock Claude',
+        provider: 'bedrock',
+        model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+        baseUrl: 'https://93.184.216.34',
+        apiKey: 'bedrock-bearer-token',
+        sovereignVpcOnly: true,
+      },
+    ]);
+
+    const deltas: string[] = [];
+    const res = await router.complete({
+      scopeKey: 'bot:bedrock-stream',
+      messages: [{ role: 'user', content: 'Check README.md' }],
+      tools: SAMPLE_TOOLS,
+      onTextDelta: (d) => deltas.push(d),
+    });
+
+    assert.equal(
+      capturedUrl,
+      'https://93.184.216.34/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse-stream',
+    );
+    assert.equal(res.streamed, true);
+    assert.equal(res.text, 'Inspecting repo files...');
+    assert.deepEqual(deltas, ['Inspecting ', 'repo files...']);
+    assert.equal(res.toolCalls.length, 1);
+    assert.deepEqual(res.toolCalls[0], {
+      id: 'tooluse_bdrk_1',
+      name: 'workspace_read',
+      arguments: { path: 'README.md' },
+    });
+    assert.equal(res.usage.inputTokens, 64);
+    assert.equal(res.usage.outputTokens, 29);
+
+    // Verify JSON fallback when response isn't eventstream (still emits onTextDelta, streamed: false)
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          output: { message: { content: [{ text: 'Fallback JSON reply' }] } },
+          usage: { inputTokens: 11, outputTokens: 6 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    const fallbackDeltas: string[] = [];
+    const fallbackRes = await callBedrockConverse(
+      {
+        id: 'bedrock-fallback',
+        label: 'Bedrock',
+        provider: 'bedrock',
+        model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+        baseUrl: 'https://93.184.216.34',
+        apiKey: 'bedrock-bearer-token',
+        sovereignVpcOnly: true,
+      },
+      [{ role: 'user', content: 'Hi' }],
+      [],
+      undefined,
+      (d) => fallbackDeltas.push(d),
+    );
+    assert.equal(fallbackRes.streamed, false);
+    assert.equal(fallbackRes.text, 'Fallback JSON reply');
+    assert.deepEqual(fallbackDeltas, ['Fallback JSON reply']);
+
+    // Verify CRC corruption detection in EventStream frame decoder
+    const validFrame = encodeAwsEventStreamFrame({ ':message-type': 'event' }, '{}');
+    const corrupted = new Uint8Array(validFrame);
+    corrupted[corrupted.length - 1] = (corrupted[corrupted.length - 1] ?? 0) ^ 0xff;
+    assert.throws(() => decodeAwsEventStreamFrame(corrupted), /BEDROCK_EVENTSTREAM_CRC_MISMATCH/);
+
+    // Verify EventStream exception frame surfaces error
+    const errFrame = encodeAwsEventStreamFrame(
+      { ':message-type': 'exception', ':exception-type': 'throttlingException' },
+      JSON.stringify({ message: 'Rate exceeded' }),
+    );
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array(errFrame), {
+        status: 200,
+        headers: { 'Content-Type': 'application/vnd.amazon.eventstream' },
+      })) as typeof fetch;
+    await assert.rejects(
+      () =>
+        callBedrockConverse(
+          {
+            id: 'bedrock-err',
+            label: 'Bedrock',
+            provider: 'bedrock',
+            model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+            baseUrl: 'https://93.184.216.34',
+            apiKey: 'bedrock-bearer-token',
+            sovereignVpcOnly: true,
+          },
+          [{ role: 'user', content: 'Hi' }],
+          [],
+          undefined,
+          () => {},
+        ),
+      /BEDROCK_STREAM_EXCEPTION_throttlingException/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// ============================================================================
+// 8. Scoped AWS / GCP Credential Caches
+// ============================================================================
+
+test('AWS and GCP credential caches are keyed by region/endpoint/roleArn and credentialsPath/SA/scope', async () => {
+  clearCloudAuthCaches();
+  const prevRole = process.env.AWS_ROLE_ARN;
+  const prevTokFile = process.env.AWS_WEB_IDENTITY_TOKEN_FILE;
+  const prevAccess = process.env.AWS_ACCESS_KEY_ID;
+  const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+  const prevGcpCreds = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+
+  try {
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+    process.env.AWS_WEB_IDENTITY_TOKEN_FILE = '/tmp/fake-oidc-token';
+
+    let awsCalls = 0;
+    const awsHook = async ({ region, roleArn }: { region: string; roleArn: string }) => {
+      awsCalls += 1;
+      return {
+        accessKeyId: `ASIA_${region}_${roleArn.slice(-4)}`,
+        secretAccessKey: `secret_${region}`,
+        sessionToken: `tok_${awsCalls}`,
+        expirationMs: Date.now() + 600_000,
+      };
+    };
+
+    const east1 = await resolveAwsCredentials({
+      region: 'us-east-1',
+      roleArn: 'arn:aws:iam::111111111111:role/roleA',
+      endpoint: 'https://vpce-a.bedrock.internal',
+      hooks: { resolveWebIdentity: awsHook, enableMetadataFallback: false },
+    });
+    const east1Cached = await resolveAwsCredentials({
+      region: 'us-east-1',
+      roleArn: 'arn:aws:iam::111111111111:role/roleA',
+      endpoint: 'https://vpce-a.bedrock.internal',
+      hooks: { resolveWebIdentity: awsHook, enableMetadataFallback: false },
+    });
+    const west2 = await resolveAwsCredentials({
+      region: 'us-west-2',
+      roleArn: 'arn:aws:iam::111111111111:role/roleB',
+      endpoint: 'https://vpce-b.bedrock.internal',
+      hooks: { resolveWebIdentity: awsHook, enableMetadataFallback: false },
+    });
+
+    assert.equal(east1?.sessionToken, 'tok_1');
+    assert.equal(east1Cached?.sessionToken, 'tok_1', 'Same AWS scope should hit cache');
+    assert.equal(west2?.sessionToken, 'tok_2', 'Different region/roleArn/endpoint must not reuse cached AWS creds');
+    assert.equal(awsCalls, 2);
+
+    // GCP cache scoping by credentialsPath and endpoint
+    let gcpCalls = 0;
+    const gcpHook = async ({ credentialsPath }: { credentialsPath: string }) => {
+      gcpCalls += 1;
+      return {
+        accessToken: `ya29.${credentialsPath}.${gcpCalls}`,
+        expiresAtMs: Date.now() + 600_000,
+      };
+    };
+
+    const saA1 = await resolveGcpAccessToken({
+      credentialsPath: '/etc/gcp/sa-a.json',
+      endpoint: 'https://us-central1-aiplatform.googleapis.com',
+      hooks: { resolveServiceAccount: gcpHook, enableMetadataFallback: false },
+    });
+    const saA2 = await resolveGcpAccessToken({
+      credentialsPath: '/etc/gcp/sa-a.json',
+      endpoint: 'https://us-central1-aiplatform.googleapis.com',
+      hooks: { resolveServiceAccount: gcpHook, enableMetadataFallback: false },
+    });
+    const saB = await resolveGcpAccessToken({
+      credentialsPath: '/etc/gcp/sa-b.json',
+      endpoint: 'https://europe-west4-aiplatform.googleapis.com',
+      hooks: { resolveServiceAccount: gcpHook, enableMetadataFallback: false },
+    });
+
+    assert.equal(saA1?.accessToken, 'ya29./etc/gcp/sa-a.json.1');
+    assert.equal(saA2?.accessToken, 'ya29./etc/gcp/sa-a.json.1', 'Same GCP scope should hit cache');
+    assert.equal(saB?.accessToken, 'ya29./etc/gcp/sa-b.json.2', 'Different GCP credentialsPath/endpoint must not reuse cached token');
+    assert.equal(gcpCalls, 2);
+  } finally {
+    clearCloudAuthCaches();
+    if (prevRole !== undefined) process.env.AWS_ROLE_ARN = prevRole;
+    else delete process.env.AWS_ROLE_ARN;
+    if (prevTokFile !== undefined) process.env.AWS_WEB_IDENTITY_TOKEN_FILE = prevTokFile;
+    else delete process.env.AWS_WEB_IDENTITY_TOKEN_FILE;
+    if (prevAccess !== undefined) process.env.AWS_ACCESS_KEY_ID = prevAccess;
+    else delete process.env.AWS_ACCESS_KEY_ID;
+    if (prevSecret !== undefined) process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
+    else delete process.env.AWS_SECRET_ACCESS_KEY;
+    if (prevGcpCreds !== undefined) process.env.GOOGLE_APPLICATION_CREDENTIALS = prevGcpCreds;
+    else delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  }
+});
+
+// ============================================================================
+// 9. DLP Redaction of toolCalls[].arguments
+// ============================================================================
+
+test('DLP recursively redacts secrets/PII inside m.toolCalls[].arguments and counts them in dlpRedactions', async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedBody: Record<string, unknown> | undefined;
+
+  // Verify redactValue directly on nested objects/arrays
+  const nested = {
+    query: 'ssn=123-45-6789',
+    items: ['safe', { conn: 'postgresql://app:SuperSecret1!@db.local:5432/main', key: 'AKIA1234567890ABCDEF' }],
+    count: 42,
+  };
+  const rv = redactValue(nested, [{ name: 'CUSTOM', value: 'TOP_SECRET_VALUE_999' }]);
+  assert.equal(rv.totalRedactions, 3);
+  assert.equal(rv.value.query, 'ssn=[REDACTED:SSN]');
+  assert.equal((rv.value.items[1] as { conn: string }).conn, '[REDACTED:DB_URI]');
+  assert.equal((rv.value.items[1] as { key: string }).key, '[REDACTED:AWS_KEY]');
+  // Ensure caller object was not mutated
+  assert.equal(nested.query, 'ssn=123-45-6789');
+
+  try {
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Done' } }],
+          usage: { prompt_tokens: 20, completion_tokens: 5 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const router = new ModelRouter([
+      {
+        id: 'openai-dlp',
+        label: 'OpenAI DLP',
+        provider: 'openai-compat',
+        model: 'gpt-4.1',
+        baseUrl: 'https://93.184.216.34/v1',
+        apiKey: 'sk-test',
+        sovereignVpcOnly: false,
+      },
+    ]);
+
+    const originalArgs = {
+      customerSsn: '987-65-4321',
+      nested: {
+        tokens: ['AKIAABCDEFGHIJKLMNOP', 'CUSTOM_VAULT_SECRET_88'],
+      },
+    };
+    const res = await router.complete({
+      scopeKey: 'bot:dlp-tools',
+      enableDlp: true,
+      extraSecrets: [{ name: 'VAULT', value: 'CUSTOM_VAULT_SECRET_88' }],
+      messages: [
+        { role: 'user', content: 'Look up SSN 111-22-3333' },
+        {
+          role: 'assistant',
+          content: 'Calling lookup',
+          toolCalls: [{ id: 'call_1', name: 'crm_lookup', arguments: originalArgs }],
+        },
+        { role: 'tool', toolCallId: 'call_1', toolName: 'crm_lookup', content: '{"ok":true}' },
+      ],
+    });
+
+    // 1 redaction in user message + 3 redactions in toolCalls[0].arguments = 4 total
+    assert.equal(res.dlpRedactions, 4);
+    assert.equal(router.getDlpStats().totalRedactions, 4);
+
+    // Verify outbound wire payload had zero unredacted secrets
+    const wireStr = JSON.stringify(capturedBody);
+    for (const secret of ['111-22-3333', '987-65-4321', 'AKIAABCDEFGHIJKLMNOP', 'CUSTOM_VAULT_SECRET_88']) {
+      assert.equal(wireStr.includes(secret), false, `Leaked secret in outbound payload: ${secret}`);
+    }
+    assert.ok(wireStr.includes('[REDACTED:SSN]'));
+    assert.ok(wireStr.includes('[REDACTED:AWS_KEY]'));
+    assert.ok(wireStr.includes('[REDACTED:SECRET:VAULT]'));
+    // Original caller arguments remain untouched
+    assert.equal(originalArgs.customerSsn, '987-65-4321');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// ============================================================================
+// 10. SSRF Hardening: DNS Fail-Closed, Expanded IPv6 IMDS, Multicast/Reserved
+// ============================================================================
+
+test('SSRF fails closed on DNS lookup errors, catches expanded IPv6 IMDS, and blocks IPv6/IPv4 multicast and reserved ranges', async () => {
+  // Expanded IPv6 AWS IMDS and IPv4-mapped/NAT64 IMDS forms
+  for (const host of [
+    'fd00:ec2::254',
+    'fd00:0ec2::254',
+    'fd00:0ec2:0000:0000:0000:0000:0000:0254',
+    'FD00:0EC2:0:0:0:0:0:254',
+    '0:0:0:0:0:ffff:169.254.169.254',
+    '0000:0000:0000:0000:0000:ffff:a9fe:a9fe',
+    '64:ff9b::169.254.169.254',
+  ]) {
+    assert.equal(isCloudMetadataHost(host), true, `Expected isCloudMetadataHost("${host}") to be true`);
+    assert.throws(
+      () => validateOutboundUrlSync(`https://[${host}]/latest/meta-data/`, { allowPrivateVpc: true }),
+      /SSRF_IMDS_BLOCKED/,
+      `Expected IMDS URL blocked for ${host}`,
+    );
+  }
+
+  // IPv6 multicast (ff00::/8) and IPv4 multicast/reserved (>= 224.0.0.0) blocked unconditionally
+  for (const host of ['ff00::1', 'ff02::1', 'ff0e::1234', '224.0.0.1', '239.255.255.250', '240.0.0.1', '255.255.255.255']) {
+    assert.equal(isMulticastOrReservedHost(host), true, `Expected multicast/reserved host: ${host}`);
+    assert.equal(isPrivateOrLoopbackHost(host), true, `Expected private/special host: ${host}`);
+    const url = host.includes(':') ? `https://[${host}]/v1` : `https://${host}/v1`;
+    assert.throws(
+      () => validateOutboundUrlSync(url, { allowPrivateVpc: true, allowHttpLoopback: true }),
+      /SSRF_RESERVED_HOST_BLOCKED/,
+      `Expected multicast/reserved URL blocked: ${url}`,
+    );
+  }
+
+  // Fail closed when DNS lookup fails (injected resolver error)
+  await assert.rejects(
+    () =>
+      assertSafeOutboundUrl('https://llm.internal.example/v1', {
+        dnsLookup: async () => {
+          throw new Error('ENOTFOUND');
+        },
+      }),
+    /SSRF_DNS_RESOLUTION_FAILED/,
+  );
+
+  // Fail closed when DNS returns empty record set
+  await assert.rejects(
+    () =>
+      assertSafeOutboundUrl('https://empty-dns.example/v1', {
+        dnsLookup: async () => [],
+      }),
+    /SSRF_DNS_RESOLUTION_FAILED/,
+  );
+
+  // Fail closed on real NXDOMAIN (.invalid per RFC 2606)
+  await assert.rejects(
+    () => assertSafeOutboundUrl('https://does-not-exist-grantbound.invalid/v1'),
+    /SSRF_DNS_RESOLUTION_FAILED/,
+  );
+
+  // DNS resolving to expanded IPv6 IMDS or multicast is blocked
+  await assert.rejects(
+    () =>
+      assertSafeOutboundUrl('https://rebind-imds.example/v1', {
+        allowPrivateVpc: true,
+        dnsLookup: async () => [{ address: 'fd00:0ec2:0000:0000:0000:0000:0000:0254' }],
+      }),
+    /SSRF_DNS_IMDS_BLOCKED/,
+  );
+
+  await assert.rejects(
+    () =>
+      assertSafeOutboundUrl('https://rebind-mcast.example/v1', {
+        allowPrivateVpc: true,
+        dnsLookup: async () => [{ address: 'ff02::1' }],
+      }),
+    /SSRF_DNS_RESERVED_BLOCKED/,
+  );
+
+  // Public DNS resolution passes
+  const safe = await assertSafeOutboundUrl('https://safe-api.example/v1', {
+    dnsLookup: async () => [{ address: '93.184.216.34' }],
+  });
+  assert.equal(safe.hostname, 'safe-api.example');
+});
+
+// ============================================================================
+// 11. Streaming & Provider Fixes (stream_options, JSON fallback, mid-stream no-retry,
+//     configurable maxTokens, Gemini VPC + toolCallId, BudgetCircuitBreaker eviction)
+// ============================================================================
+
+test('OpenAI sends stream_options.include_usage, JSON fallbacks emit onTextDelta, and mid-stream failures never retry or failover', async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1. OpenAI streaming sends stream_options.include_usage and handles usage: null chunks
+    let openAiBody: Record<string, unknown> | undefined;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      openAiBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return createSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Hi' } }], usage: null })}\n\n`,
+        `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 17, completion_tokens: 3 } })}\n\n`,
+        'data: [DONE]\n\n',
+      ]);
+    }) as typeof fetch;
+
+    const openAiRouter = new ModelRouter([
+      {
+        id: 'oa-1',
+        label: 'OpenAI',
+        provider: 'openai-compat',
+        model: 'gpt-4.1',
+        baseUrl: 'https://93.184.216.34/v1',
+        sovereignVpcOnly: false,
+      },
+    ]);
+    const oaRes = await openAiRouter.complete({
+      scopeKey: 'bot:stream-opts',
+      messages: [{ role: 'user', content: 'Hi' }],
+      onTextDelta: () => {},
+    });
+    assert.deepEqual(openAiBody?.stream_options, { include_usage: true });
+    assert.equal(oaRes.usage.inputTokens, 17);
+    assert.equal(oaRes.usage.outputTokens, 3);
+
+    // 2. Non-SSE JSON fallback emits onTextDelta for OpenAI & Anthropic
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Non-SSE OpenAI text' } }],
+          usage: { prompt_tokens: 8, completion_tokens: 4 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    const oaJsonDeltas: string[] = [];
+    const oaJsonRes = await openAiRouter.complete({
+      scopeKey: 'bot:oa-json-fallback',
+      messages: [{ role: 'user', content: 'Hi' }],
+      onTextDelta: (d) => oaJsonDeltas.push(d),
+    });
+    assert.equal(oaJsonRes.streamed, false);
+    assert.deepEqual(oaJsonDeltas, ['Non-SSE OpenAI text']);
+
+    // Anthropic non-SSE JSON fallback + configurable maxTokens
+    const capturedAnthropicBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedAnthropicBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          content: [{ type: 'text', text: 'Non-SSE Anthropic text' }],
+          usage: { input_tokens: 9, output_tokens: 5 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const anthropicRouter = new ModelRouter([
+      {
+        id: 'ant-default',
+        label: 'Anthropic Default',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        baseUrl: 'https://93.184.216.34',
+        apiKey: 'sk-ant-test',
+        sovereignVpcOnly: false,
+      },
+      {
+        id: 'ant-custom',
+        label: 'Anthropic Custom',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        baseUrl: 'https://93.184.216.34',
+        apiKey: 'sk-ant-test',
+        sovereignVpcOnly: false,
+        maxTokens: 8192,
+      },
+    ]);
+
+    const antJsonDeltas: string[] = [];
+    const antRes1 = await anthropicRouter.complete({
+      scopeKey: 'bot:ant-maxtokens',
+      preferredEndpointId: 'ant-default',
+      messages: [{ role: 'user', content: 'Hi' }],
+      onTextDelta: (d) => antJsonDeltas.push(d),
+    });
+    assert.equal(antRes1.streamed, false);
+    assert.deepEqual(antJsonDeltas, ['Non-SSE Anthropic text']);
+    assert.equal(capturedAnthropicBodies[0]?.max_tokens, 4096, 'Anthropic should default max_tokens to 4096');
+
+    await anthropicRouter.complete({
+      scopeKey: 'bot:ant-maxtokens',
+      preferredEndpointId: 'ant-custom',
+      messages: [{ role: 'user', content: 'Hi' }],
+    });
+    assert.equal(capturedAnthropicBodies[1]?.max_tokens, 8192, 'Anthropic should respect endpoint.maxTokens');
+
+    await anthropicRouter.complete({
+      scopeKey: 'bot:ant-maxtokens',
+      preferredEndpointId: 'ant-custom',
+      maxTokens: 16384,
+      messages: [{ role: 'user', content: 'Hi' }],
+    });
+    assert.equal(
+      capturedAnthropicBodies[2]?.max_tokens,
+      16384,
+      'ModelTurnRequest.maxTokens should override endpoint.maxTokens',
+    );
+
+    // 3. Mid-stream error AFTER emitting a text delta must NOT retry or failover to secondary endpoint
+    let fetchAttempts = 0;
+    globalThis.fetch = (async () => {
+      fetchAttempts += 1;
+      const encoder = new TextEncoder();
+      let pulled = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          if (pulled === 1) {
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Partial ' } }] })}\n\n`),
+            );
+          } else {
+            controller.error(new Error('ECONNRESET: stream dropped mid-flight'));
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }) as typeof fetch;
+
+    const failoverRouter = new ModelRouter([
+      {
+        id: 'primary-oa',
+        label: 'Primary',
+        provider: 'openai-compat',
+        model: 'gpt-4.1',
+        baseUrl: 'https://93.184.216.34/v1',
+        sovereignVpcOnly: false,
+      },
+      {
+        id: 'backup-oa',
+        label: 'Backup',
+        provider: 'openai-compat',
+        model: 'gpt-4.1-mini',
+        baseUrl: 'https://93.184.216.34/v1',
+        sovereignVpcOnly: false,
+      },
+    ]);
+
+    const midStreamDeltas: string[] = [];
+    await assert.rejects(
+      () =>
+        failoverRouter.complete({
+          scopeKey: 'bot:mid-stream-no-retry',
+          messages: [{ role: 'user', content: 'Stream something' }],
+          onTextDelta: (d) => midStreamDeltas.push(d),
+        }),
+      /ECONNRESET/,
+    );
+    assert.deepEqual(midStreamDeltas, ['Partial ']);
+    assert.equal(fetchAttempts, 1, 'Must not retry or failover once onTextDelta has emitted a chunk');
+
+    // 4. Gemini respects endpoint.sovereignVpcOnly and preserves toolCallId metadata in buildGeminiContents
+    let capturedGeminiBody: Record<string, unknown> | undefined;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedGeminiBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Gemini VPC OK' }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const gemVpcRes = await callGeminiGenerateContent(
+      {
+        id: 'gemini-vpc',
+        label: 'Gemini VPC Proxy',
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
+        baseUrl: 'https://10.20.30.40/v1beta',
+        apiKey: 'AIzaVpcTest',
+        sovereignVpcOnly: true,
+      },
+      [
+        { role: 'user', content: 'Read file' },
+        {
+          role: 'assistant',
+          content: '',
+          toolCalls: [{ id: 'gem_call_42', name: 'workspace_read', arguments: { path: 'a.md' } }],
+        },
+        { role: 'tool', toolCallId: 'gem_call_42', content: '{"content":"hello"}' },
+      ],
+      SAMPLE_TOOLS,
+    );
+    assert.equal(gemVpcRes.text, 'Gemini VPC OK');
+    const contents = capturedGeminiBody?.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+    assert.deepEqual(contents[1]?.parts[0], {
+      functionCall: { id: 'gem_call_42', name: 'workspace_read', args: { path: 'a.md' } },
+    });
+    assert.deepEqual(contents[2]?.parts[0], {
+      functionResponse: { id: 'gem_call_42', name: 'workspace_read', response: { content: 'hello' } },
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('BudgetCircuitBreaker evicts oldest days and idle zero-spend scopes first instead of dropping active today scopes', () => {
+  const breaker = new BudgetCircuitBreaker({ maxTrackedScopes: 3 });
+  const day1 = new Date('2026-12-18T12:00:00Z');
+  const day2 = new Date('2026-12-19T12:00:00Z');
+  const day3 = new Date('2026-12-20T12:00:00Z');
+
+  breaker.recordUsage('scope-day1', 100, 50, 1.0, day1);
+  breaker.recordUsage('scope-day2', 100, 50, 1.0, day2);
+  breaker.recordUsage('scope-today-active', 500, 200, 4.5, day3);
+
+  // Adding a second today scope exceeds maxTrackedScopes=3; day1/day2 must be evicted, NOT scope-today-active
+  breaker.recordUsage('scope-today-2', 100, 50, 0.5, day3);
+  const snap1 = breaker.snapshot();
+  assert.equal('scope-day1' in snap1, false, 'Stale day1 scope should be evicted');
+  assert.equal('scope-day2' in snap1, false, 'Stale day2 scope should be evicted');
+  assert.equal(snap1['scope-today-active']?.estimatedUsd, 4.5);
+  assert.equal(snap1['scope-today-2']?.estimatedUsd, 0.5);
+
+  // Read-only checkBudget calls on unseen scopes must NOT create entries or evict active today scopes
+  for (let i = 0; i < 10; i++) {
+    const check = breaker.checkBudget(`probe-${i}`, 0, { maxDailyUsd: 5.0 }, day3);
+    assert.equal(check.allowed, true);
+  }
+  assert.equal(breaker.snapshot()['scope-today-active']?.estimatedUsd, 4.5);
+
+  // Idle zero-spend scope created via getUsage should be evicted BEFORE active spend scopes
+  breaker.getUsage('scope-idle-zero', day3);
+  breaker.recordUsage('scope-today-3', 50, 50, 0.25, day3);
+  const snap2 = breaker.snapshot();
+  assert.equal('scope-idle-zero' in snap2, false, 'Zero-spend idle scope should be evicted before active spend scopes');
+  assert.equal(snap2['scope-today-active']?.estimatedUsd, 4.5);
+  assert.equal(snap2['scope-today-2']?.estimatedUsd, 0.5);
+  assert.equal(snap2['scope-today-3']?.estimatedUsd, 0.25);
+
+  // Touching scope-today-active keeps it freshest so LRU evicts scope-today-2, not scope-today-active
+  assert.equal(breaker.checkBudget('scope-today-active', 0, { maxDailyUsd: 5.0 }, day3).allowed, true);
+  breaker.recordUsage('scope-today-4', 10, 10, 0.1, day3);
+  const snap3 = breaker.snapshot();
+  assert.equal(snap3['scope-today-active']?.estimatedUsd, 4.5, 'Recently active scope must survive LRU eviction');
+  assert.equal('scope-today-2' in snap3, false, 'Least-recently-used scope should be evicted when all scopes are active');
+});
+

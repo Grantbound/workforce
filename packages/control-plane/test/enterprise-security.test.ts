@@ -191,10 +191,13 @@ test('ConnectorRegistry enforces SSRF on custom MCP servers, AccessRequest workf
     /MCP_HTTPS_REQUIRED|MCP_SSRF_IMDS_BLOCKED/,
   );
 
-  // Snowflake starts disabled & ungranted -> AccessRequest -> Approve -> Ready
+  // Snowflake starts disabled & ungranted -> AccessRequest -> Approve -> not_connected until credential configured -> Ready
   assert.equal(reg.resolveAccessState('usr_alice', 'bot_1', 'snowflake'), 'disabled');
   const req = reg.fileAccessRequest('acme', 'usr_alice', 'bot_1', 'snowflake', 'Need Q4 revenue read');
+  assert.equal(reg.resolveAccessState('usr_alice', 'bot_1', 'snowflake'), 'pending_admin_approval');
   reg.approveAccessRequest(req.id);
+  assert.equal(reg.resolveAccessState('usr_alice', 'bot_1', 'snowflake'), 'not_connected');
+  reg.storeSharedCredential('snowflake', { accessToken: 'sf-service-token' });
   assert.equal(reg.resolveAccessState('usr_alice', 'bot_1', 'snowflake'), 'ready');
 
   // searchTools returns ONLY tools granted to bot_1 (never ungranted Salesforce tools)

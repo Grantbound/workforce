@@ -4,7 +4,7 @@ import { SetupWizard } from './SetupWizard';
 import { usePwa } from './usePwa';
 import { useWorkspaceRealtime } from './useWorkspaceRealtime';
 import { cleanDirectChannelName, formatApprovalTitle, getPrimaryRole } from './friendly';
-import { workforceApi } from './api';
+import { setActiveOrgId, workforceApi } from './api';
 import {
   PREF_SHOW_COMPUTER_KEY,
   PREF_THEME_KEY,
@@ -17,6 +17,7 @@ import {
   type ComputerSnapshot,
   type ConnectorItem,
   type IdpMeta,
+  type Memory,
   type MessagingBridgeSnapshot,
   type ModelEndpoint,
   type NavTab,
@@ -33,7 +34,7 @@ import { ConnectorsPanel } from './components/ConnectorsPanel';
 import { AutomationsPanel } from './components/AutomationsPanel';
 import { SecurityPanel } from './components/SecurityPanel';
 import { SettingsPanel } from './components/SettingsPanel';
-import { ChannelModal, CreateBotModal, EditBotModal } from './components/BotsPanel';
+import { ChannelModal, CreateBotModal, EditBotModal, ImportBotYamlModal } from './components/BotsPanel';
 import {
   AddIdpModal,
   AddMcpModal,
@@ -73,9 +74,10 @@ export function App() {
   // Modal coordination state
   const [installModalOpen, setInstallModalOpen] = useState(false);
   const [createBotOpen, setCreateBotOpen] = useState(false);
+  const [importBotOpen, setImportBotOpen] = useState(false);
   const [channelModal, setChannelModal] = useState<{ mode: 'create' } | { mode: 'edit'; channel: Channel } | null>(null);
   const [editBotId, setEditBotId] = useState<string | null>(null);
-  const [addIdpOpen, setAddIdpOpen] = useState(false);
+  const [idpModal, setIdpModal] = useState<{ mode: 'create' } | { mode: 'edit'; provider: IdpMeta } | null>(null);
   const [backupOpen, setBackupOpen] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [createUserOpen, setCreateUserOpen] = useState(false);
@@ -104,6 +106,7 @@ export function App() {
         return;
       }
       if (!ok) return;
+      if (data.orgId) setActiveOrgId(data.orgId);
       setState(data);
       hydrateActiveRunsRef.current(data.activeRuns);
       if (data.activeUser && data.activeUser.id !== uid) setUserId(data.activeUser.id);
@@ -116,6 +119,7 @@ export function App() {
   const realtime = useWorkspaceRealtime({
     authenticated,
     isOnline: pwa.isOnline,
+    orgId: state?.orgId,
     activeChannelId,
     userId,
     channels: state?.channels,
@@ -143,9 +147,10 @@ export function App() {
       if (e.key !== 'Escape') return;
       if (installModalOpen) setInstallModalOpen(false);
       else if (createBotOpen) setCreateBotOpen(false);
+      else if (importBotOpen) setImportBotOpen(false);
       else if (channelModal !== null) setChannelModal(null);
       else if (editBotId) setEditBotId(null);
-      else if (addIdpOpen) setAddIdpOpen(false);
+      else if (idpModal !== null) setIdpModal(null);
       else if (backupOpen) setBackupOpen(false);
       else if (restoreOpen) setRestoreOpen(false);
       else if (createUserOpen) setCreateUserOpen(false);
@@ -158,7 +163,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    installModalOpen, createBotOpen, channelModal, editBotId, addIdpOpen,
+    installModalOpen, createBotOpen, importBotOpen, channelModal, editBotId, idpModal,
     backupOpen, restoreOpen, createUserOpen, addModelOpen, addMcpOpen,
     routineModal, bridgeModal, drawerOpen,
   ]);
@@ -382,9 +387,14 @@ export function App() {
     if ('Notification' in window && Notification.permission === 'default') {
       await Notification.requestPermission().catch(() => {});
     }
-    const { ok } = await workforceApi.registerPush(userId, pwa.isInstalled);
+    const swReg = await pwa.getSwRegistration();
+    const { ok, data } = await workforceApi.registerPush(userId, pwa.isInstalled, swReg);
     if (ok) {
-      notify('Browser alerts enabled for approval requests.');
+      notify(
+        data.persistent
+          ? 'Web Push alerts enabled (VAPID subscription active).'
+          : 'Browser alerts enabled for approval requests.',
+      );
       await refreshState(userId);
     } else {
       notify('Could not enable browser alerts.');
@@ -657,6 +667,8 @@ export function App() {
                 await refreshState(userId);
               })
             }
+            onRefreshState={() => refreshState(userId)}
+            onNotify={notify}
           />
         )}
 
@@ -676,6 +688,7 @@ export function App() {
         {tab === 'apps' && (
           <ConnectorsPanel
             state={state}
+            userId={userId}
             botById={botById}
             manageableBots={manageableBots}
             isAdmin={isAdmin}
@@ -766,6 +779,8 @@ export function App() {
                 if (ok) await refreshState(userId);
               });
             }}
+            onRefresh={() => refreshState(userId)}
+            onNotify={notify}
           />
         )}
 
@@ -811,6 +826,13 @@ export function App() {
                 await refreshState(userId);
               })
             }
+            onDeleteMemory={(m: Memory) => {
+              if (!window.confirm('Permanently delete this saved knowledge item? This action cannot be undone.')) return;
+              void workforceApi.deleteMemory(m.id).then(async ({ ok, data }) => {
+                notify(ok ? 'Permanently deleted saved knowledge item.' : data.detail ?? data.error ?? 'Could not delete saved knowledge.');
+                if (ok) await refreshState(userId);
+              });
+            }}
           />
         )}
 
@@ -855,7 +877,15 @@ export function App() {
             onOpenEditBot={(bot) => setEditBotId(bot.id)}
             onOpenBackup={() => setBackupOpen(true)}
             onOpenRestore={() => setRestoreOpen(true)}
-            onOpenAddIdp={() => setAddIdpOpen(true)}
+            onOpenAddIdp={() => setIdpModal({ mode: 'create' })}
+            onOpenEditIdp={(idp) => setIdpModal({ mode: 'edit', provider: idp })}
+            onDeleteIdp={(idp) => {
+              if (!window.confirm(`Delete SSO provider "${idp.name}"?`)) return;
+              void workforceApi.deleteIdp(idp.id).then(async ({ ok, data }) => {
+                notify(ok ? `Deleted SSO provider "${idp.name}".` : `Could not delete SSO provider: ${data.detail ?? data.error ?? 'Admin role required'}`);
+                if (ok) await refreshState(userId);
+              });
+            }}
             onPauseAllCoworkers={() => {
               if (!window.confirm('Pause all AI coworkers and stop their active computers? You can resume them anytime from Settings.')) return;
               void workforceApi.pauseAllCoworkers(userId).then(async ({ ok, data }) => {
@@ -893,6 +923,10 @@ export function App() {
           userId={userId}
           isAdmin={isAdmin}
           onClose={() => setCreateBotOpen(false)}
+          onOpenImportYaml={() => {
+            setCreateBotOpen(false);
+            setImportBotOpen(true);
+          }}
           onCreated={async (bot, channel) => {
             setCreateBotOpen(false);
             await refreshState(userId);
@@ -901,6 +935,18 @@ export function App() {
               setTab('workspace');
             }
             notify(`Created coworker "${bot.name}".`);
+          }}
+          onNotify={notify}
+        />
+      )}
+
+      {importBotOpen && (
+        <ImportBotYamlModal
+          onClose={() => setImportBotOpen(false)}
+          onImported={async (bot) => {
+            setImportBotOpen(false);
+            await refreshState(userId);
+            notify(`Imported coworker "${bot.name}" from YAML.`);
           }}
           onNotify={notify}
         />
@@ -943,8 +989,14 @@ export function App() {
         />
       )}
 
-      {addIdpOpen && (
-        <AddIdpModal userId={userId} onClose={() => setAddIdpOpen(false)} onSaved={() => refreshState(userId)} onNotify={notify} />
+      {idpModal !== null && (
+        <AddIdpModal
+          provider={idpModal.mode === 'edit' ? idpModal.provider : undefined}
+          userId={userId}
+          onClose={() => setIdpModal(null)}
+          onSaved={() => refreshState(userId)}
+          onNotify={notify}
+        />
       )}
 
       {backupOpen && <BackupModal onClose={() => setBackupOpen(false)} onNotify={notify} />}

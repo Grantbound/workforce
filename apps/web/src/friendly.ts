@@ -120,6 +120,12 @@ const CAPABILITY_META: Record<string, FriendlyCapabilityMeta> = {
     category: 'Collaboration',
     description: 'Pause and post a question for a teammate before continuing.',
   },
+  propose_memory: {
+    title: 'Propose saved knowledge',
+    shortLabel: 'Save Knowledge',
+    category: 'Memory',
+    description: 'Propose a note or fact for human review before saving to long-term coworker memory.',
+  },
   workforce_manage: {
     title: 'Manage Grantbound Workforce',
     shortLabel: 'Manage Grantbound',

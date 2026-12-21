@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { reduceAgUiRunMap, workforceApi } from './api';
+import { orgApiPath, reduceAgUiRunMap, workforceApi } from './api';
 import { getCapabilityMeta } from './friendly';
 import type { AgUiWireEvent, Bot, Channel, LiveAgUiRun, Message, User } from './types';
 
 export interface UseWorkspaceRealtimeOptions {
   authenticated: boolean;
   isOnline: boolean;
+  orgId?: string;
   activeChannelId: string;
   userId: string;
   channels?: Channel[];
@@ -19,6 +20,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
   const {
     authenticated,
     isOnline,
+    orgId,
     activeChannelId,
     userId,
     channels,
@@ -108,7 +110,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
   // Single stable SSE connection — never torn down on channel switch, routes strictly by event.channelId
   useEffect(() => {
     if (!isOnline || !authenticated) return;
-    const es = new EventSource('/api/v1/orgs/default/events?channelId=*');
+    const es = new EventSource(orgApiPath('/events?channelId=*', orgId));
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
 
@@ -187,7 +189,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
       es.close();
       setSseConnected(false);
     };
-  }, [isOnline, authenticated, applyAgUiEvent, refreshMessages]);
+  }, [isOnline, authenticated, orgId, applyAgUiEvent, refreshMessages]);
 
   const sendMessage = useCallback(
     async (text: string) => {
@@ -230,7 +232,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
       }));
 
       try {
-        const res = await fetch(`/api/v1/orgs/default/channels/${targetChannelId}/agui`, {
+        const res = await fetch(orgApiPath(`/channels/${encodeURIComponent(targetChannelId)}/agui`, orgId), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
           body: JSON.stringify({ actorUserId: senderId, content: text }),

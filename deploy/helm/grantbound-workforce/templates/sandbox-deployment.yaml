@@ -1,0 +1,82 @@
+{{- if .Values.sandbox.dedicatedDeployment.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grantbound-sandbox
+  labels:
+    {{- include "grantbound.labels" . | nindent 4 }}
+    grantbound.workforce/plane: sandbox
+spec:
+  replicas: {{ .Values.sandbox.dedicatedDeployment.replicaCount | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "grantbound.name" . }}
+      grantbound.workforce/plane: sandbox
+  template:
+    metadata:
+      labels:
+        {{- include "grantbound.labels" . | nindent 8 }}
+        grantbound.workforce/plane: sandbox
+    spec:
+      automountServiceAccountToken: false
+      {{- if .Values.sandbox.dedicatedDeployment.k8sRuntimeClassName }}
+      runtimeClassName: {{ .Values.sandbox.dedicatedDeployment.k8sRuntimeClassName | quote }}
+      {{- end }}
+      {{- with .Values.sandbox.dedicatedDeployment.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: sandbox
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: sandbox-rpc
+              containerPort: 4100
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "4100"
+            - name: GRANTBOUND_SANDBOX_RUNTIME_CLASS
+              value: {{ .Values.sandbox.runtimeClassName | quote }}
+            - name: GRANTBOUND_ALLOW_SIMULATED
+              value: {{ ternary "true" "false" (.Values.sandbox.allowSimulated | default false) | quote }}
+          volumeMounts:
+            - name: sandbox-tmp
+              mountPath: /tmp
+            - name: sandbox-work
+              mountPath: /data
+      volumes:
+        - name: sandbox-tmp
+          emptyDir: {}
+        - name: sandbox-work
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grantbound-sandbox
+  labels:
+    {{- include "grantbound.labels" . | nindent 4 }}
+    grantbound.workforce/plane: sandbox
+spec:
+  type: ClusterIP
+  ports:
+    - name: sandbox-rpc
+      port: 4100
+      targetPort: sandbox-rpc
+  selector:
+    app.kubernetes.io/name: {{ include "grantbound.name" . }}
+    grantbound.workforce/plane: sandbox
+{{- end }}

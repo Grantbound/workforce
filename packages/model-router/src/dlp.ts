@@ -196,3 +196,62 @@ export function redactText(
 
   return { text, redactions };
 }
+
+export interface ValueRedactionResult<T = unknown> {
+  value: T;
+  redactions: Array<{ ruleId: string; count: number }>;
+  totalRedactions: number;
+}
+
+const MAX_REDACT_DEPTH = 32;
+
+/**
+ * Recursively redacts secrets and PII inside arbitrary JSON-like values
+ * (strings, arrays, and plain objects such as `toolCalls[].arguments`) without mutating the input.
+ */
+export function redactValue<T>(
+  input: T,
+  extraSecrets: readonly { name: string; value: string }[] = [],
+  rules: readonly DlpRule[] = DEFAULT_DLP_RULES,
+): ValueRedactionResult<T> {
+  const counts = new Map<string, number>();
+  const active = new WeakSet<object>();
+
+  const walk = (val: unknown, depth: number): unknown => {
+    if (typeof val === 'string') {
+      const res = redactText(val, extraSecrets, rules);
+      for (const r of res.redactions) {
+        counts.set(r.ruleId, (counts.get(r.ruleId) ?? 0) + r.count);
+      }
+      return res.text;
+    }
+    if (val === null || typeof val !== 'object') {
+      return val;
+    }
+    if (depth >= MAX_REDACT_DEPTH) {
+      return val;
+    }
+    if (active.has(val)) {
+      return '[REDACTED:CIRCULAR]';
+    }
+    active.add(val);
+    try {
+      if (Array.isArray(val)) {
+        return val.map((item) => walk(item, depth + 1));
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[k] = walk(v, depth + 1);
+      }
+      return out;
+    } finally {
+      active.delete(val);
+    }
+  };
+
+  const value = walk(input, 0) as T;
+  const redactions = [...counts.entries()].map(([ruleId, count]) => ({ ruleId, count }));
+  const totalRedactions = redactions.reduce((acc, r) => acc + r.count, 0);
+  return { value, redactions, totalRedactions };
+}
+

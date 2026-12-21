@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { workforceApi } from '../api';
 import { formatModelLocation } from '../friendly';
 import type {
   Bot,
@@ -10,6 +12,7 @@ import { BotAvatar } from './BotAvatar';
 
 export interface ConnectorsPanelProps {
   state: WorkspaceState;
+  userId: string;
   botById: Map<string, Bot>;
   manageableBots: Bot[];
   isAdmin: boolean;
@@ -31,11 +34,29 @@ export interface ConnectorsPanelProps {
   onOpenAddModel: () => void;
   onSetDefaultModel: (ep: ModelEndpoint) => void;
   onDeleteModel: (ep: ModelEndpoint) => void;
+  onRefresh: () => Promise<void>;
+  onNotify: (msg: string) => void;
+}
+
+function formatBridgeProviderLabel(b: MessagingBridgeSnapshot): string {
+  switch (b.provider) {
+    case 'teams':
+      return 'Microsoft Teams';
+    case 'email':
+      return 'Email · SMTP/Webhook';
+    case 'telegram':
+      return 'Telegram Bot';
+    case 'whatsapp':
+      return 'WhatsApp Cloud';
+    default:
+      return b.mode === 'socket_mode' ? 'Slack · Socket Mode' : 'Slack · Events Webhook';
+  }
 }
 
 export function ConnectorsPanel(props: ConnectorsPanelProps) {
   const {
     state,
+    userId,
     botById,
     manageableBots,
     isAdmin,
@@ -57,7 +78,77 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
     onOpenAddModel,
     onSetDefaultModel,
     onDeleteModel,
+    onRefresh,
+    onNotify,
   } = props;
+
+  const [connectingItem, setConnectingItem] = useState<ConnectorItem | null>(null);
+  const [connectMode, setConnectMode] = useState<'token' | 'oauth'>('token');
+  const [accessToken, setAccessToken] = useState('');
+  const [instanceUrl, setInstanceUrl] = useState('');
+  const [oauthClientId, setOauthClientId] = useState('');
+  const [oauthAuthUrl, setOauthAuthUrl] = useState('');
+  const [oauthTokenUrl, setOauthTokenUrl] = useState('');
+  const [oauthScope, setOauthScope] = useState('');
+  const [connectBusy, setConnectBusy] = useState(false);
+
+  function openConnectModal(c: ConnectorItem) {
+    setConnectingItem(c);
+    setConnectMode('token');
+    setAccessToken('');
+    setInstanceUrl('');
+    setOauthClientId('');
+    setOauthAuthUrl('');
+    setOauthTokenUrl('');
+    setOauthScope('');
+  }
+
+  async function handleTokenConnect(e: React.FormEvent) {
+    e.preventDefault();
+    if (!connectingItem || !userId) return;
+    setConnectBusy(true);
+    try {
+      const { ok, data } = await workforceApi.connectConnector({
+        userId,
+        connectorId: connectingItem.id,
+        grantAllBots: true,
+        accessToken: accessToken.trim() || undefined,
+        instanceUrl: instanceUrl.trim() || undefined,
+      });
+      if (ok) {
+        const name = connectingItem.name;
+        setConnectingItem(null);
+        await onRefresh();
+        onNotify(`Connected ${name}.`);
+      } else {
+        onNotify(`Could not connect ${connectingItem.name}: ${data.detail ?? data.error ?? 'Request failed'}`);
+      }
+    } finally {
+      setConnectBusy(false);
+    }
+  }
+
+  async function handleOAuthStart(e: React.FormEvent) {
+    e.preventDefault();
+    if (!connectingItem) return;
+    setConnectBusy(true);
+    try {
+      const { ok, data } = await workforceApi.startConnectorOAuth(connectingItem.id, {
+        clientId: oauthClientId.trim(),
+        authorizationEndpoint: oauthAuthUrl.trim(),
+        tokenEndpoint: oauthTokenUrl.trim(),
+        scope: oauthScope.trim() || undefined,
+      });
+      if (ok && data.authorizeUrl) {
+        setConnectingItem(null);
+        window.location.assign(data.authorizeUrl);
+      } else {
+        onNotify(`Could not start OAuth2 flow: ${data.detail ?? data.error ?? 'Missing OAuth2 parameters'}`);
+      }
+    } finally {
+      setConnectBusy(false);
+    }
+  }
 
   return (
     <div className="page-scroll">
@@ -66,21 +157,21 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
           <h1>Apps &amp; AI Models</h1>
           <div className="pane-subtitle">
             {isAdmin
-              ? 'Connect tools and MCP servers your coworkers can use, and choose which AI model powers them.'
+              ? 'Connect tools, omnichannel bridges, and MCP servers your coworkers can use, and choose which AI model powers them.'
               : 'Connect your personal apps for your coworkers to use. Workspace AI models and custom MCP servers are managed by admins.'}
           </div>
         </div>
         {!isAdmin && <span className="pill pill-slate">Personal Connections</span>}
       </div>
 
-      {/* Messaging Channels: Slack & Microsoft Teams (Admin-managed) */}
+      {/* Omnichannel Messaging Bridges (Admin-managed) */}
       {isAdmin && (
         <section className="panel">
           <div className="panel-head">
             <div>
-              <h2 className="panel-title">Messaging Channels (Slack &amp; Microsoft Teams)</h2>
+              <h2 className="panel-title">Messaging Channels (Slack, Teams, Email, Telegram, WhatsApp)</h2>
               <div className="pane-subtitle">
-                Add any coworker you manage to Slack DMs/channels or Microsoft Teams so your team can message them directly and approve actions with one click.
+                Add any coworker you manage to Slack, Microsoft Teams, Email, Telegram, or WhatsApp so your team can message them directly and approve actions with one click.
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -106,18 +197,18 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
                 disabled={manageableBots.length === 0}
                 onClick={() => onOpenNewBridge(manageableBots[0]?.id)}
               >
-                + Add to Slack / Teams
+                + Add Messaging Bridge
               </button>
             </div>
           </div>
 
           {(state.bridges ?? []).length === 0 ? (
             <div style={{ padding: '18px 4px', fontSize: 13, color: 'var(--text-muted)' }}>
-              No Slack or Microsoft Teams channels connected yet.
+              No external messaging bridges connected yet.
               {manageableBots.length > 0 && (
                 <>
                   {' '}
-                  Click <strong>+ Add to Slack / Teams</strong> to make a coworker messageable right inside Slack or Teams.
+                  Click <strong>+ Add Messaging Bridge</strong> to connect a coworker to Slack, Teams, Email, Telegram, or WhatsApp.
                 </>
               )}
             </div>
@@ -138,12 +229,7 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
                     const bot = botById.get(b.botId);
                     const canEditBridge = canManageBot(bot);
                     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-                    const modeLabel =
-                      b.provider === 'teams'
-                        ? 'Microsoft Teams'
-                        : b.mode === 'socket_mode'
-                          ? 'Slack · Socket Mode'
-                          : 'Slack · Events Webhook';
+                    const modeLabel = formatBridgeProviderLabel(b);
                     return (
                       <tr key={b.id}>
                         <td>
@@ -158,7 +244,7 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
                           </div>
                         </td>
                         <td>
-                          <span className={`pill ${b.provider === 'slack' ? 'pill-blue' : 'pill-slate'}`}>
+                          <span className={`pill ${b.provider === 'slack' ? 'pill-blue' : b.provider === 'whatsapp' || b.provider === 'telegram' ? 'pill-green' : 'pill-slate'}`}>
                             {modeLabel}
                           </span>
                         </td>
@@ -252,7 +338,7 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
           <div>
             <h2 className="panel-title">Connected Apps &amp; MCP Servers</h2>
             <div className="pane-subtitle">
-              Connect your own accounts. Coworkers only act using your connected credentials and only for apps you grant them.
+              Connect your own accounts via API token or OAuth2. Coworkers only act using your connected credentials and only for apps you grant them.
             </div>
           </div>
           {isAdmin && (
@@ -342,14 +428,25 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
                     </td>
                     <td>
                       {canWriteWorkspace ? (
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${connected ? 'btn-secondary' : 'btn-primary'}`}
-                          disabled={busy}
-                          onClick={() => onToggleConnectorConnection(c)}
-                        >
-                          {connected ? 'Disconnect' : 'Connect'}
-                        </button>
+                        connected ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            disabled={busy}
+                            onClick={() => onToggleConnectorConnection(c)}
+                          >
+                            Disconnect
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={busy}
+                            onClick={() => openConnectModal(c)}
+                          >
+                            Connect
+                          </button>
+                        )
                       ) : (
                         <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Read-only</span>
                       )}
@@ -478,6 +575,131 @@ export function ConnectorsPanel(props: ConnectorsPanelProps) {
           </table>
         </div>
       </section>
+
+      {/* Connector Connect Modal (Optional API Token / Instance URL or OAuth2 Start) */}
+      {connectingItem && (
+        <div className="modal-backdrop" onClick={() => setConnectingItem(null)}>
+          <div
+            className="modal-sheet"
+            style={{ maxWidth: 500 }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Connect ${connectingItem.name}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2>Connect {connectingItem.name}</h2>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Connect with an API token / instance URL (or leave blank for local sandbox mode), or start an OAuth 2.0 authorization flow.
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${connectMode === 'token' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setConnectMode('token')}
+              >
+                Token / Quick Connect
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${connectMode === 'oauth' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setConnectMode('oauth')}
+              >
+                OAuth 2.0 Flow
+              </button>
+            </div>
+
+            {connectMode === 'token' ? (
+              <form className="modal-form" onSubmit={(e) => void handleTokenConnect(e)}>
+                <label className="field-label">
+                  API Token / Access Token (optional)
+                  <input
+                    className="field-input"
+                    type="password"
+                    autoComplete="off"
+                    placeholder="Leave blank for quick/simulated connect, or paste bearer/PAT token"
+                    value={accessToken}
+                    onChange={(e) => setAccessToken(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Instance URL (optional)
+                  <input
+                    className="field-input"
+                    type="url"
+                    placeholder="e.g. https://acme.my.salesforce.com or https://acme.atlassian.net"
+                    value={instanceUrl}
+                    onChange={(e) => setInstanceUrl(e.target.value)}
+                  />
+                </label>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="btn btn-secondary" onClick={() => setConnectingItem(null)}>
+                    Cancel
+                  </button>
+                  <button type="submit" className="btn btn-primary" disabled={connectBusy}>
+                    {connectBusy ? 'Connecting…' : `Connect ${connectingItem.name}`}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form className="modal-form" onSubmit={(e) => void handleOAuthStart(e)}>
+                <label className="field-label">
+                  OAuth Client ID
+                  <input
+                    className="field-input"
+                    required
+                    placeholder="Your OAuth 2.0 App Client ID"
+                    value={oauthClientId}
+                    onChange={(e) => setOauthClientId(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Authorization Endpoint URL
+                  <input
+                    className="field-input"
+                    type="url"
+                    required
+                    placeholder="https://provider.example.com/oauth/authorize"
+                    value={oauthAuthUrl}
+                    onChange={(e) => setOauthAuthUrl(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Token Endpoint URL
+                  <input
+                    className="field-input"
+                    type="url"
+                    required
+                    placeholder="https://provider.example.com/oauth/token"
+                    value={oauthTokenUrl}
+                    onChange={(e) => setOauthTokenUrl(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Scopes (optional)
+                  <input
+                    className="field-input"
+                    placeholder="read write offline_access"
+                    value={oauthScope}
+                    onChange={(e) => setOauthScope(e.target.value)}
+                  />
+                </label>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="btn btn-secondary" onClick={() => setConnectingItem(null)}>
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={connectBusy || !oauthClientId.trim() || !oauthAuthUrl.trim() || !oauthTokenUrl.trim()}
+                  >
+                    {connectBusy ? 'Starting OAuth…' : 'Start OAuth 2.0 Sign-In'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

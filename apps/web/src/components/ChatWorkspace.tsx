@@ -13,6 +13,7 @@ import type {
   User,
 } from '../types';
 import { ApprovalCard } from './ApprovalCard';
+import { AuthorizedViewCard } from './AuthorizedViewCard';
 import { BotAvatar, getInitials } from './BotAvatar';
 import { ChatComposer } from './ChatComposer';
 import { ComputerPanel } from './ComputerPanel';
@@ -55,6 +56,8 @@ export interface ChatWorkspaceProps {
   onSendMessage: (text: string) => Promise<void>;
   onResolveApproval: (ap: Approval, decision: 'approve' | 'deny') => void;
   onToggleTakeControl: (comp: ComputerSnapshot) => void;
+  onRefreshState: () => Promise<void>;
+  onNotify: (msg: string) => void;
 }
 
 export function ChatWorkspace(props: ChatWorkspaceProps) {
@@ -96,6 +99,8 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     onSendMessage,
     onResolveApproval,
     onToggleTakeControl,
+    onRefreshState,
+    onNotify,
   } = props;
 
   return (
@@ -272,6 +277,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
                   </div>
                   <div className="msg-body">
                     <MarkdownText content={m.content} />
+                    {m.authorizedView && <AuthorizedViewCard view={m.authorizedView} />}
                   </div>
                 </div>
               </div>
@@ -355,6 +361,8 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
           canWriteWorkspace={canWriteWorkspace}
           isSecurityAdmin={isSecurityAdmin}
           onToggleTakeControl={onToggleTakeControl}
+          onRefreshState={onRefreshState}
+          onNotify={onNotify}
           onHide={() => onSetShowComputerPane(false)}
         />
       )}

@@ -54,12 +54,85 @@ export interface Channel {
   permissions?: ChannelPermissions;
 }
 
+export type AuthorizedViewKind =
+  | 'approval_card'
+  | 'sql_table'
+  | 'diff_editor'
+  | 'incident_triage'
+  | 'record_card';
+
+export interface AuthorizedViewAction {
+  id: string;
+  label: string;
+  style: 'primary' | 'danger' | 'secondary';
+  capability: string;
+  requiresApproval?: boolean;
+}
+
+export interface AuthorizedViewBase {
+  id: string;
+  kind: AuthorizedViewKind;
+  title: string;
+  subtitle?: string;
+  capability: string;
+  risk: 'low' | 'medium' | 'high';
+  projectedByGrantbound: true;
+  redactedFields?: string[];
+  actions?: AuthorizedViewAction[];
+}
+
+export interface SqlTableAuthorizedView extends AuthorizedViewBase {
+  kind: 'sql_table';
+  query?: string;
+  columns: string[];
+  rows: Array<Record<string, string | number | boolean | null>>;
+  rowCount: number;
+  truncated?: boolean;
+}
+
+export interface DiffEditorAuthorizedView extends AuthorizedViewBase {
+  kind: 'diff_editor';
+  filePath: string;
+  before: string;
+  after: string;
+  mode: 'create' | 'edit' | 'delete';
+}
+
+export interface IncidentTriageAuthorizedView extends AuthorizedViewBase {
+  kind: 'incident_triage';
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  service: string;
+  status: 'open' | 'investigating' | 'mitigated';
+  summary: string;
+  signals: Array<{ label: string; value: string }>;
+}
+
+export interface RecordCardAuthorizedView extends AuthorizedViewBase {
+  kind: 'record_card';
+  connector?: string;
+  fields: Array<{ key: string; value: string; sensitive?: boolean }>;
+}
+
+export interface ApprovalCardAuthorizedView extends AuthorizedViewBase {
+  kind: 'approval_card';
+  approvalId: string;
+  fields: Array<{ key: string; value: string }>;
+}
+
+export type AuthorizedView =
+  | SqlTableAuthorizedView
+  | DiffEditorAuthorizedView
+  | IncidentTriageAuthorizedView
+  | RecordCardAuthorizedView
+  | ApprovalCardAuthorizedView;
+
 export interface Message {
   id: string;
   authorId: string;
   authorName: string;
   authorType: string;
   content: string;
+  authorizedView?: AuthorizedView;
   createdAt: string;
 }
 
@@ -75,6 +148,7 @@ export interface Approval {
   reason: string;
   guardrailTriggered: boolean;
   status: string;
+  authorizedView?: AuthorizedView;
   createdAt: string;
 }
 
@@ -216,6 +290,11 @@ export interface IdpMeta {
   protocol: string;
   emailDomains: string[];
   issuerUrl: string;
+  clientId?: string;
+  idpCertificatePem?: string;
+  samlSsoUrl?: string;
+  samlAudience?: string;
+  samlAcsUrl?: string;
   hasSecret: boolean;
 }
 
@@ -280,15 +359,18 @@ export interface AgUiWireEvent {
   message?: string;
 }
 
+export type MessagingBridgeProvider = 'slack' | 'teams' | 'email' | 'telegram' | 'whatsapp';
+export type MessagingBridgeMode = 'socket_mode' | 'events_api' | 'bot_framework' | 'webhook' | 'smtp_imap';
+
 export interface MessagingBridgeSnapshot {
   id: string;
   orgId: string;
-  provider: 'slack' | 'teams';
+  provider: MessagingBridgeProvider;
   name: string;
   botId: string;
   botName?: string;
   botSlug?: string;
-  mode: 'socket_mode' | 'events_api' | 'bot_framework';
+  mode: MessagingBridgeMode;
   enabled: boolean;
   externalSenderPolicy: 'deny' | 'guardrail_p50';
   externalChannelAllowlist: string[];
@@ -312,6 +394,15 @@ export interface WorkspaceRetentionPolicy {
   lastCleanupAt?: string;
   lastArchivedCount?: number;
   updatedAt?: string;
+}
+
+export interface ActiveWorkspaceSummary {
+  botId: string;
+  botName: string;
+  scopeKey: string;
+  fileCount: number;
+  totalBytes: number;
+  lastActivityAt: string;
 }
 
 export interface ArchivedWorkspaceFile {

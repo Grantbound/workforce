@@ -1,7 +1,17 @@
 import { useState } from 'react';
+import { orgApiPath, workforceApi } from '../api';
 import { cleanDirectChannelName } from '../friendly';
 import { ModelProviderForm, type ProviderDraft } from '../SetupWizard';
-import type { Bot, Channel, MessagingBridgeSnapshot, Routine, User } from '../types';
+import type {
+  Bot,
+  Channel,
+  IdpMeta,
+  MessagingBridgeMode,
+  MessagingBridgeProvider,
+  MessagingBridgeSnapshot,
+  Routine,
+  User,
+} from '../types';
 
 export function InstallGuideModal(props: { isIosInstallable: boolean; onClose: () => void }) {
   const { isIosInstallable, onClose } = props;
@@ -34,18 +44,27 @@ export function InstallGuideModal(props: { isIosInstallable: boolean; onClose: (
 }
 
 export function AddIdpModal(props: {
+  provider?: IdpMeta;
   userId: string;
   onClose: () => void;
   onSaved: () => Promise<void>;
   onNotify: (msg: string) => void;
 }) {
-  const { userId, onClose, onSaved, onNotify } = props;
-  const [name, setName] = useState('');
-  const [protocol, setProtocol] = useState<'oidc' | 'saml'>('oidc');
-  const [domains, setDomains] = useState('');
-  const [issuerUrl, setIssuerUrl] = useState('');
-  const [clientId, setClientId] = useState('');
+  const { provider, userId, onClose, onSaved, onNotify } = props;
+  const editingId = provider?.id ?? null;
+  const initialProtocol: 'oidc' | 'saml2' =
+    provider && (provider.protocol === 'saml2' || provider.protocol === 'saml') ? 'saml2' : 'oidc';
+
+  const [name, setName] = useState(provider?.name ?? '');
+  const [protocol, setProtocol] = useState<'oidc' | 'saml2'>(initialProtocol);
+  const [domains, setDomains] = useState((provider?.emailDomains ?? []).join(', '));
+  const [issuerUrl, setIssuerUrl] = useState(provider?.issuerUrl ?? '');
+  const [clientId, setClientId] = useState(provider?.clientId ?? '');
   const [secret, setSecret] = useState('');
+  const [samlSsoUrl, setSamlSsoUrl] = useState(provider?.samlSsoUrl ?? '');
+  const [samlAudience, setSamlAudience] = useState(provider?.samlAudience ?? '');
+  const [samlAcsUrl, setSamlAcsUrl] = useState(provider?.samlAcsUrl ?? '');
+  const [idpCertificatePem, setIdpCertificatePem] = useState(provider?.idpCertificatePem ?? '');
   const [busy, setBusy] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -53,26 +72,40 @@ export function AddIdpModal(props: {
     if (!name.trim() || !issuerUrl.trim() || !domains.trim() || !userId) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/idp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          actorUserId: userId,
-          name: name.trim(),
-          protocol,
-          emailDomains: domains
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-          issuerUrl: issuerUrl.trim(),
-          clientId: clientId.trim() || undefined,
-          clientSecretOrCert: secret.trim() || undefined,
-        }),
-      });
+      const payload: Record<string, unknown> = {
+        actorUserId: userId,
+        name: name.trim(),
+        protocol,
+        emailDomains: domains
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        issuerUrl: issuerUrl.trim(),
+        clientId: clientId.trim() || undefined,
+        clientSecretOrCert: secret.trim() || undefined,
+      };
+      if (protocol === 'saml2') {
+        payload.samlSsoUrl = samlSsoUrl.trim() || undefined;
+        payload.samlAudience = samlAudience.trim() || undefined;
+        payload.samlAcsUrl = samlAcsUrl.trim() || undefined;
+        payload.idpCertificatePem = idpCertificatePem.trim() || undefined;
+      }
+
+      const res = editingId
+        ? await fetch(orgApiPath(`/idp/${encodeURIComponent(editingId)}`), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+        : await fetch(orgApiPath('/idp'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
       if (res.ok) {
         onClose();
         await onSaved();
-        onNotify(`Configured SSO provider "${name.trim()}".`);
+        onNotify(editingId ? `Updated SSO provider "${name.trim()}".` : `Configured SSO provider "${name.trim()}".`);
       } else {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
         onNotify(`Could not save SSO provider: ${err.detail ?? 'Admin role required'}`);
@@ -84,8 +117,15 @@ export function AddIdpModal(props: {
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Configure Single Sign-On" onClick={(e) => e.stopPropagation()}>
-        <h2>Configure Single Sign-On (SSO)</h2>
+      <div
+        className="modal-sheet"
+        style={{ maxWidth: 560 }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={editingId ? 'Edit Single Sign-On Provider' : 'Configure Single Sign-On'}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h2>{editingId ? 'Edit Single Sign-On (SSO) Provider' : 'Configure Single Sign-On (SSO)'}</h2>
         <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
           Connect Okta, Microsoft Entra ID, Google Workspace, or any OIDC / SAML 2.0 identity provider.
         </div>
@@ -103,9 +143,14 @@ export function AddIdpModal(props: {
             </label>
             <label className="field-label">
               Protocol
-              <select className="field-select" value={protocol} onChange={(e) => setProtocol(e.target.value as 'oidc' | 'saml')}>
+              <select
+                className="field-select"
+                value={protocol}
+                disabled={Boolean(editingId)}
+                onChange={(e) => setProtocol(e.target.value as 'oidc' | 'saml2')}
+              >
                 <option value="oidc">OIDC</option>
-                <option value="saml">SAML 2.0</option>
+                <option value="saml2">SAML 2.0</option>
               </select>
             </label>
           </div>
@@ -120,37 +165,88 @@ export function AddIdpModal(props: {
             />
           </label>
           <label className="field-label">
-            Issuer / Metadata URL
+            {protocol === 'saml2' ? 'IdP Entity ID / Issuer URL' : 'Issuer / Discovery URL'}
             <input
               className="field-input"
               type="url"
               required
-              placeholder="https://acme.okta.com/oauth2/default"
+              placeholder={protocol === 'saml2' ? 'https://idp.acme.com/saml/metadata' : 'https://acme.okta.com/oauth2/default'}
               value={issuerUrl}
               onChange={(e) => setIssuerUrl(e.target.value)}
             />
           </label>
-          <label className="field-label">
-            Client ID (optional)
-            <input className="field-input" value={clientId} onChange={(e) => setClientId(e.target.value)} />
-          </label>
-          <label className="field-label">
-            Client Secret or SAML Certificate (optional)
-            <input
-              className="field-input"
-              type="password"
-              autoComplete="off"
-              placeholder="Stored encrypted locally"
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-            />
-          </label>
+
+          {protocol === 'oidc' ? (
+            <>
+              <label className="field-label">
+                Client ID (optional)
+                <input className="field-input" value={clientId} onChange={(e) => setClientId(e.target.value)} />
+              </label>
+              <label className="field-label">
+                Client Secret (optional)
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editingId ? 'Leave blank to keep existing secret' : 'Stored encrypted locally'}
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                />
+              </label>
+            </>
+          ) : (
+            <>
+              <label className="field-label">
+                SAML SSO URL (optional, defaults to Issuer URL)
+                <input
+                  className="field-input"
+                  type="url"
+                  placeholder="https://idp.acme.com/app/sso/saml"
+                  value={samlSsoUrl}
+                  onChange={(e) => setSamlSsoUrl(e.target.value)}
+                />
+              </label>
+              <div className="form-grid-2">
+                <label className="field-label">
+                  SAML Audience / SP Entity ID (optional)
+                  <input
+                    className="field-input"
+                    placeholder="https://workforce.acme.com/saml"
+                    value={samlAudience}
+                    onChange={(e) => setSamlAudience(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  SAML ACS URL Override (optional)
+                  <input
+                    className="field-input"
+                    type="url"
+                    placeholder="https://workforce.acme.com/api/v1/orgs/.../acs"
+                    value={samlAcsUrl}
+                    onChange={(e) => setSamlAcsUrl(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="field-label">
+                IdP X.509 Certificate PEM (for XMLDSig verification)
+                <textarea
+                  className="field-textarea"
+                  rows={4}
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
+                  placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                  value={idpCertificatePem}
+                  onChange={(e) => setIdpCertificatePem(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="btn btn-secondary" onClick={onClose}>
               Cancel
             </button>
             <button type="submit" className="btn btn-primary" disabled={busy}>
-              Save SSO Provider
+              {busy ? 'Saving…' : editingId ? 'Save SSO Changes' : 'Save SSO Provider'}
             </button>
           </div>
         </form>
@@ -172,7 +268,7 @@ export function BackupModal(props: { onClose: () => void; onNotify: (msg: string
     }
     setBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/backup/export', {
+      const res = await fetch(orgApiPath('/backup/export'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passphrase: passphrase.trim() }),
@@ -262,7 +358,7 @@ export function RestoreModal(props: {
         onNotify('Invalid backup JSON file.');
         return;
       }
-      const res = await fetch('/api/v1/orgs/default/backup/restore', {
+      const res = await fetch(orgApiPath('/backup/restore'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ backup: parsedBackup, passphrase: passphrase.trim() }),
@@ -352,7 +448,7 @@ export function CreateUserModal(props: {
     if (!name.trim() || !email.trim()) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/users', {
+      const res = await fetch(orgApiPath('/users'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -473,7 +569,7 @@ export function AddModelModal(props: {
     if (!draft.model.trim()) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/v1/orgs/default/models', {
+      const res = await fetch(orgApiPath('/models'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -533,7 +629,27 @@ export function AddMcpModal(props: {
   const [url, setUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [grantAll, setGrantAll] = useState(true);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveredTools, setDiscoveredTools] = useState<Array<{ name: string; description: string; effect: 'read' | 'write' }>>([]);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  async function handleDiscoverTools() {
+    if (!url.trim()) return;
+    setDiscovering(true);
+    setDiscoverError(null);
+    try {
+      const { ok, data } = await workforceApi.discoverMcpTools(url.trim(), apiKey.trim() || undefined);
+      if (ok && Array.isArray(data.tools)) {
+        setDiscoveredTools(data.tools);
+        onNotify(`Discovered ${data.tools.length} tool(s) from MCP server.`);
+      } else {
+        setDiscoverError(data.detail ?? data.error ?? 'Could not discover tools from this URL.');
+      }
+    } finally {
+      setDiscovering(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -546,7 +662,7 @@ export function AddMcpModal(props: {
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-|-$/g, '') || `mcp-${Date.now()}`;
-      const res = await fetch('/api/v1/orgs/default/connectors/mcp', {
+      const res = await fetch(orgApiPath('/connectors/mcp'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -555,12 +671,13 @@ export function AddMcpModal(props: {
           url: url.trim(),
           apiKey: apiKey.trim() || undefined,
           grantAllBots: grantAll,
-          tools: [{ name: 'run_tool', description: `Run tools provided by ${name.trim()}`, effect: 'write' }],
+          autoDiscover: true,
+          ...(discoveredTools.length > 0 ? { tools: discoveredTools } : {}),
         }),
       });
       if (res.ok) {
         if (userId) {
-          await fetch('/api/v1/orgs/default/connectors/connect', {
+          await fetch(orgApiPath('/connectors/connect'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ userId, connectorId: `mcp:${slugId}`, grantAllBots: grantAll }),
@@ -581,7 +698,7 @@ export function AddMcpModal(props: {
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="Connect MCP Server" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-sheet" style={{ maxWidth: 540 }} role="dialog" aria-modal="true" aria-label="Connect MCP Server" onClick={(e) => e.stopPropagation()}>
         <h2>Connect MCP Server</h2>
         <div style={{ fontSize: 12.5, color: '#6b7280' }}>
           Add any Model Context Protocol (MCP) tool server so your coworkers can use its tools.
@@ -619,6 +736,56 @@ export function AddMcpModal(props: {
               onChange={(e) => setApiKey(e.target.value)}
             />
           </label>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              {discoveredTools.length > 0
+                ? `${discoveredTools.length} tool(s) discovered`
+                : 'Tools will be auto-discovered on connect, or preview them now.'}
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={discovering || !url.trim()}
+              onClick={() => void handleDiscoverTools()}
+            >
+              {discovering ? 'Discovering…' : 'Auto-discover tools'}
+            </button>
+          </div>
+
+          {discoverError && (
+            <div style={{ fontSize: 12, color: 'var(--accent-red)' }} role="alert">
+              {discoverError}
+            </div>
+          )}
+
+          {discoveredTools.length > 0 && (
+            <div
+              style={{
+                maxHeight: 130,
+                overflowY: 'auto',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 8,
+                padding: '6px 8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              {discoveredTools.map((t) => (
+                <div key={t.name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                  <span>
+                    <code>{t.name}</code>
+                    {t.description ? <span style={{ color: 'var(--text-muted)' }}> — {t.description}</span> : null}
+                  </span>
+                  <span className={`pill ${t.effect === 'write' ? 'pill-amber' : 'pill-green'}`} style={{ fontSize: 10 }}>
+                    {t.effect}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
             <input type="checkbox" checked={grantAll} onChange={(e) => setGrantAll(e.target.checked)} />
             Allow all current coworkers to use this server
@@ -691,12 +858,12 @@ export function RoutineModal(props: {
         maxDailyUsd,
       };
       const res = editingId
-        ? await fetch(`/api/v1/orgs/default/routines/${encodeURIComponent(editingId)}`, {
+        ? await fetch(orgApiPath(`/routines/${encodeURIComponent(editingId)}`), {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           })
-        : await fetch('/api/v1/orgs/default/routines', {
+        : await fetch(orgApiPath('/routines'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
@@ -858,7 +1025,7 @@ export function RoutineModal(props: {
           )}
           {triggerKind === 'webhook' && (
             <div style={{ fontSize: 12, color: 'var(--text-muted)', background: 'var(--bg-subtle)', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px' }}>
-              After saving, trigger this automation via <code>POST /api/v1/orgs/default/webhooks/routines/:id</code> with the signed HMAC header <code>x-grantbound-signature</code>. Untrusted webhook payloads automatically arm Priority-50 review guardrails.
+              After saving, trigger this automation via <code>POST {orgApiPath('/webhooks/routines/:id')}</code> with the signed HMAC header <code>x-grantbound-signature</code>. Untrusted webhook payloads automatically arm Priority-50 review guardrails.
             </div>
           )}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -875,6 +1042,14 @@ export function RoutineModal(props: {
   );
 }
 
+const BRIDGE_PROVIDER_LABELS: Record<MessagingBridgeProvider, string> = {
+  slack: 'Slack',
+  teams: 'Microsoft Teams',
+  email: 'Email',
+  telegram: 'Telegram',
+  whatsapp: 'WhatsApp',
+};
+
 export function BridgeModal(props: {
   bridge?: MessagingBridgeSnapshot;
   defaultBotId?: string;
@@ -887,8 +1062,8 @@ export function BridgeModal(props: {
   const { bridge, defaultBotId, manageableBots, onClose, onSaved, onCopyManifest, onNotify } = props;
   const editingId = bridge?.id ?? null;
 
-  const [provider, setProvider] = useState<'slack' | 'teams'>(bridge?.provider ?? 'slack');
-  const [mode, setMode] = useState<'socket_mode' | 'events_api' | 'bot_framework'>(bridge?.mode ?? 'socket_mode');
+  const [provider, setProvider] = useState<MessagingBridgeProvider>(bridge?.provider ?? 'slack');
+  const [mode, setMode] = useState<MessagingBridgeMode>(bridge?.mode ?? 'socket_mode');
   const [botId, setBotId] = useState(bridge?.botId ?? defaultBotId ?? manageableBots[0]?.id ?? '');
   const [name, setName] = useState(bridge?.name ?? '');
   const [botToken, setBotToken] = useState('');
@@ -900,6 +1075,14 @@ export function BridgeModal(props: {
   const [externalPolicy, setExternalPolicy] = useState<'deny' | 'guardrail_p50'>(bridge?.externalSenderPolicy ?? 'deny');
   const [busy, setBusy] = useState(false);
 
+  function selectProvider(next: MessagingBridgeProvider) {
+    setProvider(next);
+    if (next === 'slack') setMode('socket_mode');
+    else if (next === 'teams') setMode('bot_framework');
+    else if (next === 'email') setMode('smtp_imap');
+    else setMode('webhook');
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!botId) return;
@@ -909,11 +1092,23 @@ export function BridgeModal(props: {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const resolvedMode: MessagingBridgeMode =
+        provider === 'teams'
+          ? 'bot_framework'
+          : provider === 'email'
+            ? mode === 'webhook'
+              ? 'webhook'
+              : 'smtp_imap'
+            : provider === 'telegram' || provider === 'whatsapp'
+              ? 'webhook'
+              : mode === 'events_api'
+                ? 'events_api'
+                : 'socket_mode';
       const bodyPayload = {
         provider,
         botId,
         name: name.trim() || undefined,
-        mode: provider === 'teams' ? 'bot_framework' : mode,
+        mode: resolvedMode,
         externalSenderPolicy: externalPolicy,
         externalChannelAllowlist: parsedAllowlist,
         appId: appId.trim() || undefined,
@@ -923,12 +1118,12 @@ export function BridgeModal(props: {
         signingSecret: signingSecret.trim() || undefined,
       };
       const res = editingId
-        ? await fetch(`/api/v1/orgs/default/bridges/${encodeURIComponent(editingId)}`, {
+        ? await fetch(orgApiPath(`/bridges/${encodeURIComponent(editingId)}`), {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(bodyPayload),
           })
-        : await fetch('/api/v1/orgs/default/bridges', {
+        : await fetch(orgApiPath('/bridges'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(bodyPayload),
@@ -939,9 +1134,7 @@ export function BridgeModal(props: {
         onNotify(
           editingId
             ? 'Updated messaging bridge settings.'
-            : provider === 'slack'
-              ? 'Connected coworker to Slack.'
-              : 'Connected coworker to Microsoft Teams.',
+            : `Connected coworker to ${BRIDGE_PROVIDER_LABELS[provider]}.`,
         );
       } else {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -956,48 +1149,39 @@ export function BridgeModal(props: {
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-sheet"
-        style={{ maxWidth: 560 }}
+        style={{ maxWidth: 600 }}
         role="dialog"
         aria-modal="true"
-        aria-label={editingId ? 'Edit Messaging Connection' : 'Add Coworker to Slack or Microsoft Teams'}
+        aria-label={editingId ? 'Edit Messaging Connection' : 'Add Omnichannel Messaging Bridge'}
         onClick={(e) => e.stopPropagation()}
       >
-        <h2>{editingId ? 'Edit Messaging Connection' : 'Add Coworker to Slack or Microsoft Teams'}</h2>
+        <h2>{editingId ? 'Edit Messaging Connection' : 'Add Omnichannel Messaging Bridge'}</h2>
         <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-          Connect a coworker so team members can DM or @mention them directly in Slack or Microsoft Teams. All credentials are stored encrypted locally and never shared with sandboxes.
+          Connect a coworker to Slack, Microsoft Teams, Email, Telegram, or WhatsApp. All tokens and secrets are stored encrypted locally and never shared with sandboxes.
         </div>
 
-        <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button
-            type="button"
-            disabled={Boolean(editingId)}
-            className={`btn btn-sm ${provider === 'slack' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => {
-              setProvider('slack');
-              if (mode === 'bot_framework') setMode('socket_mode');
-            }}
-          >
-            Slack
-          </button>
-          <button
-            type="button"
-            disabled={Boolean(editingId)}
-            className={`btn btn-sm ${provider === 'teams' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => {
-              setProvider('teams');
-              setMode('bot_framework');
-            }}
-          >
-            Microsoft Teams
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            style={{ marginLeft: 'auto' }}
-            onClick={() => onCopyManifest(provider, botId || undefined)}
-          >
-            Copy {provider === 'slack' ? 'Slack Manifest YAML' : 'Teams Manifest JSON'}
-          </button>
+        <div style={{ display: 'flex', gap: 6, marginTop: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+          {(['slack', 'teams', 'email', 'telegram', 'whatsapp'] as MessagingBridgeProvider[]).map((prov) => (
+            <button
+              key={prov}
+              type="button"
+              disabled={Boolean(editingId)}
+              className={`btn btn-sm ${provider === prov ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => selectProvider(prov)}
+            >
+              {BRIDGE_PROVIDER_LABELS[prov]}
+            </button>
+          ))}
+          {(provider === 'slack' || provider === 'teams') && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ marginLeft: 'auto' }}
+              onClick={() => onCopyManifest(provider, botId || undefined)}
+            >
+              Copy {provider === 'slack' ? 'Slack Manifest YAML' : 'Teams Manifest JSON'}
+            </button>
+          )}
         </div>
 
         <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
@@ -1021,13 +1205,13 @@ export function BridgeModal(props: {
             Connection Name (optional)
             <input
               className="field-input"
-              placeholder={provider === 'slack' ? 'e.g. Ops Helper in #it-helpdesk' : 'e.g. Ops Helper in Teams'}
+              placeholder={`e.g. Ops Helper on ${BRIDGE_PROVIDER_LABELS[provider]}`}
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
           </label>
 
-          {provider === 'slack' ? (
+          {provider === 'slack' && (
             <>
               <label className="field-label">
                 Connection Mode
@@ -1077,7 +1261,9 @@ export function BridgeModal(props: {
                 </label>
               )}
             </>
-          ) : (
+          )}
+
+          {provider === 'teams' && (
             <>
               <div className="form-grid-2">
                 <label className="field-label">
@@ -1124,11 +1310,131 @@ export function BridgeModal(props: {
             </>
           )}
 
+          {provider === 'email' && (
+            <>
+              <label className="field-label">
+                Mailbox Address / App ID (optional)
+                <input
+                  className="field-input"
+                  placeholder="e.g. ops-bot@company.com"
+                  value={appId}
+                  onChange={(e) => setAppId(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Inbound Email Webhook Signing Secret
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editingId ? 'Leave blank to keep existing signing secret' : 'HMAC-SHA256 secret for inbound email webhooks'}
+                  value={signingSecret}
+                  onChange={(e) => setSigningSecret(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Outbound Mail API / SMTP Password (optional)
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editingId ? 'Leave blank to keep existing credential' : 'Optional (or use server SMTP_* env variables)'}
+                  value={botToken}
+                  onChange={(e) => setBotToken(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+
+          {provider === 'telegram' && (
+            <>
+              <label className="field-label">
+                Telegram Bot Token (from @BotFather)
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editingId ? 'Leave blank to keep existing bot token' : '123456789:AAH...'}
+                  value={botToken}
+                  onChange={(e) => setBotToken(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Telegram Webhook Secret Token (<code>X-Telegram-Bot-Api-Secret-Token</code>)
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editingId ? 'Leave blank to keep existing secret token' : 'Shared secret verifying incoming Telegram updates'}
+                  value={signingSecret}
+                  onChange={(e) => setSigningSecret(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+
+          {provider === 'whatsapp' && (
+            <>
+              <div className="form-grid-2">
+                <label className="field-label">
+                  WhatsApp Phone Number ID
+                  <input
+                    className="field-input"
+                    placeholder="e.g. 109876543210987"
+                    value={appId}
+                    onChange={(e) => setAppId(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Business Account ID (optional)
+                  <input
+                    className="field-input"
+                    placeholder="Meta WABA ID"
+                    value={tenantId}
+                    onChange={(e) => setTenantId(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="field-label">
+                WhatsApp Cloud API Access Token
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editingId ? 'Leave blank to keep existing access token' : 'EAAG...'}
+                  value={botToken}
+                  onChange={(e) => setBotToken(e.target.value)}
+                />
+              </label>
+              <label className="field-label">
+                Meta App Secret / Webhook Verify Secret
+                <input
+                  className="field-input"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editingId ? 'Leave blank to keep existing app secret' : 'Used to verify X-Hub-Signature-256'}
+                  value={signingSecret}
+                  onChange={(e) => setSigningSecret(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+
           <label className="field-label">
-            Allowed Channel IDs (optional, comma-separated)
+            Allowed Channel / Chat / Sender IDs (optional, comma-separated)
             <input
               className="field-input"
-              placeholder={provider === 'slack' ? 'Leave blank for all channels, or e.g. C0123456, D0987654' : 'Leave blank for all Teams conversations'}
+              placeholder={
+                provider === 'slack'
+                  ? 'Leave blank for all channels, or e.g. C0123456, D0987654'
+                  : provider === 'email'
+                    ? 'Leave blank for all senders, or e.g. ops@acme.com'
+                    : provider === 'telegram'
+                      ? 'Leave blank for all chats, or e.g. -1001234567890'
+                      : provider === 'whatsapp'
+                        ? 'Leave blank for all numbers, or e.g. 15551234567'
+                        : 'Leave blank for all Teams conversations'
+              }
               value={allowlist}
               onChange={(e) => setAllowlist(e.target.value)}
             />
@@ -1157,9 +1463,7 @@ export function BridgeModal(props: {
                   : 'Connecting…'
                 : editingId
                   ? 'Save Changes'
-                  : provider === 'slack'
-                    ? 'Connect to Slack'
-                    : 'Connect to Teams'}
+                  : `Connect to ${BRIDGE_PROVIDER_LABELS[provider]}`}
             </button>
           </div>
         </form>
