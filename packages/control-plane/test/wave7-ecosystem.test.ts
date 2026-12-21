@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { WorkforceEngine } from '../src/runtime.js';
 import { createWorkforceServer } from '../src/server.js';
 import { generateSessionToken } from '../src/auth.js';
@@ -553,3 +557,120 @@ test('Wave 7.4: Zero-Exposure Browser Login Vault binds strictly to active hostn
     engine.close();
   }
 });
+
+test('Wave 7.5: Legacy pre-v0.5.0 grantbound.db upgrades cleanly in place with zero saveResource errors or receipt loss', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'gb-wf-legacy-db-'));
+  const gbDbPath = join(dataDir, 'grantbound.db');
+  const origConsoleError = console.error;
+  const capturedErrors: string[] = [];
+
+  try {
+    // Seed a legacy 0.2.0/0.3.0 Grantbound SQLite database missing v0.5.0 columns
+    const seed = new DatabaseSync(gbDbPath);
+    seed.exec(`
+      create table gb_resources (
+        id text primary key,
+        resource_type text not null,
+        version text not null,
+        sensitivity text not null,
+        schema_json text not null,
+        owner_subject_id text,
+        metadata text not null default '{}',
+        active integer not null default 1,
+        updated_at text not null default (datetime('now'))
+      );
+      create table gb_delegation_grants (
+        id text primary key,
+        from_subject_id text not null,
+        to_subject_id text not null,
+        capability_id text not null,
+        operations text not null,
+        scope text,
+        purpose text,
+        expires_at text not null,
+        revoked_at text
+      );
+      create table gb_policies (
+        id text primary key,
+        policy_key text not null unique,
+        effect text not null,
+        principal text not null,
+        operation text not null,
+        resource_id text not null,
+        scope text,
+        conditions text not null default '[]',
+        obligations text not null default '[]',
+        priority integer not null,
+        expires_at text,
+        active integer not null default 1,
+        updated_at text not null default (datetime('now'))
+      );
+      create table gb_receipts (
+        id text primary key,
+        request_id text not null,
+        status text not null,
+        actor_id text not null,
+        actor_type text not null,
+        capability_id text not null,
+        input_hash text not null,
+        decision text not null,
+        result_summary text,
+        created_at text not null
+      );
+      insert into gb_receipts (
+        id, request_id, status, actor_id, actor_type, capability_id, input_hash, decision, result_summary, created_at
+      ) values (
+        'rcpt_legacy_1', 'req_legacy_1', 'executed', 'usr_alice', 'user', 'workspace_read', 'sha256:abc', '{"effect":"allow"}', '{}', '2025-01-01T00:00:00.000Z'
+      );
+    `);
+    seed.close();
+
+    console.error = (...args: unknown[]) => {
+      capturedErrors.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(' '));
+    };
+
+    const engine = new WorkforceEngine({ dataDir, orgId: 'default' });
+    // Flush async saveResource persistence promises triggered by registerCoreCapabilities()
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    engine.close();
+
+    // Second startup must be idempotent with zero errors
+    const engine2 = new WorkforceEngine({ dataDir, orgId: 'default' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    engine2.close();
+
+    assert.deepEqual(capturedErrors, [], `Expected zero persistence errors during legacy DB upgrade, got: ${capturedErrors.join('; ')}`);
+
+    // Verify upgraded columns and preserved historical receipt
+    const verify = new DatabaseSync(gbDbPath);
+    try {
+      const resCols = (verify.prepare('pragma table_info(gb_resources)').all() as Array<{ name: string }>).map((r) => r.name);
+      assert.ok(resCols.includes('description'), 'Expected gb_resources.description column after migration');
+      assert.ok(resCols.includes('provenance_tags'), 'Expected gb_resources.provenance_tags column after migration');
+
+      const delCols = (verify.prepare('pragma table_info(gb_delegation_grants)').all() as Array<{ name: string }>).map((r) => r.name);
+      assert.ok(delCols.includes('parent_grant_id'));
+      assert.ok(delCols.includes('max_depth'));
+
+      const polCols = (verify.prepare('pragma table_info(gb_policies)').all() as Array<{ name: string }>).map((r) => r.name);
+      assert.ok(polCols.includes('system'));
+      assert.ok(polCols.includes('valid_during_starts_at'));
+
+      const preserved = verify
+        .prepare("select id, actor_id, capability_id from gb_receipts where id = 'rcpt_legacy_1'")
+        .get() as { id: string; actor_id: string; capability_id: string } | undefined;
+      assert.equal(preserved?.id, 'rcpt_legacy_1');
+      assert.equal(preserved?.actor_id, 'usr_alice');
+      assert.equal(preserved?.capability_id, 'workspace_read');
+
+      const savedResources = verify.prepare('select count(*) as n from gb_resources').get() as { n: number };
+      assert.ok(savedResources.n > 0, 'Expected core capabilities to persist into upgraded gb_resources table');
+    } finally {
+      verify.close();
+    }
+  } finally {
+    console.error = origConsoleError;
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
