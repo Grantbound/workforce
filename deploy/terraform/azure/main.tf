@@ -61,9 +61,9 @@ variable "sandbox_workload_runtime" {
 }
 
 variable "audit_immutability_state" {
-  description = "Storage account WORM immutability policy state: Locked (production compliance) or Unlocked (staging)."
+  description = "Storage account WORM immutability policy state: Unlocked (safe default for staging; pass Locked for irreversible production compliance)."
   type        = string
-  default     = "Locked"
+  default     = "Unlocked"
   validation {
     condition     = contains(["Unlocked", "Locked"], var.audit_immutability_state)
     error_message = "audit_immutability_state must be Unlocked or Locked."
@@ -142,12 +142,22 @@ resource "azurerm_subnet" "postgres" {
   }
 }
 
+resource "azurerm_subnet_network_security_group_association" "postgres" {
+  subnet_id                 = azurerm_subnet.postgres.id
+  network_security_group_id = azurerm_network_security_group.aks.id
+}
+
 resource "azurerm_subnet" "private_endpoints" {
   name                              = "snet-private-endpoints"
   resource_group_name               = azurerm_resource_group.grantbound.name
   virtual_network_name              = azurerm_virtual_network.grantbound.name
   address_prefixes                  = ["10.46.17.0/24"]
   private_endpoint_network_policies = "Enabled"
+}
+
+resource "azurerm_subnet_network_security_group_association" "private_endpoints" {
+  subnet_id                 = azurerm_subnet.private_endpoints.id
+  network_security_group_id = azurerm_network_security_group.aks.id
 }
 
 # ---------------------------------------------------------------------------
@@ -197,6 +207,9 @@ resource "azurerm_kubernetes_cluster_node_pool" "sandbox" {
   node_labels = {
     "grantbound.workforce/plane" = "sandbox"
   }
+  node_taints = [
+    "grantbound.workforce/plane=sandbox:NoSchedule",
+  ]
 }
 
 # ---------------------------------------------------------------------------
@@ -282,6 +295,22 @@ resource "azurerm_role_assignment" "control_plane_kv_crypto" {
   scope                = azurerm_key_vault.grantbound.id
   role_definition_name = "Key Vault Crypto User"
   principal_id         = azurerm_user_assigned_identity.control_plane.principal_id
+}
+
+resource "azurerm_key_vault_key" "cmek" {
+  name         = "grantbound-workforce-cmek"
+  key_vault_id = azurerm_key_vault.grantbound.id
+  key_type     = "RSA"
+  key_size     = 3072
+  key_opts     = ["wrapKey", "unwrapKey", "encrypt", "decrypt"]
+
+  rotation_policy {
+    automatic {
+      time_before_expiry = "P30D"
+    }
+    expire_after         = "P180D"
+    notify_before_expiry = "P29D"
+  }
 }
 
 resource "azurerm_private_dns_zone" "key_vault" {

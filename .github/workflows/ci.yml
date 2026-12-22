@@ -28,7 +28,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Typecheck all workspaces
         run: npm run check
@@ -47,6 +47,12 @@ jobs:
           if command -v helm >/dev/null 2>&1; then
             helm lint deploy/helm/grantbound-workforce
             helm template grantbound-workforce deploy/helm/grantbound-workforce > /dev/null
+            RENDERED="$(helm template grantbound-workforce deploy/helm/grantbound-workforce \
+              --set byom.zdrRequired=false \
+              --set observability.metricsEnabled=false \
+              --set sandbox.dedicatedDeployment.enabled=true)"
+            echo "$RENDERED" | grep -A1 'name: GRANTBOUND_ZDR_REQUIRED' | grep -q 'value: "false"'
+            echo "$RENDERED" | grep -A1 'name: GRANTBOUND_METRICS_ENABLED' | grep -q 'value: "false"'
           else
             echo "helm CLI not installed on runner; skipping helm lint"
           fi
@@ -79,23 +85,30 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Build control-plane package
         run: npm run build
 
-      - name: Ensure psql client is available
-        run: |
-          if ! command -v psql >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y postgresql-client
-          fi
-
-      - name: Load WORKFORCE_POSTGRES_SCHEMA and verify idempotency
+      - name: Verify PostgresWorkforceStore schema, migrations, and work queue idempotency
         env:
           DATABASE_URL: postgres://grantbound:ci_test_password@127.0.0.1:5432/grantbound_workforce
         run: |
-          node -e "import('./packages/control-plane/dist/src/postgres-adapter.js').then((m) => { if (!m.WORKFORCE_POSTGRES_SCHEMA) process.exit(1); process.stdout.write(m.WORKFORCE_POSTGRES_SCHEMA); })" > /tmp/workforce_schema.sql
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f /tmp/workforce_schema.sql
-          # Re-run to verify IF NOT EXISTS idempotency
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f /tmp/workforce_schema.sql
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'ws_%' ORDER BY table_name;"
+          node --input-type=module -e "
+            import { PostgresWorkforceStore, WORKFORCE_POSTGRES_SCHEMA_VERSION } from './packages/control-plane/dist/src/postgres-adapter.js';
+            const store1 = await PostgresWorkforceStore.connect(process.env.DATABASE_URL);
+            await store1.migrate();
+            const v1 = await store1.getSchemaVersion();
+            if (v1 !== WORKFORCE_POSTGRES_SCHEMA_VERSION) throw new Error('Expected schema v' + WORKFORCE_POSTGRES_SCHEMA_VERSION + ', got ' + v1);
+            await store1.enqueueRoutineWorkItem({ id: 'wi_ci_1', orgId: 'default', kind: 'routine_run', payload: { routineId: 'rt_ci_1' } });
+            const claimed = await store1.claimNextRoutineWorkItem('ci-worker', 120);
+            if (!claimed || claimed.id !== 'wi_ci_1') throw new Error('Expected claimed work item wi_ci_1');
+            await store1.completeRoutineWorkItem(claimed.id, 'done');
+            await store1.close();
+            // Re-connect and re-run migrate() to verify full idempotency
+            const store2 = await PostgresWorkforceStore.connect(process.env.DATABASE_URL);
+            await store2.migrate();
+            const v2 = await store2.getSchemaVersion();
+            if (v2 !== WORKFORCE_POSTGRES_SCHEMA_VERSION) throw new Error('Idempotent re-migrate failed: ' + v2);
+            await store2.close();
+          "

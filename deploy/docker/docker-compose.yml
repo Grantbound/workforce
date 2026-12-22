@@ -25,20 +25,26 @@ services:
       - data
 
   minio:
-    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
     restart: unless-stopped
-    command: server /data --console-address ":9001"
+    command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-grantbound}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 10s
     volumes:
       - minio_data:/data
+    networks:
+      - data
+
+  minio-init:
+    image: ${MINIO_CLIENT_IMAGE:-cgr.dev/chainguard/minio-client:latest}
+    restart: on-failure
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER:-grantbound}:${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}@minio:9000
+    command: ["mb", "--ignore-existing", "--with-lock", "local/${S3_BUCKET:-grantbound-audit-worm}"]
     networks:
       - data
 
@@ -55,12 +61,12 @@ services:
       - ALL
     restart: unless-stopped
     working_dir: /app
-    command: ["node", "packages/control-plane/dist/src/cli.js", "serve", "--port", "4110"]
+    command: ["node", "packages/control-plane/dist/src/cli.js", "serve"]
     ports:
       - "127.0.0.1:4110:4110"
     environment:
       HOST: "0.0.0.0"
-      PORT: "4110"
+      PORT: ${PORT:-4110}
       GRANTBOUND_DATA_DIR: /data
       GRANTBOUND_TRUST_PROXY: ${GRANTBOUND_TRUST_PROXY:-false}
       GRANTBOUND_PUBLIC_URL: ${GRANTBOUND_PUBLIC_URL:-http://127.0.0.1:4110}
@@ -73,6 +79,8 @@ services:
       GRANTBOUND_KMS_KEY_ID: ${GRANTBOUND_KMS_KEY_ID:-}
       VAULT_ADDR: ${VAULT_ADDR:-}
       VAULT_TOKEN: ${VAULT_TOKEN:-}
+      VAULT_TRANSIT_KEY: ${VAULT_TRANSIT_KEY:-}
+      GRANTBOUND_BYOM_PROVIDER: ${GRANTBOUND_BYOM_PROVIDER:-}
       GRANTBOUND_BYOM_ENDPOINT: ${GRANTBOUND_BYOM_ENDPOINT:-}
       GRANTBOUND_BYOM_MODEL: ${GRANTBOUND_BYOM_MODEL:-}
       GRANTBOUND_ZDR_REQUIRED: ${GRANTBOUND_ZDR_REQUIRED:-false}
@@ -80,7 +88,7 @@ services:
       S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
       S3_BUCKET: ${S3_BUCKET:-grantbound-audit-worm}
       S3_REGION: ${S3_REGION:-us-east-1}
-      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-grantbound_minio}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-grantbound}}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}}
       S3_OBJECT_LOCK_MODE: ${S3_OBJECT_LOCK_MODE:-COMPLIANCE}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -95,8 +103,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     networks:
       - data
       - control

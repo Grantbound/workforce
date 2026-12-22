@@ -51,10 +51,12 @@ export function VisibilityModal(props: VisibilityModalProps) {
   const [report, setReport] = useState<VisibilityReport | null>(null);
   const [selectedLevel, setSelectedLevel] = useState<WatchtowerVisibility>('none');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   async function loadReport() {
     setLoading(true);
+    setLoadError(null);
     try {
       const res =
         scope === 'channel' && channelId
@@ -63,7 +65,11 @@ export function VisibilityModal(props: VisibilityModalProps) {
       if (res.ok && res.data.report) {
         setReport(res.data.report);
         setSelectedLevel(res.data.report.level);
+      } else {
+        setLoadError(res.data.detail ?? res.data.error ?? `Failed to load visibility settings (HTTP ${res.status}).`);
       }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Network error loading visibility settings.');
     } finally {
       setLoading(false);
     }
@@ -114,10 +120,16 @@ export function VisibilityModal(props: VisibilityModalProps) {
   }
 
   async function handleBotDefaultChange(botId: string, level: WatchtowerVisibility) {
-    const res = await workforceApi.updateBotVisibility(botId, level);
-    if (res.ok) {
-      await loadReport();
-      onSaved('Updated coworker default visibility.');
+    try {
+      const res = await workforceApi.updateBotVisibility(botId, level);
+      if (res.ok) {
+        await loadReport();
+        onSaved('Updated coworker default visibility.');
+      } else {
+        onSaved(res.data.detail ?? res.data.error ?? 'Could not update coworker default visibility.');
+      }
+    } catch (err) {
+      onSaved(err instanceof Error ? err.message : 'Could not update coworker default visibility.');
     }
   }
 
@@ -140,8 +152,17 @@ export function VisibilityModal(props: VisibilityModalProps) {
           </button>
         </div>
 
-        {loading || !report ? (
+        {loading ? (
           <div style={{ padding: '24px 0', fontSize: 13, color: 'var(--text-muted)' }}>Loading visibility details…</div>
+        ) : loadError || !report ? (
+          <div role="alert" style={{ padding: '18px 0', display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontSize: 13, color: 'var(--accent-red, #b91c1c)' }}>{loadError ?? 'Unable to load visibility report.'}</div>
+            <div>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadReport()}>
+                Retry
+              </button>
+            </div>
+          </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16, marginTop: 14 }}>
             {/* 4 explicit visibility options */}

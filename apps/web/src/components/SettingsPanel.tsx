@@ -247,17 +247,44 @@ export function SettingsPanel(props: SettingsPanelProps) {
     }
   }
 
-  async function handleSearchArchives(q: string) {
+  const archiveSearchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const archiveSearchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (archiveSearchTimerRef.current) clearTimeout(archiveSearchTimerRef.current);
+      archiveSearchAbortRef.current?.abort();
+    };
+  }, []);
+
+  function handleSearchArchives(q: string) {
     setArchiveQuery(q);
-    if (!q.trim()) {
+    if (archiveSearchTimerRef.current) {
+      clearTimeout(archiveSearchTimerRef.current);
+      archiveSearchTimerRef.current = undefined;
+    }
+    archiveSearchAbortRef.current?.abort();
+    const trimmed = q.trim();
+    if (!trimmed) {
       setArchiveResults(null);
       return;
     }
-    const res = await fetch(orgApiPath(`/workspaces/archives?q=${encodeURIComponent(q.trim())}&limit=50`, state.orgId));
-    const data = (await res.json().catch(() => ({}))) as { archives?: WorkspaceArchiveRecord[] };
-    if (res.ok && Array.isArray(data.archives)) {
-      setArchiveResults(data.archives);
-    }
+    archiveSearchTimerRef.current = setTimeout(() => {
+      const controller = new AbortController();
+      archiveSearchAbortRef.current = controller;
+      void fetch(orgApiPath(`/workspaces/archives?q=${encodeURIComponent(trimmed)}&limit=50`, state.orgId), {
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          const data = (await res.json().catch(() => ({}))) as { archives?: WorkspaceArchiveRecord[] };
+          if (!controller.signal.aborted && res.ok && Array.isArray(data.archives)) {
+            setArchiveResults(data.archives);
+          }
+        })
+        .catch(() => {
+          // Ignore aborted/offline search errors
+        });
+    }, 250);
   }
 
   async function handleRestoreArchive(arch: WorkspaceArchiveRecord) {

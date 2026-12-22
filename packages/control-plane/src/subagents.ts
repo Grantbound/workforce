@@ -16,12 +16,14 @@
  * 6. Individual cancellation: every subagent has its own AbortController so stopping one helper never kills siblings.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import type { Subject } from '@grantbound/core';
 import { routerMessagesToChatMessages, runWorkforceBotTurn } from '@grantbound/workforce-bot-runtime';
+import { scrubSandboxEnv } from '@grantbound/workforce-computer-agent';
 import { redactText } from '@grantbound/workforce-model-router';
 import { SETUP_CAPABILITY_IDS, WORKFORCE_ADMIN_CAPABILITY_IDS, WORKFORCE_MANAGE_BUNDLE_ID } from './kernel.js';
 import type { WorkforceEngine } from './runtime.js';
@@ -35,6 +37,14 @@ import type {
   WorkforceUser,
 } from './types.js';
 import { normalizeSubagentLimits } from './watchtower.js';
+
+const execFileAsync = promisify(execFile);
+const HARDENED_GIT_FLAGS = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.sshCommand=/bin/false',
+  '-c', 'protocol.ext.allow=never',
+];
 
 export const NEVER_DELEGABLE_SUBAGENT_CAPS = new Set<string>([
   'subagent_run',
@@ -192,33 +202,43 @@ export function computeAttenuatedSubagentCapabilities(params: {
   return { allowed, blocked: Array.from(blocked) };
 }
 
-function prepareIsolatedSubagentWorkspace(
+async function prepareIsolatedSubagentWorkspace(
   parentSandboxRoot: string,
+  targetDir: string,
   subagentId: string,
-): { workspacePath: string; isolationMode: 'git_worktree' | 'isolated_dir'; cleanup: () => void } {
-  const subagentsDir = join(parentSandboxRoot, '.subagents');
-  mkdirSync(subagentsDir, { recursive: true });
-  const targetDir = join(subagentsDir, subagentId);
+  role: 'worker' | 'reviewer',
+): Promise<{ workspacePath: string; targetRoot: string; isolationMode: 'git_worktree' | 'isolated_dir'; cleanup: () => Promise<void> }> {
+  if (role === 'reviewer') {
+    return {
+      workspacePath: `.subagents/${subagentId}`,
+      targetRoot: parentSandboxRoot,
+      isolationMode: 'isolated_dir',
+      cleanup: async () => {},
+    };
+  }
 
+  const scrubbedEnv = scrubSandboxEnv(process.env);
   if (existsSync(join(parentSandboxRoot, '.git'))) {
     try {
-      execFileSync('git', ['worktree', 'add', '--detach', targetDir, 'HEAD'], {
+      // Remove empty directory created by sandboxRoot() so `git worktree add` can populate it cleanly
+      rmSync(targetDir, { recursive: true, force: true });
+      await execFileAsync('git', [...HARDENED_GIT_FLAGS, 'worktree', 'add', '--detach', targetDir, 'HEAD'], {
         cwd: parentSandboxRoot,
-        stdio: 'ignore',
+        env: scrubbedEnv,
         timeout: 5_000,
       });
       return {
         workspacePath: `.subagents/${subagentId}`,
+        targetRoot: targetDir,
         isolationMode: 'git_worktree',
-        cleanup: () => {
+        cleanup: async () => {
           try {
-            execFileSync('git', ['worktree', 'remove', '--force', targetDir], {
+            await execFileAsync('git', [...HARDENED_GIT_FLAGS, 'worktree', 'remove', '--force', targetDir], {
               cwd: parentSandboxRoot,
-              stdio: 'ignore',
+              env: scrubbedEnv,
               timeout: 5_000,
             });
           } catch {
-            // fallback cleanup
             try {
               rmSync(targetDir, { recursive: true, force: true });
             } catch {
@@ -235,8 +255,9 @@ function prepareIsolatedSubagentWorkspace(
   mkdirSync(targetDir, { recursive: true });
   return {
     workspacePath: `.subagents/${subagentId}`,
+    targetRoot: targetDir,
     isolationMode: 'isolated_dir',
-    cleanup: () => {
+    cleanup: async () => {
       // Keep isolated output directory accessible for inspection inside the sandbox
     },
   };
@@ -286,8 +307,10 @@ export async function runParallelSubagents(
       expandedParentCaps,
     });
 
-    const isolated = prepareIsolatedSubagentWorkspace(parentSandboxRoot, subagentId);
-    const childSandboxScope = `${parentSandboxScope}__sub_${subagentId}`;
+    const childSandboxScope = role === 'reviewer' ? parentSandboxScope : `${parentSandboxScope}__sub_${subagentId}`;
+    const targetDir = engine.sandbox.sandboxRoot(parentBot.id, childSandboxScope);
+    const isolated = await prepareIsolatedSubagentWorkspace(parentSandboxRoot, targetDir, subagentId, role);
+    const subagentPurpose = `subagent_${role}`;
     const childSub: Subject = {
       id: `subagent:${parentBot.id}:${subagentId}`,
       type: 'agent',
@@ -318,7 +341,7 @@ export async function runParallelSubagents(
           fromSubject: parentSub,
           toSubject: childSub,
           capability: capId,
-          purpose: `subagent:${spec.name}`,
+          purpose: subagentPurpose,
           ttlMs: 10 * 60_000,
           context: {
             orgId: engine.orgId,
@@ -399,19 +422,21 @@ export async function runParallelSubagents(
 
     try {
       const allowedSet = new Set(allowed);
-      const assertion = engine.kernel.signRunAssertion({
-        runId: subagentId,
-        orgId: engine.orgId,
-        channelId: channel.id,
-        botId: parentBot.id,
-        actorUserId: actor.id,
-        initiatorKind: 'handoff',
-        credentialKind,
-        handoffDepth: 1,
-        originBotId: parentBot.id,
-        externalInputGuardrail: sharedGuardrail,
-        issuedAt: new Date().toISOString(),
-      });
+      const signCurrentAssertion = () =>
+        engine.kernel.signRunAssertion({
+          runId: subagentId,
+          orgId: engine.orgId,
+          channelId: channel.id,
+          botId: parentBot.id,
+          actorUserId: actor.id,
+          initiatorKind: 'handoff',
+          credentialKind,
+          handoffDepth: 1,
+          originBotId: parentBot.id,
+          externalInputGuardrail: sharedGuardrail,
+          issuedAt: new Date().toISOString(),
+        });
+      let assertion = signCurrentAssertion();
 
       const systemPrompt = [
         `You are subagent "${spec.name}" (role: ${role}) assisting ${parentBot.name}.`,
@@ -434,14 +459,14 @@ export async function runParallelSubagents(
 
       const loopRes = await runWorkforceBotTurn({
         grantbound: engine.kernel.gb,
-        botSubject: parentSub,
-        sandboxRoot: join(parentSandboxRoot, isolated.workspacePath),
+        botSubject: childSub,
+        sandboxRoot: isolated.targetRoot,
         sessionId: subagentId,
         modelRouter: engine.modelRouter,
         scopeKey: `${engine.orgId}:${parentBot.id}`,
         initialMessages,
         channel: channel.id,
-        purpose: `subagent_${role}`,
+        purpose: subagentPurpose,
         maxTurns: Math.min(limits.maxTurnsPerSubagent, 4),
         maxToolCallsPerTurn: 3,
         toolDeferralThreshold: 40,
@@ -455,11 +480,16 @@ export async function runParallelSubagents(
         enableDlp: true,
         extraSecrets: vaultSecrets,
         initialProvenance: sharedGuardrail ? ['external_input'] : [],
-        extraContext: () => ({
-          ...engine.kernel.buildExecutionContext(assertion, childSandboxScope),
-          runId: subagentId,
-          subagentRunId: subagentId,
-        }),
+        extraContext: () => {
+          if (sharedGuardrail && !assertion.externalInputGuardrail) {
+            assertion = signCurrentAssertion();
+          }
+          return {
+            ...engine.kernel.buildExecutionContext(assertion, childSandboxScope),
+            runId: subagentId,
+            subagentRunId: subagentId,
+          };
+        },
         filterCapabilities: (cap) => allowedSet.has(cap.id) && !NEVER_DELEGABLE_SUBAGENT_CAPS.has(cap.id),
         signal: controller.signal,
         callbacks: {
@@ -471,6 +501,7 @@ export async function runParallelSubagents(
             const capMeta = engine.kernel.gb.getResource(call.name)?.metadata;
             if (capMeta?.trust === 'untrusted') {
               sharedGuardrail = true;
+              assertion = signCurrentAssertion();
               record.guardrailTriggered = true;
               engine.armChannelGuardrail(channel.id, `subagent://${subagentId}/${call.name}`);
               logs.push({
@@ -541,7 +572,7 @@ export async function runParallelSubagents(
         summary: `Revoked ${grantIds.length} attenuated delegation grants on exit.`,
       });
       if (isolated.isolationMode === 'git_worktree') {
-        isolated.cleanup();
+        await isolated.cleanup();
       }
       persistAndEmit();
     }

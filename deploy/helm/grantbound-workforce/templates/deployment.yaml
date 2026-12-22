@@ -25,6 +25,14 @@ spec:
     spec:
       serviceAccountName: {{ include "grantbound.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default false }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: control-plane
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -82,6 +90,22 @@ spec:
             - name: VAULT_ADDR
               value: {{ .Values.kms.vaultAddr | quote }}
             {{- end }}
+            {{- if .Values.kms.vaultTransitKey }}
+            - name: VAULT_TRANSIT_KEY
+              value: {{ .Values.kms.vaultTransitKey | quote }}
+            {{- end }}
+            {{- if .Values.kms.gcpKeyResourceName }}
+            - name: GCP_KMS_KEY_RESOURCE_NAME
+              value: {{ .Values.kms.gcpKeyResourceName | quote }}
+            {{- end }}
+            {{- if .Values.kms.azureVaultUrl }}
+            - name: AZURE_KEY_VAULT_URL
+              value: {{ .Values.kms.azureVaultUrl | quote }}
+            {{- end }}
+            {{- if .Values.kms.azureKeyName }}
+            - name: AZURE_KEY_VAULT_KEY_NAME
+              value: {{ .Values.kms.azureKeyName | quote }}
+            {{- end }}
             - name: VAULT_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -104,8 +128,12 @@ spec:
             - name: GRANTBOUND_BYOM_VPC_URL
               value: {{ .Values.byom.vpcEndpointUrl | quote }}
             {{- end }}
+            {{- $zdrRequired := true }}
+            {{- if kindIs "bool" .Values.byom.zdrRequired }}
+            {{- $zdrRequired = .Values.byom.zdrRequired }}
+            {{- end }}
             - name: GRANTBOUND_ZDR_REQUIRED
-              value: {{ ternary "true" "false" (.Values.byom.zdrRequired | default true) | quote }}
+              value: {{ ternary "true" "false" $zdrRequired | quote }}
             {{- if .Values.sandbox.dedicatedDeployment.enabled }}
             - name: GRANTBOUND_SANDBOX_SUPERVISOR_URL
               value: "http://grantbound-sandbox:4100"
@@ -142,8 +170,12 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.observability.otelExporterOtlpEndpoint | quote }}
             {{- end }}
+            {{- $metricsEnabled := true }}
+            {{- if kindIs "bool" .Values.observability.metricsEnabled }}
+            {{- $metricsEnabled = .Values.observability.metricsEnabled }}
+            {{- end }}
             - name: GRANTBOUND_METRICS_ENABLED
-              value: {{ ternary "true" "false" (.Values.observability.metricsEnabled | default true) | quote }}
+              value: {{ ternary "true" "false" $metricsEnabled | quote }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -174,7 +206,7 @@ spec:
               mountPath: /tmp
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /readyz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -196,4 +228,5 @@ spec:
           emptyDir: {}
           {{- end }}
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.tmpSizeLimit | default "512Mi" }}

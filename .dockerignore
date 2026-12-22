@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+**/node_modules
+**/dist
+**/dist-test
+dist-airgap
+e2e
+test-results
+playwright-report
+docs
+*.log
+*.tgz
+!vendor/*.tgz

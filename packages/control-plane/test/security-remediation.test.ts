@@ -166,7 +166,7 @@ test('WF-C1: Global fail-closed auth across API, SSE, MCP, admin RBAC, and anti-
   }
 });
 
-test('WF-C2 & M7: Strict CORS allowlist, CSRF blocking, SameSite=Strict cookies, and security headers', async () => {
+test('WF-C2 & M7: Strict CORS allowlist, CSRF blocking, SameSite=Lax cookies, and security headers', async () => {
   const engine = new WorkforceEngine({ dataDir: ':memory:' });
   const srv = await startServer(engine);
   try {
@@ -183,7 +183,8 @@ test('WF-C2 & M7: Strict CORS allowlist, CSRF blocking, SameSite=Strict cookies,
     });
     assert.equal(signupRes.status, 201);
     const setCookie = signupRes.headers.get('set-cookie') ?? '';
-    assert.match(setCookie, /SameSite=Strict/i);
+    // SameSite=Lax allows top-level OIDC/SAML/OAuth callback redirects while blocking cross-site POSTs
+    assert.match(setCookie, /SameSite=Lax/i);
     assert.match(setCookie, /HttpOnly/i);
     assert.equal(signupRes.headers.get('x-frame-options'), 'DENY');
     assert.equal(signupRes.headers.get('x-content-type-options'), 'nosniff');

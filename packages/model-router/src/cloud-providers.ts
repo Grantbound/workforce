@@ -17,6 +17,7 @@ export interface CloudTurnResult {
   inputTokens: number;
   outputTokens: number;
   streamed?: boolean;
+  stopReason?: string;
 }
 
 export interface AwsCredentials {
@@ -273,7 +274,7 @@ export async function resolveAwsCredentials(options: {
     } else {
       const jwt = (await readFile(tokenFile, 'utf8')).trim();
       const stsUrl = `https://sts.${encodeURIComponent(region)}.amazonaws.com/`;
-      await assertSafeOutboundUrl(stsUrl, { allowHttpLoopback: false, allowPrivateVpc: false });
+      await assertSafeOutboundUrl(stsUrl, { allowHttpLoopback: false, allowPrivateVpc: true });
       const form = new URLSearchParams({
         Action: 'AssumeRoleWithWebIdentity',
         Version: '2011-06-15',
@@ -510,7 +511,7 @@ export async function resolveGcpAccessToken(options: {
           return saCached;
         }
         const tokenUri = parsed.token_uri || 'https://oauth2.googleapis.com/token';
-        await assertSafeOutboundUrl(tokenUri, { allowHttpLoopback: false, allowPrivateVpc: false });
+        await assertSafeOutboundUrl(tokenUri, { allowHttpLoopback: false, allowPrivateVpc: true });
         const assertion = createServiceAccountJwtAssertion(
           { client_email: parsed.client_email, private_key: parsed.private_key, token_uri: tokenUri },
           scope,
@@ -541,7 +542,7 @@ export async function resolveGcpAccessToken(options: {
         }
       } else if (parsed.type === 'authorized_user' && parsed.client_id && parsed.client_secret && parsed.refresh_token) {
         const tokenUri = parsed.token_uri || 'https://oauth2.googleapis.com/token';
-        await assertSafeOutboundUrl(tokenUri, { allowHttpLoopback: false, allowPrivateVpc: false });
+        await assertSafeOutboundUrl(tokenUri, { allowHttpLoopback: false, allowPrivateVpc: true });
         const form = new URLSearchParams({
           grant_type: 'refresh_token',
           client_id: parsed.client_id,
@@ -645,7 +646,12 @@ function buildBedrockMessages(messages: RouterMessage[]): Array<Record<string, u
       }
       continue;
     }
-    out.push({ role: 'user', content: [{ text: m.content }] });
+    const prev = out[out.length - 1];
+    if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+      (prev.content as Array<Record<string, unknown>>).push({ text: m.content });
+    } else {
+      out.push({ role: 'user', content: [{ text: m.content }] });
+    }
   }
   return out;
 }
@@ -705,6 +711,7 @@ function buildGeminiContents(messages: RouterMessage[]): Array<Record<string, un
 
 interface GeminiResponseChunk {
   candidates?: Array<{
+    finishReason?: string;
     content?: {
       parts?: Array<{
         text?: string;
@@ -730,6 +737,7 @@ async function readGeminiSseResponse(
   const toolCalls: RouterToolCall[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
+  let stopReason: string | undefined;
 
   const processLine = (rawLine: string) => {
     const line = rawLine.trim();
@@ -738,7 +746,9 @@ async function readGeminiSseResponse(
     if (!payload || payload === '[DONE]') return;
     try {
       const chunk = JSON.parse(payload) as GeminiResponseChunk;
-      for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+      const candidate = chunk.candidates?.[0];
+      if (candidate?.finishReason) stopReason = candidate.finishReason;
+      for (const part of candidate?.content?.parts ?? []) {
         if (part.text) {
           fullText += part.text;
           onTextDelta?.(part.text);
@@ -774,6 +784,7 @@ async function readGeminiSseResponse(
     inputTokens,
     outputTokens,
     streamed: true,
+    stopReason,
   };
 }
 
@@ -971,6 +982,7 @@ async function readBedrockEventStreamResponse(
   let fullText = '';
   let inputTokens = 0;
   let outputTokens = 0;
+  let stopReason: string | undefined;
   const toolBlocks = new Map<
     number,
     { id: string; name: string; inputJson: string; initialInput?: Record<string, unknown> }
@@ -1038,6 +1050,12 @@ async function readBedrockEventStreamResponse(
       return;
     }
 
+    if (eventType === 'messageStop') {
+      const ev = (payload.messageStop as Record<string, unknown> | undefined) ?? payload;
+      if (typeof ev.stopReason === 'string') stopReason = ev.stopReason;
+      return;
+    }
+
     if (eventType === 'metadata') {
       const ev = (payload.metadata as Record<string, unknown> | undefined) ?? payload;
       const usage = ev.usage as { inputTokens?: number; outputTokens?: number } | undefined;
@@ -1082,12 +1100,14 @@ async function readBedrockEventStreamResponse(
     inputTokens,
     outputTokens,
     streamed: true,
+    stopReason,
   };
 }
 
 export interface BedrockConverseOptions {
   awsAuthHooks?: AwsCredentialResolutionHooks;
   onTextDelta?: (delta: string) => void;
+  maxTokens?: number;
 }
 
 /**
@@ -1101,7 +1121,7 @@ export async function callBedrockConverse(
   tools: RouterToolSpec[],
   signal?: AbortSignal,
   onTextDeltaOrOptions?: ((delta: string) => void) | BedrockConverseOptions,
-  extraOptions?: { awsAuthHooks?: AwsCredentialResolutionHooks },
+  extraOptions?: { awsAuthHooks?: AwsCredentialResolutionHooks; maxTokens?: number },
 ): Promise<CloudTurnResult> {
   const onTextDelta =
     typeof onTextDeltaOrOptions === 'function' ? onTextDeltaOrOptions : onTextDeltaOrOptions?.onTextDelta;
@@ -1109,6 +1129,16 @@ export async function callBedrockConverse(
     typeof onTextDeltaOrOptions === 'function'
       ? extraOptions?.awsAuthHooks
       : (onTextDeltaOrOptions?.awsAuthHooks ?? extraOptions?.awsAuthHooks);
+  const maxTokens =
+    typeof onTextDeltaOrOptions === 'function'
+      ? extraOptions?.maxTokens
+      : (onTextDeltaOrOptions?.maxTokens ?? extraOptions?.maxTokens);
+  const resolvedMaxTokens =
+    typeof maxTokens === 'number' && Number.isInteger(maxTokens) && maxTokens > 0
+      ? maxTokens
+      : typeof endpoint.maxTokens === 'number' && Number.isInteger(endpoint.maxTokens) && endpoint.maxTokens > 0
+        ? endpoint.maxTokens
+        : undefined;
 
   const wantStream = Boolean(onTextDelta);
   const base = (endpoint.baseUrl ?? 'https://bedrock-runtime.us-east-1.amazonaws.com').replace(/\/$/, '');
@@ -1127,6 +1157,7 @@ export async function callBedrockConverse(
   const body: Record<string, unknown> = {
     messages: converseMessages,
     ...(systemBlocks.length > 0 ? { system: systemBlocks } : {}),
+    ...(resolvedMaxTokens ? { inferenceConfig: { maxTokens: resolvedMaxTokens } } : {}),
     ...(tools.length > 0
       ? {
           toolConfig: {
@@ -1174,6 +1205,7 @@ export async function callBedrockConverse(
   }
 
   const json = (await res.json()) as {
+    stopReason?: string;
     output?: {
       message?: {
         content?: Array<{ text?: string; toolUse?: { toolUseId: string; name: string; input: Record<string, unknown> } }>;
@@ -1198,6 +1230,7 @@ export async function callBedrockConverse(
     inputTokens: json.usage?.inputTokens ?? 0,
     outputTokens: json.usage?.outputTokens ?? 0,
     streamed: false,
+    stopReason: json.stopReason,
   };
 }
 
@@ -1212,7 +1245,7 @@ export async function callVertexGenerateContent(
   tools: RouterToolSpec[],
   signal?: AbortSignal,
   onTextDelta?: (delta: string) => void,
-  options?: { gcpAuthHooks?: GcpAuthResolutionHooks },
+  options?: { gcpAuthHooks?: GcpAuthResolutionHooks; maxTokens?: number },
 ): Promise<CloudTurnResult> {
   const defaultLoc = process.env.VERTEX_LOCATION ?? process.env.GOOGLE_CLOUD_REGION ?? 'us-central1';
   const defaultProj = process.env.VERTEX_PROJECT ?? process.env.GOOGLE_CLOUD_PROJECT;
@@ -1235,10 +1268,17 @@ export async function callVertexGenerateContent(
     .map((m) => m.content)
     .join('\n\n');
   const contents = buildGeminiContents(messages);
+  const resolvedMaxTokens =
+    typeof options?.maxTokens === 'number' && Number.isInteger(options.maxTokens) && options.maxTokens > 0
+      ? options.maxTokens
+      : typeof endpoint.maxTokens === 'number' && Number.isInteger(endpoint.maxTokens) && endpoint.maxTokens > 0
+        ? endpoint.maxTokens
+        : undefined;
 
   const body: Record<string, unknown> = {
     contents,
     ...(systemInstruction ? { systemInstruction: { parts: [{ text: systemInstruction }] } } : {}),
+    ...(resolvedMaxTokens ? { generationConfig: { maxOutputTokens: resolvedMaxTokens } } : {}),
     ...(tools.length > 0
       ? {
           tools: [
@@ -1300,6 +1340,7 @@ export async function callVertexGenerateContent(
     inputTokens: json.usageMetadata?.promptTokenCount ?? 0,
     outputTokens: json.usageMetadata?.candidatesTokenCount ?? 0,
     streamed: false,
+    stopReason: json.candidates?.[0]?.finishReason,
   };
 }
 
@@ -1314,6 +1355,7 @@ export async function callGeminiGenerateContent(
   tools: RouterToolSpec[],
   signal?: AbortSignal,
   onTextDelta?: (delta: string) => void,
+  options?: { maxTokens?: number },
 ): Promise<CloudTurnResult> {
   const base = (endpoint.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
   const wantStream = Boolean(onTextDelta);
@@ -1330,10 +1372,17 @@ export async function callGeminiGenerateContent(
     .map((m) => m.content)
     .join('\n\n');
   const contents = buildGeminiContents(messages);
+  const resolvedMaxTokens =
+    typeof options?.maxTokens === 'number' && Number.isInteger(options.maxTokens) && options.maxTokens > 0
+      ? options.maxTokens
+      : typeof endpoint.maxTokens === 'number' && Number.isInteger(endpoint.maxTokens) && endpoint.maxTokens > 0
+        ? endpoint.maxTokens
+        : undefined;
 
   const body: Record<string, unknown> = {
     contents,
     ...(systemInstruction ? { systemInstruction: { parts: [{ text: systemInstruction }] } } : {}),
+    ...(resolvedMaxTokens ? { generationConfig: { maxOutputTokens: resolvedMaxTokens } } : {}),
     ...(tools.length > 0
       ? {
           tools: [
@@ -1388,5 +1437,6 @@ export async function callGeminiGenerateContent(
     inputTokens: json.usageMetadata?.promptTokenCount ?? 0,
     outputTokens: json.usageMetadata?.candidatesTokenCount ?? 0,
     streamed: false,
+    stopReason: json.candidates?.[0]?.finishReason,
   };
 }

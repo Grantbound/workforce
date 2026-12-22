@@ -464,10 +464,15 @@ export class BotWorkspaceSandbox {
     let latestMs = 0;
     let searchBytes = 0;
     const MAX_SEARCH_BYTES = 256 * 1024;
+    const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024; // 64 MiB total uncompressed workspace archive cap
 
     const root = this.sandboxRoot(botId, scopeKey);
     for (const f of files) {
       const target = this.resolveSafePath(root, f.path);
+      const st = statSync(target);
+      if (totalBytes + st.size > MAX_ARCHIVE_BYTES) {
+        throw new Error(`ARCHIVE_TOO_LARGE: Workspace exceeds ${MAX_ARCHIVE_BYTES} byte archive cap.`);
+      }
       const raw = readFileSync(target);
       totalBytes += raw.length;
       const m = Date.parse(f.modifiedAt);
@@ -533,7 +538,8 @@ export class BotWorkspaceSandbox {
 
   readArchivedFile(archivePath: string, relPath: string): { path: string; content: string; sizeBytes: number } {
     const safePath = this.assertSafeArchivePath(archivePath);
-    const raw = gunzipSync(readFileSync(safePath)).toString('utf8');
+    const MAX_ARCHIVE_JSON_BYTES = 96 * 1024 * 1024; // 64 MiB base64-encoded + metadata
+    const raw = gunzipSync(readFileSync(safePath), { maxOutputLength: MAX_ARCHIVE_JSON_BYTES }).toString('utf8');
     const parsed = JSON.parse(raw) as {
       entries: Array<{ path: string; sizeBytes: number; contentBase64: string; isText?: boolean }>;
     };
@@ -550,7 +556,8 @@ export class BotWorkspaceSandbox {
     options?: { overwrite?: boolean },
   ): { restoredFiles: number; skippedFiles: number } {
     const safePath = this.assertSafeArchivePath(archivePath);
-    const raw = gunzipSync(readFileSync(safePath)).toString('utf8');
+    const MAX_ARCHIVE_JSON_BYTES = 96 * 1024 * 1024;
+    const raw = gunzipSync(readFileSync(safePath), { maxOutputLength: MAX_ARCHIVE_JSON_BYTES }).toString('utf8');
     const parsed = JSON.parse(raw) as {
       entries: Array<{ path: string; contentBase64: string; isText?: boolean }>;
     };

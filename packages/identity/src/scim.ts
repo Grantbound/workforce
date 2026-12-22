@@ -690,6 +690,18 @@ function tokenizeScimFilter(filter: string): ScimFilterToken[] {
 function parseScimFilterAst(filter: string): ScimFilterAst {
   const tokens = tokenizeScimFilter(filter);
   let pos = 0;
+  let depth = 0;
+  const MAX_FILTER_DEPTH = 64;
+
+  const enterDepth = () => {
+    depth += 1;
+    if (depth > MAX_FILTER_DEPTH) {
+      throw new Error('SCIM_INVALID_FILTER: Filter nesting depth exceeds maximum allowed limit.');
+    }
+  };
+  const leaveDepth = () => {
+    depth -= 1;
+  };
 
   const peek = (): ScimFilterToken | undefined => tokens[pos];
   const consume = (): ScimFilterToken | undefined => tokens[pos++];
@@ -720,7 +732,12 @@ function parseScimFilterAst(filter: string): ScimFilterAst {
   function parseNot(): ScimFilterAst {
     if (isKeyword(peek(), 'not')) {
       consume();
-      return { kind: 'not', expr: parseNot() };
+      enterDepth();
+      try {
+        return { kind: 'not', expr: parseNot() };
+      } finally {
+        leaveDepth();
+      }
     }
     return parsePrimary();
   }
@@ -752,12 +769,17 @@ function parseScimFilterAst(filter: string): ScimFilterAst {
     }
     if (tok.type === 'lparen') {
       consume();
-      const inner = parseOr();
-      const close = consume();
-      if (close?.type !== 'rparen') {
-        throw new Error(`SCIM_INVALID_FILTER: Missing closing parenthesis in filter "${filter}".`);
+      enterDepth();
+      try {
+        const inner = parseOr();
+        const close = consume();
+        if (close?.type !== 'rparen') {
+          throw new Error(`SCIM_INVALID_FILTER: Missing closing parenthesis in filter "${filter}".`);
+        }
+        return inner;
+      } finally {
+        leaveDepth();
       }
-      return inner;
     }
 
     if (tok.type !== 'word') {
@@ -774,10 +796,15 @@ function parseScimFilterAst(filter: string): ScimFilterAst {
     let subPath: string | undefined;
     if (peek()?.type === 'lbracket') {
       consume();
-      valueFilter = parseOr();
-      const closeBracket = consume();
-      if (closeBracket?.type !== 'rbracket') {
-        throw new Error(`SCIM_INVALID_FILTER: Missing closing bracket in filter "${filter}".`);
+      enterDepth();
+      try {
+        valueFilter = parseOr();
+        const closeBracket = consume();
+        if (closeBracket?.type !== 'rbracket') {
+          throw new Error(`SCIM_INVALID_FILTER: Missing closing bracket in filter "${filter}".`);
+        }
+      } finally {
+        leaveDepth();
       }
       const afterBracket = peek();
       if (afterBracket?.type === 'word' && afterBracket.value.startsWith('.')) {

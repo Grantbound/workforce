@@ -542,10 +542,19 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
           const name = asString(p.name);
           const prompt = asString(p.prompt);
           if (!name || !prompt) throw new Error('VALIDATION_ERROR: name and prompt are required.');
-          const bot = resolveBot(engine, p) ?? engine.store.listBots(engine.orgId)[0];
+          const isAdmin = engine.kernel.isOrgAdmin(actor);
+          const bot =
+            resolveBot(engine, p) ??
+            engine.store.listBots(engine.orgId).find((b) => engine.store.canUserAccessBot(actor, b));
           if (!bot) throw new Error('BOT_NOT_FOUND');
+          if (!isAdmin && !engine.store.canUserAccessBot(actor, bot)) {
+            throw new Error('BOT_ACCESS_DENIED: You do not have access to this coworker.');
+          }
           const ch = resolveChannel(engine, p) ?? engine.store.listChannelsForUser(engine.orgId, actor.id)[0];
           if (!ch) throw new Error('CHANNEL_NOT_FOUND');
+          if (!isAdmin && !ch.memberUserIds.includes(actor.id)) {
+            throw new Error('CHANNEL_ACCESS_DENIED: You are not a member of this channel.');
+          }
           const triggerKind = p.triggerKind === 'cron' || p.triggerKind === 'webhook' ? p.triggerKind : 'interval';
           const routine = engine.routines.registerRoutine({
             name,
@@ -614,13 +623,28 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
         case 'configure_bridge': {
           const bot = resolveBot(engine, p);
           if (!bot) throw new Error('BOT_NOT_FOUND');
-          const provider = p.provider === 'teams' ? 'teams' : 'slack';
+          const rawProvider = asString(p.provider) || 'slack';
+          if (
+            rawProvider !== 'slack' &&
+            rawProvider !== 'teams' &&
+            rawProvider !== 'email' &&
+            rawProvider !== 'telegram' &&
+            rawProvider !== 'whatsapp'
+          ) {
+            throw new Error(`VALIDATION_ERROR: Unsupported bridge provider "${rawProvider}".`);
+          }
           const snap = engine.bridges.configureBridge({
             id: asString(p.bridgeId) || undefined,
-            provider,
+            provider: rawProvider,
             botId: bot.id,
             name: asString(p.name) || undefined,
-            mode: p.mode === 'events_api' || p.mode === 'socket_mode' || p.mode === 'bot_framework' ? p.mode : undefined,
+            mode:
+              p.mode === 'events_api' ||
+              p.mode === 'socket_mode' ||
+              p.mode === 'bot_framework' ||
+              p.mode === 'webhook'
+                ? p.mode
+                : undefined,
             externalSenderPolicy: p.externalSenderPolicy === 'guardrail_p50' ? 'guardrail_p50' : 'deny',
             externalChannelAllowlist: asStringArray(p.externalChannelAllowlist),
             appId: asString(p.appId) || undefined,

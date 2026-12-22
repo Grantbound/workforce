@@ -6,11 +6,13 @@ set -euo pipefail
 # Dockerfile, CycloneDX SBOM, portable relative SHA256SUMS manifest, and optional Cosign signatures.
 #
 # Usage:
-#   ./deploy/airgap/build-bundle.sh [OUT_DIR] [--with-docker] [--skip-build] [--sign] [--cosign-key PATH]
+#   ./deploy/airgap/build-bundle.sh [OUT_DIR] [--with-docker] [--with-companions] [--skip-build] [--sign] [--cosign-key PATH]
 
 WORKFORCE_VERSION="${WORKFORCE_VERSION:-0.2.0}"
+ORIG_PWD="$(pwd)"
 OUT_DIR="./dist-airgap"
 WITH_DOCKER="false"
+WITH_COMPANIONS="${WITH_COMPANION_IMAGES:-false}"
 SKIP_BUILD="false"
 SIGN_BUNDLE="${COSIGN_SIGN:-false}"
 COSIGN_KEY="${COSIGN_KEY:-}"
@@ -19,6 +21,11 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --with-docker)
       WITH_DOCKER="true"
+      shift
+      ;;
+    --with-companions)
+      WITH_DOCKER="true"
+      WITH_COMPANIONS="true"
       shift
       ;;
     --skip-build)
@@ -48,6 +55,18 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+resolve_caller_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$ORIG_PWD" "$1" ;;
+  esac
+}
+
+OUT_DIR="$(resolve_caller_path "$OUT_DIR")"
+if [ -n "$COSIGN_KEY" ]; then
+  COSIGN_KEY="$(resolve_caller_path "$COSIGN_KEY")"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -83,23 +102,37 @@ INCLUDE_PATHS=(
 )
 
 # Include full production runtime dependencies (e.g. @grantbound/*, pg, and transitive runtime deps)
-# Exclude dev-only tooling such as playwright, typescript, vite, and esbuild from the offline runtime tarball.
+# Exclude dev-only tooling and frontend-bundled packages from the offline runtime tarball.
 if [ -d "node_modules" ]; then
   INCLUDE_PATHS+=(node_modules)
 fi
 
 tar -czf "$ABS_OUT_DIR/$ARCHIVE_NAME" \
   --exclude='*.map' \
+  --exclude='packages/bot-runtime/src' \
+  --exclude='packages/computer-agent/src' \
+  --exclude='packages/computer-supervisor/src' \
+  --exclude='packages/connectors/src' \
+  --exclude='packages/control-plane/src' \
+  --exclude='packages/identity/src' \
+  --exclude='packages/model-router/src' \
   --exclude='packages/*/test' \
+  --exclude='packages/*/dist/test' \
+  --exclude='packages/*/dist-test' \
   --exclude='.DS_Store' \
   --exclude='node_modules/@playwright' \
   --exclude='node_modules/playwright*' \
   --exclude='node_modules/typescript' \
   --exclude='node_modules/vite' \
   --exclude='node_modules/@vitejs' \
+  --exclude='node_modules/rollup*' \
+  --exclude='node_modules/@rollup' \
   --exclude='node_modules/esbuild' \
   --exclude='node_modules/@esbuild' \
   --exclude='node_modules/@types' \
+  --exclude='node_modules/react' \
+  --exclude='node_modules/react-dom' \
+  --exclude='node_modules/scheduler' \
   "${INCLUDE_PATHS[@]}"
 
 CHECKSUM_FILES=("$ARCHIVE_NAME")
@@ -140,7 +173,22 @@ if [ "$WITH_DOCKER" = "true" ]; then
   IMAGE_TAR="grantbound-workforce-${WORKFORCE_VERSION}-image.tar.gz"
   echo "Building and exporting Docker image $IMAGE_TAG ..."
   docker build -t "$IMAGE_TAG" "$REPO_ROOT"
-  docker save "$IMAGE_TAG" | gzip -c > "$ABS_OUT_DIR/$IMAGE_TAR"
+  EXPORT_IMAGES=("$IMAGE_TAG")
+  if [ "$WITH_COMPANIONS" = "true" ]; then
+    COMPANIONS=(
+      "${POSTGRES_IMAGE:-pgvector/pgvector:pg16}"
+      "${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}"
+      "${MINIO_CLIENT_IMAGE:-cgr.dev/chainguard/minio-client:latest}"
+    )
+    for img in "${COMPANIONS[@]}"; do
+      if docker image inspect "$img" >/dev/null 2>&1 || docker pull "$img"; then
+        EXPORT_IMAGES+=("$img")
+      else
+        echo "Warning: companion image '$img' is not cached locally and could not be pulled; skipping." >&2
+      fi
+    done
+  fi
+  docker save "${EXPORT_IMAGES[@]}" | gzip -c > "$ABS_OUT_DIR/$IMAGE_TAR"
   CHECKSUM_FILES+=("$IMAGE_TAR")
 fi
 

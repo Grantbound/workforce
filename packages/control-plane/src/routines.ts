@@ -125,9 +125,15 @@ export async function evaluateRoutineOnlyIf(
     if (target.length > 160) {
       return { matched: false, reason: 'ONLY_IF_REGEX_TOO_LONG_FAIL_CLOSED' };
     }
+    // Reject catastrophic-backtracking patterns (nested quantifiers, backreferences, or quantified overlapping groups)
+    const isUnsafeRegex =
+      /(\([^)]*[+*?]\)[+*?{])|(\([^)]*\|[^)]*\)[+*?{])|(\\[1-9])|(\{[0-9]{3,})/.test(target);
+    if (isUnsafeRegex) {
+      return { matched: false, reason: 'ONLY_IF_UNSAFE_REGEX_FAIL_CLOSED' };
+    }
     try {
       const re = new RegExp(target, 'i');
-      const matched = re.test(strVal.slice(0, 8192));
+      const matched = re.test(strVal.slice(0, 4096));
       return { matched, reason: matched ? 'ONLY_IF_MATCHED' : 'ONLY_IF_REGEX_FALSE' };
     } catch {
       return { matched: false, reason: 'ONLY_IF_INVALID_REGEX_FAIL_CLOSED' };
@@ -222,6 +228,29 @@ export function parseCronExpression(expr: string): ParsedCron {
   };
 }
 
+const zonedDtfCache = new Map<string, Intl.DateTimeFormat>();
+
+function getZonedDateFormatter(timezone: string): Intl.DateTimeFormat {
+  let dtf = zonedDtfCache.get(timezone);
+  if (!dtf) {
+    dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour12: false,
+      weekday: 'short',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+    });
+    if (zonedDtfCache.size >= 128) {
+      const oldest = zonedDtfCache.keys().next().value;
+      if (oldest !== undefined) zonedDtfCache.delete(oldest);
+    }
+    zonedDtfCache.set(timezone, dtf);
+  }
+  return dtf;
+}
+
 function getZonedDateParts(date: Date, timezone?: string): {
   minute: number;
   hour: number;
@@ -238,15 +267,7 @@ function getZonedDateParts(date: Date, timezone?: string): {
       dow: date.getUTCDay(),
     };
   }
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    hour12: false,
-    weekday: 'short',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: 'numeric',
-  });
+  const dtf = getZonedDateFormatter(timezone);
   const parts = dtf.formatToParts(date);
   const getNum = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
   const wk = (parts.find((p) => p.type === 'weekday')?.value ?? 'Sun').slice(0, 3);
@@ -267,9 +288,9 @@ function getZonedDateParts(date: Date, timezone?: string): {
  */
 export function computeNextCronRun(expr: string, afterDate = new Date(), timezone?: string): Date {
   const cron = parseCronExpression(expr);
-  if (timezone) {
-    // Validate timezone early
-    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+  if (timezone && timezone.toUpperCase() !== 'UTC') {
+    // Validate timezone early (cached)
+    getZonedDateFormatter(timezone);
   }
   const cursor = new Date(afterDate.getTime());
   cursor.setUTCSeconds(0, 0);
@@ -417,7 +438,7 @@ export class RoutineScheduler {
       maxDailyUsd?: number;
       enabled?: boolean;
       mode?: RoutineMode;
-      untilCriteria?: string;
+      untilCriteria?: string | null;
       onlyIf?: RoutineOnlyIfRule | null;
       threadRouting?: RoutineThreadRouting;
     },
@@ -452,7 +473,11 @@ export class RoutineScheduler {
       enabled: patch.enabled !== undefined ? patch.enabled : existing.enabled,
       mode: patch.mode ?? existing.mode ?? 'act',
       untilCriteria:
-        patch.untilCriteria !== undefined ? patch.untilCriteria.trim() || undefined : existing.untilCriteria,
+        patch.untilCriteria === null
+          ? undefined
+          : patch.untilCriteria !== undefined
+            ? patch.untilCriteria.trim() || undefined
+            : existing.untilCriteria,
       onlyIf: patch.onlyIf === null ? undefined : patch.onlyIf !== undefined ? patch.onlyIf : existing.onlyIf,
       threadRouting: patch.threadRouting ?? existing.threadRouting ?? 'same_thread',
       nextRunAt: this.computeNextRun(nextTrigger, now, nextInterval, nextCron, nextTz),
@@ -636,6 +661,7 @@ export class RoutineScheduler {
         initiatorKind: r.triggerKind === 'webhook' ? 'webhook' : 'routine',
         credentialKind: 'system',
         budgetPolicy: { maxDailyUsd: r.maxDailyUsd },
+        readOnlyMode: r.mode === 'notify_only',
       });
 
       r.lastRunAt = new Date().toISOString();

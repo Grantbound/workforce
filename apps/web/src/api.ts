@@ -36,14 +36,21 @@ export async function apiJson<T = Record<string, unknown>>(
   options?: {
     method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
     body?: unknown;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
   },
 ): Promise<ApiJsonResult<T>> {
+  const headers: Record<string, string> = { ...(options?.headers ?? {}) };
   const init: RequestInit = {
     method: options?.method ?? 'GET',
+    signal: options?.signal,
   };
   if (options?.body !== undefined) {
-    init.headers = { 'Content-Type': 'application/json' };
+    headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
     init.body = JSON.stringify(options.body);
+  }
+  if (Object.keys(headers).length > 0) {
+    init.headers = headers;
   }
   const res = await fetch(url, init);
   const data = (await res.json().catch(() => ({}))) as T & { detail?: string; error?: string };
@@ -85,9 +92,13 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
 
 export const workforceApi = {
   fetchAuthMe: () =>
-    apiJson<{ authenticated: boolean; hasUsers: boolean; user?: User; idpProviders?: IdpMeta[] }>(
-      orgApiPath('/auth/me'),
-    ),
+    apiJson<{
+      authenticated: boolean;
+      hasUsers: boolean;
+      setupTokenRequired?: boolean;
+      user?: User;
+      idpProviders?: IdpMeta[];
+    }>(orgApiPath('/auth/me')),
 
   logout: () => apiJson(orgApiPath('/auth/logout'), { method: 'POST' }),
 

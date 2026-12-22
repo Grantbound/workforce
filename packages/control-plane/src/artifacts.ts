@@ -12,9 +12,9 @@
 import type { ArtifactKind, WorkforceArtifact } from './types.js';
 
 export const ARTIFACT_SANDBOX_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; base-uri 'none'";
+  "default-src 'none'; sandbox allow-scripts; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; base-uri 'none'";
 
-/** Meta-tag CSP omits `frame-ancestors` (enforced via HTTP header; disallowed in `<meta>` per CSP3 spec). */
+/** Meta-tag CSP omits `frame-ancestors` and `sandbox` (enforced via HTTP header; disallowed in `<meta>` per CSP3 spec). */
 export const ARTIFACT_SANDBOX_META_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
 
@@ -62,18 +62,33 @@ function escapeHtml(raw: string): string {
 }
 
 /**
- * Neutralizes external network references (`<script src="http...">`, `<link href="http...">`,
- * `<img src="http...">`, `<iframe src="http...">`) inside raw HTML artifacts so they work offline
- * and never auto-fetch remote origins.
+ * Neutralizes external network references (`<script src=...>`, `<link href=...>`, `<img src=...>`,
+ * `<iframe>`, `<object>`, `<embed>`, `<video>`, `<audio>`, `<source>`, `<meta http-equiv="refresh">`,
+ * protocol-relative `//` URLs, and unquoted attribute values) inside raw HTML artifacts so they work
+ * offline and never auto-fetch or redirect to remote origins.
  */
 export function stripExternalMediaFromHtml(html: string): string {
+  const extUrl = String.raw`(?:https?:)?\/\/`;
+  const attrVal = (attr: string) =>
+    String.raw`\b${attr}\s*=\s*(?:"(${extUrl}[^"]*)"|'(${extUrl}[^']*)'|(${extUrl}[^\s"'=<>` + '`' + String.raw`]+))`;
   return html
-    .replace(/<script\b[^>]*\bsrc\s*=\s*["']https?:\/\/[^"']*["'][^>]*>[\s\S]*?<\/script>/gi, '<!-- external script blocked by Grantbound zero-exfil sandbox -->')
-    .replace(/<link\b[^>]*\bhref\s*=\s*["']https?:\/\/[^"']*["'][^>]*\/?>/gi, '<!-- external stylesheet blocked by Grantbound zero-exfil sandbox -->')
+    .replace(new RegExp(`<script\\b[^>]*${attrVal('src')}[^>]*>[\\s\\S]*?<\\/script>`, 'gi'), '<!-- external script blocked by Grantbound zero-exfil sandbox -->')
+    .replace(new RegExp(`<script\\b[^>]*${attrVal('src')}[^>]*\\/?>`, 'gi'), '<!-- external script blocked by Grantbound zero-exfil sandbox -->')
+    .replace(new RegExp(`<link\\b[^>]*${attrVal('href')}[^>]*\\/?>`, 'gi'), '<!-- external stylesheet blocked by Grantbound zero-exfil sandbox -->')
+    .replace(/<base\b[^>]*\/?>/gi, '<!-- base tag blocked by Grantbound zero-exfil sandbox -->')
+    .replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*\/?>/gi, '<!-- meta refresh blocked by Grantbound zero-exfil sandbox -->')
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '<!-- iframe blocked by Grantbound zero-exfil sandbox -->')
+    .replace(/<iframe\b[^>]*\/?>/gi, '<!-- iframe blocked by Grantbound zero-exfil sandbox -->')
+    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, '<!-- object blocked by Grantbound zero-exfil sandbox -->')
+    .replace(/<embed\b[^>]*\/?>/gi, '<!-- embed blocked by Grantbound zero-exfil sandbox -->')
+    .replace(new RegExp(`<(?:video|audio)\\b[^>]*${attrVal('(?:src|poster)')}[^>]*>[\\s\\S]*?<\\/(?:video|audio)>`, 'gi'), '<!-- external media blocked by Grantbound zero-exfil sandbox -->')
+    .replace(new RegExp(`<(?:video|audio|source)\\b[^>]*${attrVal('(?:src|poster|srcset)')}[^>]*\\/?>`, 'gi'), '<!-- external media blocked by Grantbound zero-exfil sandbox -->')
     .replace(
-      /<img\b([^>]*?)\bsrc\s*=\s*["'](https?:\/\/[^"']+)["']([^>]*)>/gi,
-      (_m, _pre, url) =>
-        `<span style="display:inline-block;padding:6px 10px;border:1px dashed #94a3b8;border-radius:6px;font-size:12px;color:#475569;">External image blocked (${escapeHtml(url)})</span>`,
+      new RegExp(`<img\\b[^>]*?${attrVal('(?:src|srcset)')}[^>]*>`, 'gi'),
+      (_m, u1, u2, u3) => {
+        const url = String(u1 || u2 || u3 || '');
+        return `<span style="display:inline-block;padding:6px 10px;border:1px dashed #94a3b8;border-radius:6px;font-size:12px;color:#475569;">External image blocked (${escapeHtml(url)})</span>`;
+      },
     );
 }
 
@@ -226,10 +241,21 @@ export function exportArtifact(
   }
 
   if (format === 'csv') {
+    const rows = parseCsvRows(artifact.content);
+    const safeCsv = rows
+      .map((r) =>
+        r
+          .map((cell) => {
+            const neutralized = /^[\s\t\r\n]*[=+\-@|]|^[\t\r]/.test(cell) ? `'${cell}` : cell;
+            return /[",\r\n]/.test(neutralized) ? `"${neutralized.replace(/"/g, '""')}"` : neutralized;
+          })
+          .join(','),
+      )
+      .join('\r\n');
     return {
       filename: `${safeBase}.csv`,
       contentType: 'text/csv; charset=utf-8',
-      body: artifact.content,
+      body: safeCsv ? `${safeCsv}\r\n` : '',
     };
   }
 
@@ -241,8 +267,9 @@ export function exportArtifact(
         (r) =>
           `<Row>${r
             .map((cell) => {
-              const isNum = cell !== '' && !Number.isNaN(Number(cell));
-              return `<Cell><Data ss:Type="${isNum ? 'Number' : 'String'}">${escapeHtml(cell)}</Data></Cell>`;
+              const isNum = cell !== '' && !Number.isNaN(Number(cell)) && !/^[=+\-@|\t\r]/.test(cell);
+              const safeCell = !isNum && (/^[\s\t\r\n]*[=+\-@|]|^[\t\r]/.test(cell)) ? `'${cell}` : cell;
+              return `<Cell><Data ss:Type="${isNum ? 'Number' : 'String'}">${escapeHtml(safeCell)}</Data></Cell>`;
             })
             .join('')}</Row>`,
       )

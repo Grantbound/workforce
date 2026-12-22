@@ -727,6 +727,19 @@ export class MessagingBridgeManager {
     return cur;
   }
 
+  private async resolveSecretAsync(bridgeId: string, secretName?: string): Promise<string | undefined> {
+    if (!secretName) return undefined;
+    try {
+      return await this.engine.vault.resolveSecretForTargetAsync(
+        this.engine.orgId,
+        secretName,
+        `bridge:${bridgeId}`,
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
   private resolveSecret(bridgeId: string, secretName?: string): string | undefined {
     if (!secretName) return undefined;
     try {
@@ -968,13 +981,14 @@ export class MessagingBridgeManager {
       };
     }
     if (cfg.provider === 'slack') {
-      const botToken = this.resolveSecret(id, cfg.botTokenSecretName);
+      const botToken = await this.resolveSecretAsync(id, cfg.botTokenSecretName);
       if (!botToken) return { ok: false, provider: 'slack', detail: 'Missing Slack Bot Token (xoxb-...).' };
       try {
         const res = await fetch('https://slack.com/api/auth.test', {
           method: 'POST',
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
         });
         const data = (await res.json()) as { ok?: boolean; team?: string; user?: string; bot_id?: string; error?: string };
         if (!data.ok) {
@@ -1013,12 +1027,15 @@ export class MessagingBridgeManager {
     }
 
     if (cfg.provider === 'telegram') {
-      const botToken = this.resolveSecret(id, cfg.botTokenSecretName);
+      const botToken = await this.resolveSecretAsync(id, cfg.botTokenSecretName);
       if (!botToken || !/^[0-9A-Za-z:_-]+$/.test(botToken)) {
         return { ok: false, provider: 'telegram', detail: 'Missing or invalid Telegram Bot Token.' };
       }
       try {
-        const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, { redirect: 'error' });
+        const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
+          redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
+        });
         const data = (await res.json()) as {
           ok?: boolean;
           description?: string;
@@ -1039,7 +1056,7 @@ export class MessagingBridgeManager {
     }
 
     if (cfg.provider === 'whatsapp') {
-      const botToken = this.resolveSecret(id, cfg.botTokenSecretName);
+      const botToken = await this.resolveSecretAsync(id, cfg.botTokenSecretName);
       if (!botToken || !cfg.appId) {
         return {
           ok: false,
@@ -1051,6 +1068,7 @@ export class MessagingBridgeManager {
         const res = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(cfg.appId)}`, {
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
         });
         if (!res.ok) {
           return { ok: false, provider: 'whatsapp', detail: `WhatsApp Graph API check failed with HTTP ${res.status}.` };
@@ -1091,13 +1109,14 @@ export class MessagingBridgeManager {
     const cfg = this.engine.store.getMessagingBridge(id, this.engine.orgId);
     if (!cfg || cfg.provider !== 'slack') throw new Error(`BRIDGE_NOT_FOUND: ${id}`);
     if (process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) return [];
-    const botToken = this.resolveSecret(id, cfg.botTokenSecretName);
+    const botToken = await this.resolveSecretAsync(id, cfg.botTokenSecretName);
     if (!botToken) return [];
     const res = await fetch(
       'https://slack.com/api/conversations.list?types=public_channel,private_channel&exclude_archived=true&limit=200',
       {
         headers: { Authorization: `Bearer ${botToken}` },
         redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
       },
     );
     const data = (await res.json()) as {
@@ -1175,7 +1194,7 @@ export class MessagingBridgeManager {
     if (process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) return;
     const cfg = this.engine.store.getMessagingBridge(bridgeId, this.engine.orgId);
     if (!cfg || !cfg.enabled || cfg.provider !== 'slack' || cfg.mode !== 'socket_mode') return;
-    const appToken = this.resolveSecret(bridgeId, cfg.appTokenSecretName);
+    const appToken = await this.resolveSecretAsync(bridgeId, cfg.appTokenSecretName);
     if (!appToken) return;
     // Close any prior socket cleanly before opening a new one (prevents leaked duplicate sockets)
     this.stopSocketMode(bridgeId);
@@ -1186,6 +1205,7 @@ export class MessagingBridgeManager {
         method: 'POST',
         headers: { Authorization: `Bearer ${appToken}`, 'Content-Type': 'application/x-www-form-urlencoded' },
         redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
       });
       const data = (await openRes.json()) as { ok?: boolean; url?: string; error?: string };
       if (!data.ok || !data.url) {
@@ -1251,11 +1271,10 @@ export class MessagingBridgeManager {
     senderEmail?: string,
     senderName?: string,
   ): { user: WorkforceUser; isExternal: boolean } | { deniedReason: string } {
-    const users = this.engine.store.listUsers(this.engine.orgId);
     const normalized = senderEmail?.trim().toLowerCase();
 
     if (normalized) {
-      const matched = users.find((u) => u.email.toLowerCase() === normalized);
+      const matched = this.engine.store.getUserByEmail(this.engine.orgId, normalized);
       if (matched) {
         if (!matched.active) {
           return { deniedReason: `Account "${matched.email}" is deactivated in Grantbound Workforce.` };
@@ -1272,7 +1291,9 @@ export class MessagingBridgeManager {
 
     // External sender allowed ONLY with Priority-50 External-Input Guardrail armed
     const bot = this.engine.store.getBot(cfg.botId, this.engine.orgId);
-    const owner = (bot ? this.engine.store.getUser(bot.ownerUserId, this.engine.orgId) : undefined) ?? users.find((u) => u.active);
+    const owner =
+      (bot ? this.engine.store.getUser(bot.ownerUserId, this.engine.orgId) : undefined) ??
+      this.engine.store.listUsers(this.engine.orgId).find((u) => u.active);
     if (!owner || !owner.active) {
       return { deniedReason: 'No active workspace owner available to supervise external intake.' };
     }
@@ -1360,7 +1381,7 @@ export class MessagingBridgeManager {
     if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
 
     // Fail-closed: Slack Events API webhooks MUST have a configured signing secret
-    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    const signingSecret = await this.resolveSecretAsync(bridgeId, cfg.signingSecretName);
     if (!signingSecret) {
       return {
         status: 401,
@@ -1388,7 +1409,7 @@ export class MessagingBridgeManager {
     }
 
     // In live production mode with outbound Slack token, acknowledge within Slack's 3s deadline asynchronously
-    const botToken = this.resolveSecret(bridgeId, cfg.botTokenSecretName);
+    const botToken = await this.resolveSecretAsync(bridgeId, cfg.botTokenSecretName);
     const liveSlackAsync = Boolean(botToken && botToken.startsWith('xoxb-') && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND);
     if (liveSlackAsync) {
       void this.processSlackEventPayload(bridgeId, payload).catch((err) => {
@@ -1434,7 +1455,7 @@ export class MessagingBridgeManager {
     // Resolve Slack sender email: prefer authoritative Slack users.info API when live token is configured,
     // falling back to signature-verified payload email only in offline/test mode.
     let senderEmail: string | undefined;
-    const botToken = this.resolveSecret(bridgeId, cfg.botTokenSecretName);
+    const botToken = await this.resolveSecretAsync(bridgeId, cfg.botTokenSecretName);
     if (
       typeof event.user === 'string' &&
       botToken &&
@@ -1445,6 +1466,7 @@ export class MessagingBridgeManager {
         const uRes = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(event.user)}`, {
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
         });
         const uData = (await uRes.json()) as { ok?: boolean; user?: { profile?: { email?: string } } };
         if (uData.ok && uData.user?.profile?.email) senderEmail = uData.user.profile.email;
@@ -1501,6 +1523,7 @@ export class MessagingBridgeManager {
             blocks,
           }),
           redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
         });
         const postData = (await postRes.json()) as { ok?: boolean; error?: string };
         if (!postData.ok) {
@@ -1535,7 +1558,7 @@ export class MessagingBridgeManager {
     if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
 
     // Fail-closed: Slack interactivity webhooks MUST have a configured signing secret
-    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    const signingSecret = await this.resolveSecretAsync(bridgeId, cfg.signingSecretName);
     if (!signingSecret) {
       return {
         status: 401,
@@ -1591,7 +1614,7 @@ export class MessagingBridgeManager {
     const userObj = (payload.user ?? {}) as { id?: string; email?: string; name?: string };
 
     let approverEmail: string | undefined;
-    const botToken = this.resolveSecret(bridgeId, cfg.botTokenSecretName);
+    const botToken = await this.resolveSecretAsync(bridgeId, cfg.botTokenSecretName);
     if (
       typeof userObj.id === 'string' &&
       botToken &&
@@ -1602,6 +1625,7 @@ export class MessagingBridgeManager {
         const uRes = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(userObj.id)}`, {
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
         });
         const uData = (await uRes.json()) as { ok?: boolean; user?: { profile?: { email?: string } } };
         if (uData.ok && uData.user?.profile?.email) approverEmail = uData.user.profile.email;
@@ -1663,6 +1687,7 @@ export class MessagingBridgeManager {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ replace_original: true, text: responseBody.text }),
           redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
         });
       } catch (err) {
         this.getStats(bridgeId).lastError = err instanceof Error ? err.message : String(err);
@@ -1680,13 +1705,19 @@ export class MessagingBridgeManager {
     if (this.teamsJwksCache && Date.now() - this.teamsJwksCache.fetchedAtMs < 6 * 3600_000) {
       return this.teamsJwksCache.jwks;
     }
-    const oidcRes = await fetch('https://login.botframework.com/v1/.well-known/openidconfiguration', { redirect: 'error' });
+    const oidcRes = await fetch('https://login.botframework.com/v1/.well-known/openidconfiguration', {
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
     if (!oidcRes.ok) throw new Error(`TEAMS_OIDC_DISCOVERY_FAILED: ${oidcRes.status}`);
     const oidc = (await oidcRes.json()) as { jwks_uri?: string };
     if (!oidc.jwks_uri || !oidc.jwks_uri.startsWith('https://')) {
       throw new Error('TEAMS_OIDC_MISSING_JWKS_URI');
     }
-    const jwksRes = await fetch(oidc.jwks_uri, { redirect: 'error' });
+    const jwksRes = await fetch(oidc.jwks_uri, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
     if (!jwksRes.ok) throw new Error(`TEAMS_JWKS_FETCH_FAILED: ${jwksRes.status}`);
     const jwks = (await jwksRes.json()) as { keys: Array<Record<string, unknown>> };
     this.teamsJwksCache = { jwks, fetchedAtMs: Date.now() };
@@ -1697,7 +1728,7 @@ export class MessagingBridgeManager {
     cfg: MessagingBridgeConfig,
     headers: Record<string, string | string[] | undefined>,
   ): Promise<{ ok: true } | { ok: false; error: string; detail?: string }> {
-    const signingSecret = this.resolveSecret(cfg.id, cfg.signingSecretName);
+    const signingSecret = await this.resolveSecretAsync(cfg.id, cfg.signingSecretName);
     const explicitSecret =
       typeof headers['x-teams-bridge-secret'] === 'string' ? headers['x-teams-bridge-secret'] : undefined;
     const bearer =
@@ -1733,8 +1764,19 @@ export class MessagingBridgeManager {
           jwks,
           expectedAudience: cfg.appId,
         });
-        const iss = typeof claims.iss === 'string' ? claims.iss : '';
-        if (iss && !TEAMS_VALID_ISSUERS.has(iss) && !iss.startsWith('https://sts.windows.net/') && !iss.startsWith('https://login.microsoftonline.com/')) {
+        const iss = typeof claims.iss === 'string' ? claims.iss.trim() : '';
+        if (!iss) {
+          return { ok: false, error: 'invalid_teams_jwt_issuer', detail: 'Missing iss claim in Teams JWT.' };
+        }
+        const pinnedTenant = cfg.tenantId?.trim();
+        const validIssuer = pinnedTenant
+          ? TEAMS_VALID_ISSUERS.has(iss) ||
+            iss === `https://sts.windows.net/${pinnedTenant}/` ||
+            iss === `https://login.microsoftonline.com/${pinnedTenant}/v2.0`
+          : TEAMS_VALID_ISSUERS.has(iss) ||
+            iss.startsWith('https://sts.windows.net/') ||
+            iss.startsWith('https://login.microsoftonline.com/');
+        if (!validIssuer) {
           return { ok: false, error: 'invalid_teams_jwt_issuer' };
         }
         return { ok: true };
@@ -1768,7 +1810,7 @@ export class MessagingBridgeManager {
 
   private async getTeamsAccessToken(cfg: MessagingBridgeConfig): Promise<string | undefined> {
     if (!cfg.appId) return undefined;
-    const clientSecret = this.resolveSecret(cfg.id, cfg.botTokenSecretName);
+    const clientSecret = await this.resolveSecretAsync(cfg.id, cfg.botTokenSecretName);
     if (!clientSecret) return undefined;
 
     const cached = this.teamsTokenCache.get(cfg.id);
@@ -1787,6 +1829,7 @@ export class MessagingBridgeManager {
         scope: 'https://api.botframework.com/.default',
       }).toString(),
       redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
     });
     if (!tokenRes.ok) return undefined;
     const tokData = (await tokenRes.json()) as { access_token?: string; expires_in?: number };
@@ -1816,6 +1859,7 @@ export class MessagingBridgeManager {
         {
           headers: { Authorization: `Bearer ${token}` },
           redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
         },
       );
       if (!res.ok) return undefined;
@@ -1842,6 +1886,7 @@ export class MessagingBridgeManager {
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
       throw new Error(`Teams post activity HTTP ${res.status}`);
@@ -2044,7 +2089,7 @@ export class MessagingBridgeManager {
     if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
 
     // Fail-closed: Email inbound webhooks MUST have a configured signing secret
-    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    const signingSecret = await this.resolveSecretAsync(bridgeId, cfg.signingSecretName);
     if (!signingSecret) {
       return {
         status: 403,
@@ -2095,6 +2140,11 @@ export class MessagingBridgeManager {
       return { status: 200, body: { ok: true, ignored: 'channel_not_allowlisted' } };
     }
 
+    const messageId = typeof payload.messageId === 'string' ? payload.messageId.trim() : undefined;
+    if (messageId && this.recordSlackDedup(`email:${bridgeId}:${messageId}`)) {
+      return { status: 200, body: { ok: true, ignored: 'duplicate_message' } };
+    }
+
     const subject = typeof payload.subject === 'string' ? payload.subject.trim() : '';
     const rawText = typeof payload.text === 'string' ? payload.text : typeof payload.body === 'string' ? payload.body : '';
     const cleanedBody = rawText.trim();
@@ -2108,19 +2158,17 @@ export class MessagingBridgeManager {
       return { status: 403, body: { ok: false, error: 'sender_denied', detail: resolved.deniedReason } };
     }
 
-    const messageId = typeof payload.messageId === 'string' ? payload.messageId.trim() : undefined;
     const inReplyTo = typeof payload.inReplyTo === 'string' ? payload.inReplyTo.trim() : undefined;
     const externalRoomKey = inReplyTo ? `${senderEmail}_${inReplyTo}` : senderEmail;
     const targetChannelId = this.resolveTargetChannel(cfg, resolved.user, externalRoomKey, {
       isExternal: resolved.isExternal,
       isDirectMessage: !resolved.isExternal,
     });
-    if (resolved.isExternal) {
-      this.engine.armChannelGuardrail(
-        targetChannelId,
-        `email://${senderEmail}${messageId ? `/${messageId}` : ''}`,
-      );
-    }
+    // Inbound email webhooks always carry untrusted external mail content (spoofable From/forwarded payloads)
+    this.engine.armChannelGuardrail(
+      targetChannelId,
+      `email://${senderEmail}${messageId ? `/${messageId}` : ''}`,
+    );
 
     const result = await this.engine.sendMessage({
       channelId: targetChannelId,
@@ -2184,6 +2232,7 @@ export class MessagingBridgeManager {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
     });
     const data = (await res.json()) as { ok?: boolean; description?: string };
     if (!res.ok || !data.ok) {
@@ -2202,7 +2251,7 @@ export class MessagingBridgeManager {
     if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
 
     // Fail-closed: Telegram webhooks MUST have a configured secret token
-    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    const signingSecret = await this.resolveSecretAsync(bridgeId, cfg.signingSecretName);
     if (!signingSecret) {
       return {
         status: 403,
@@ -2235,8 +2284,12 @@ export class MessagingBridgeManager {
       return { status: 400, body: { error: 'invalid_json' } };
     }
 
+    if (typeof update.update_id === 'number' && this.recordSlackDedup(`tg:${bridgeId}:${update.update_id}`)) {
+      return { status: 200, body: { ok: true, ignored: 'duplicate_update' } };
+    }
+
     const st = this.getStats(bridgeId);
-    const botToken = this.resolveSecret(bridgeId, cfg.botTokenSecretName);
+    const botToken = await this.resolveSecretAsync(bridgeId, cfg.botTokenSecretName);
 
     // 1. Handle Inline Keyboard Approve / Deny callback_query
     if (update.callback_query) {
@@ -2423,6 +2476,7 @@ export class MessagingBridgeManager {
       },
       body: JSON.stringify(payload),
       redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
       throw new Error(`WhatsApp Graph API HTTP ${res.status}`);
@@ -2441,7 +2495,7 @@ export class MessagingBridgeManager {
     if (!cfg.enabled) return { status: 403, body: { error: 'bridge_disabled' } };
 
     // Fail-closed: WhatsApp bridges MUST have a configured signing/verify secret
-    const signingSecret = this.resolveSecret(bridgeId, cfg.signingSecretName);
+    const signingSecret = await this.resolveSecretAsync(bridgeId, cfg.signingSecretName);
     if (!signingSecret) {
       return {
         status: 403,
@@ -2493,7 +2547,7 @@ export class MessagingBridgeManager {
     }
 
     const st = this.getStats(bridgeId);
-    const botToken = this.resolveSecret(bridgeId, cfg.botTokenSecretName);
+    const botToken = await this.resolveSecretAsync(bridgeId, cfg.botTokenSecretName);
     const entries = Array.isArray(payload.entry) ? payload.entry : [];
     const results: Array<Record<string, unknown>> = [];
     let ignoredReason: string | undefined;
@@ -2512,6 +2566,10 @@ export class MessagingBridgeManager {
         }
 
         for (const msg of value.messages) {
+          if (typeof msg.id === 'string' && msg.id.trim() && this.recordSlackDedup(`wa:${bridgeId}:${msg.id.trim()}`)) {
+            ignoredReason = 'duplicate_message';
+            continue;
+          }
           const senderWaId = typeof msg.from === 'string' ? msg.from.trim() : '';
           if (!senderWaId) {
             ignoredReason = 'missing_sender';

@@ -93,6 +93,16 @@ function resolveBinaryInPath(binary: string, spawnFn: SpawnSyncFn = spawnSync): 
   return resolved || undefined;
 }
 
+const osJailCache = new Map<NodeJS.Platform, OsJailDetection>();
+let gvisorDockerCache: GvisorDockerDetection | undefined;
+const firecrackerKataCache = new Map<NodeJS.Platform, FirecrackerKataDetection>();
+
+export function clearDriverDetectionCache(): void {
+  osJailCache.clear();
+  gvisorDockerCache = undefined;
+  firecrackerKataCache.clear();
+}
+
 /**
  * Preflight check for OS-level subprocess sandboxing (`bwrap` on Linux, `sandbox-exec` on macOS).
  */
@@ -100,85 +110,110 @@ export function detectOsJail(
   platform: NodeJS.Platform = process.platform,
   spawnFn: SpawnSyncFn = spawnSync,
 ): OsJailDetection {
+  const useCache = spawnFn === spawnSync;
+  if (useCache) {
+    const cached = osJailCache.get(platform);
+    if (cached) return cached;
+  }
+
+  let result: OsJailDetection;
   if (platform === 'linux') {
     const bin = resolveBinaryInPath('bwrap', spawnFn);
     if (bin) {
-      const ver = spawnFn(bin, ['--version'], { encoding: 'utf8', timeout: 3_000 });
-      if (!ver.error && ver.status === 0) {
-        return { available: true, mechanism: 'bwrap', binaryPath: bin };
+      const probe = spawnFn(bin, ['--unshare-all', '--ro-bind', '/', '/', 'true'], {
+        encoding: 'utf8',
+        timeout: 3_000,
+      });
+      if (!probe.error && probe.status === 0) {
+        result = { available: true, mechanism: 'bwrap', binaryPath: bin };
+      } else {
+        const detail = probe.stderr?.trim() || probe.error?.message || `exit ${probe.status ?? 'unknown'}`;
+        result = {
+          available: false,
+          mechanism: 'none',
+          binaryPath: bin,
+          reason: `Linux bubblewrap (bwrap) cannot create isolated namespaces in this environment (${detail}).`,
+        };
       }
+    } else {
+      result = {
+        available: false,
+        mechanism: 'none',
+        reason: 'Linux bubblewrap (bwrap) binary not found in PATH.',
+      };
     }
-    return {
-      available: false,
-      mechanism: 'none',
-      reason: 'Linux bubblewrap (bwrap) binary not found in PATH.',
-    };
-  }
-  if (platform === 'darwin') {
+  } else if (platform === 'darwin') {
     const bin = existsSync('/usr/bin/sandbox-exec')
       ? '/usr/bin/sandbox-exec'
       : resolveBinaryInPath('sandbox-exec', spawnFn);
-    if (bin) {
-      return { available: true, mechanism: 'sandbox-exec', binaryPath: bin };
-    }
-    return {
+    result = bin
+      ? { available: true, mechanism: 'sandbox-exec', binaryPath: bin }
+      : { available: false, mechanism: 'none', reason: 'macOS sandbox-exec binary not found.' };
+  } else {
+    result = {
       available: false,
       mechanism: 'none',
-      reason: 'macOS sandbox-exec binary not found.',
+      reason: `No supported OS jail mechanism on platform "${platform}".`,
     };
   }
-  return {
-    available: false,
-    mechanism: 'none',
-    reason: `No supported OS jail mechanism on platform "${platform}".`,
-  };
+
+  if (useCache) osJailCache.set(platform, result);
+  return result;
 }
 
 /**
  * Preflight check for Docker + gVisor (`runsc`) container runtime.
  */
 export function detectGvisorDocker(spawnFn: SpawnSyncFn = spawnSync): GvisorDockerDetection {
+  const useCache = spawnFn === spawnSync;
+  if (useCache && gvisorDockerCache) return gvisorDockerCache;
+
   const dockerPath = resolveBinaryInPath('docker', spawnFn);
+  let result: GvisorDockerDetection;
   if (!dockerPath) {
-    return {
+    result = {
       available: false,
       runscConfigured: false,
       reason: 'docker CLI not found in PATH.',
     };
-  }
-  const info = spawnFn(dockerPath, ['info', '--format', '{{json .Runtimes}}'], {
-    encoding: 'utf8',
-    timeout: 5_000,
-  });
-  if (info.error || info.status !== 0) {
-    const detail = info.error?.message ?? info.stderr?.trim() ?? 'Docker daemon is not reachable.';
-    return {
-      available: false,
-      dockerPath,
-      runscConfigured: false,
-      reason: detail,
-    };
-  }
-  try {
-    const parsed = JSON.parse((info.stdout ?? '').trim() || '{}') as Record<string, unknown>;
-    const hasRunsc = Object.prototype.hasOwnProperty.call(parsed, 'runsc');
-    if (hasRunsc) {
-      return { available: true, dockerPath, runscConfigured: true };
+  } else {
+    const info = spawnFn(dockerPath, ['info', '--format', '{{json .Runtimes}}'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    if (info.error || info.status !== 0) {
+      const detail = info.error?.message ?? info.stderr?.trim() ?? 'Docker daemon is not reachable.';
+      result = {
+        available: false,
+        dockerPath,
+        runscConfigured: false,
+        reason: detail,
+      };
+    } else {
+      try {
+        const parsed = JSON.parse((info.stdout ?? '').trim() || '{}') as Record<string, unknown>;
+        const hasRunsc = Object.prototype.hasOwnProperty.call(parsed, 'runsc');
+        result = hasRunsc
+          ? { available: true, dockerPath, runscConfigured: true }
+          : {
+              available: false,
+              dockerPath,
+              runscConfigured: false,
+              reason: 'Docker daemon is reachable, but gVisor "runsc" runtime is not configured.',
+            };
+      } catch {
+        result = {
+          available: false,
+          dockerPath,
+          runscConfigured: false,
+          reason: 'Failed to parse `docker info` runtimes output.',
+        };
+      }
     }
-    return {
-      available: false,
-      dockerPath,
-      runscConfigured: false,
-      reason: 'Docker daemon is reachable, but gVisor "runsc" runtime is not configured.',
-    };
-  } catch {
-    return {
-      available: false,
-      dockerPath,
-      runscConfigured: false,
-      reason: 'Failed to parse `docker info` runtimes output.',
-    };
   }
+
+  if (useCache) gvisorDockerCache = result;
+  return result;
 }
 
 /**
@@ -190,56 +225,69 @@ export function detectFirecrackerKata(
   spawnFn: SpawnSyncFn = spawnSync,
   existsSyncImpl: (path: string) => boolean = existsSync,
 ): FirecrackerKataDetection {
+  const useCache = spawnFn === spawnSync && existsSyncImpl === existsSync;
+  if (useCache) {
+    const cached = firecrackerKataCache.get(platform);
+    if (cached) return cached;
+  }
+
+  let result: FirecrackerKataDetection | undefined;
   if (platform !== 'linux') {
-    return {
+    result = {
       available: false,
       mechanism: 'none',
       reason: `firecracker-kata requires Linux with KVM (current platform: "${platform}").`,
     };
-  }
-
-  const dockerPath = resolveBinaryInPath('docker', spawnFn);
-  if (dockerPath) {
-    const info = spawnFn(dockerPath, ['info', '--format', '{{json .Runtimes}}'], {
-      encoding: 'utf8',
-      timeout: 5_000,
-    });
-    if (!info.error && info.status === 0) {
-      try {
-        const parsed = JSON.parse((info.stdout ?? '').trim() || '{}') as Record<string, unknown>;
-        for (const candidate of ['kata', 'kata-runtime', 'kata-fc']) {
-          if (Object.prototype.hasOwnProperty.call(parsed, candidate)) {
-            return {
-              available: true,
-              mechanism: 'docker-kata',
-              dockerPath,
-              runtimeName: candidate,
-            };
+  } else {
+    const dockerPath = resolveBinaryInPath('docker', spawnFn);
+    if (dockerPath) {
+      const info = spawnFn(dockerPath, ['info', '--format', '{{json .Runtimes}}'], {
+        encoding: 'utf8',
+        timeout: 5_000,
+      });
+      if (!info.error && info.status === 0) {
+        try {
+          const parsed = JSON.parse((info.stdout ?? '').trim() || '{}') as Record<string, unknown>;
+          for (const candidate of ['kata', 'kata-runtime', 'kata-fc']) {
+            if (Object.prototype.hasOwnProperty.call(parsed, candidate)) {
+              result = {
+                available: true,
+                mechanism: 'docker-kata',
+                dockerPath,
+                runtimeName: candidate,
+              };
+              break;
+            }
           }
+        } catch {
+          // fall through to kata-runtime binary check
         }
-      } catch {
-        // fall through to kata-runtime binary check
+      }
+    }
+
+    if (!result) {
+      const hasKvm = existsSyncImpl('/dev/kvm');
+      const kataBin = resolveBinaryInPath('kata-runtime', spawnFn);
+      if (hasKvm && kataBin) {
+        result = {
+          available: true,
+          mechanism: 'kata-runtime',
+          binaryPath: kataBin,
+        };
+      } else {
+        result = {
+          available: false,
+          mechanism: 'none',
+          reason: !hasKvm
+            ? 'Linux /dev/kvm device is not available and Docker Kata runtime is not configured.'
+            : 'Neither Docker "kata" runtime nor kata-runtime binary is configured.',
+        };
       }
     }
   }
 
-  const hasKvm = existsSyncImpl('/dev/kvm');
-  const kataBin = resolveBinaryInPath('kata-runtime', spawnFn);
-  if (hasKvm && kataBin) {
-    return {
-      available: true,
-      mechanism: 'kata-runtime',
-      binaryPath: kataBin,
-    };
-  }
-
-  return {
-    available: false,
-    mechanism: 'none',
-    reason: !hasKvm
-      ? 'Linux /dev/kvm device is not available and Docker Kata runtime is not configured.'
-      : 'Neither Docker "kata" runtime nor kata-runtime binary is configured.',
-  };
+  if (useCache) firecrackerKataCache.set(platform, result);
+  return result;
 }
 
 /**
@@ -821,6 +869,25 @@ export class ComputerAgentRuntime {
 
     const endpoint = this.cdpEndpoint ?? process.env.GRANTBOUND_CDP_ENDPOINT;
 
+    // 0. Validate CDP endpoint against SSRF (loopback-only unless egressPolicy.allowPrivateTargets is explicitly set; IMDS always blocked)
+    if (endpoint) {
+      let parsedCdp: URL;
+      try {
+        parsedCdp = new URL(endpoint);
+      } catch {
+        throw new Error('LIVE_BROWSER_UNAVAILABLE: Invalid CDP endpoint URL.');
+      }
+      if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsedCdp.protocol)) {
+        throw new Error(`LIVE_BROWSER_UNAVAILABLE: Unsupported CDP endpoint protocol "${parsedCdp.protocol}".`);
+      }
+      const cdpHost = parsedCdp.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      const isLoopbackCdp = cdpHost === '127.0.0.1' || cdpHost === 'localhost' || cdpHost === '::1';
+      const isImdsCdp = cdpHost === '169.254.169.254' || cdpHost === '169.254.170.2' || cdpHost === 'metadata.google.internal' || cdpHost === 'metadata.goog' || cdpHost.startsWith('169.254.');
+      if (isImdsCdp || (!isLoopbackCdp && !this.egressPolicy.allowPrivateTargets)) {
+        throw new Error(`LIVE_BROWSER_UNAVAILABLE: CDP endpoint host "${cdpHost}" is blocked by SSRF policy.`);
+      }
+    }
+
     // 1. If a CDP HTTP endpoint is configured, probe /json/version first to verify reachability
     if (endpoint && /^https?:\/\//i.test(endpoint)) {
       const versionUrl = `${endpoint.replace(/\/$/, '')}/json/version`;
@@ -1001,7 +1068,36 @@ export class ComputerAgentRuntime {
         signal: AbortSignal.timeout(10_000),
         headers: { 'User-Agent': 'GrantboundWorkforceSandbox/1.0' },
       });
-      const raw = (await res.text()).slice(0, 8192);
+      // Bound response body read to 256 KiB to prevent OOM on giant upstream payloads
+      const MAX_FETCH_BYTES = 256 * 1024;
+      let rawText = '';
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        try {
+          while (totalBytes < MAX_FETCH_BYTES) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              const remaining = MAX_FETCH_BYTES - totalBytes;
+              const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+              chunks.push(slice);
+              totalBytes += slice.byteLength;
+              if (totalBytes >= MAX_FETCH_BYTES) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        rawText = Buffer.concat(chunks).toString('utf8');
+      } else {
+        rawText = await res.text();
+      }
+      const raw = rawText.slice(0, 8192);
       const titleMatch = raw.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
       if (titleMatch?.[1]) title = titleMatch[1].trim();
       const plain = raw

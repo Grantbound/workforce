@@ -23,8 +23,10 @@ interface Props {
   isChannelSending: boolean;
   orgFrozen?: boolean;
   onSend: (text: string) => Promise<void>;
-  onAttachFile?: (file: { name: string; content: string }) => Promise<void>;
+  onAttachFile?: (file: { name: string; content: string }) => Promise<boolean | void>;
 }
+
+const MAX_ATTACH_BYTES = 512 * 1024;
 
 function ChatComposerInner(props: Props) {
   const {
@@ -41,6 +43,7 @@ function ChatComposerInner(props: Props) {
 
   const [draft, setDraft] = useState('');
   const [dragging, setDragging] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -56,6 +59,10 @@ function ChatComposerInner(props: Props) {
       )
       .slice(0, 6);
   }, [activeSkills, slashQuery]);
+
+  useEffect(() => {
+    setAttachError(null);
+  }, [activeChannel?.id]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -77,10 +84,25 @@ function ChatComposerInner(props: Props) {
   async function handleFileList(list: FileList | null) {
     if (!list || list.length === 0 || !onAttachFile) return;
     const f = list[0]!;
+    setAttachError(null);
+    if (f.size > MAX_ATTACH_BYTES) {
+      setAttachError(`"${f.name}" exceeds the 512 KiB sandbox text upload limit.`);
+      return;
+    }
     const content = await f.text();
-    await onAttachFile({ name: f.name, content });
-    setDraft((prev) => `${prev ? `${prev}\n` : ''}Attached file: \`uploads/${f.name}\` `);
-    textareaRef.current?.focus();
+    if (content.includes('\u0000')) {
+      setAttachError(`"${f.name}" appears to be a binary file. Only text, CSV, JSON, Markdown, and code files are supported.`);
+      return;
+    }
+    const safeName = f.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'attachment.txt';
+    try {
+      const ok = await onAttachFile({ name: safeName, content });
+      if (ok === false) return;
+      setDraft((prev) => `${prev ? `${prev}\n` : ''}Attached file: \`uploads/${safeName}\` `);
+      textareaRef.current?.focus();
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : 'File upload failed.');
+    }
   }
 
   if (!canWriteWorkspace) {
@@ -112,6 +134,11 @@ function ChatComposerInner(props: Props) {
       {orgFrozen && (
         <div className="readonly-banner warn" role="alert">
           <strong>Emergency Pause Active:</strong> All coworkers are paused by an administrator. Resume from Settings → Workspace &amp; Security.
+        </div>
+      )}
+      {attachError && (
+        <div className="readonly-banner warn" role="alert">
+          {attachError}
         </div>
       )}
 

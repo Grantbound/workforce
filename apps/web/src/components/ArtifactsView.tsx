@@ -464,9 +464,9 @@ export function ArtifactsView(props: ArtifactsViewProps) {
 
       {/* Create Artifact Modal */}
       {showCreate && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="New Artifact">
-          <div className="modal-card" style={{ maxWidth: 560 }}>
-            <header className="modal-header">
+        <div className="modal-backdrop" onClick={() => setShowCreate(false)} role="dialog" aria-modal="true" aria-label="New Artifact">
+          <div className="modal-sheet modal-sheet-lg" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+            <header className="modal-header-sticky" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
               <div>
                 <h2 style={{ margin: 0, fontSize: 16 }}>New Artifact</h2>
                 <div className="pane-subtitle">Publish a versioned deliverable into a thread.</div>
@@ -475,7 +475,7 @@ export function ArtifactsView(props: ArtifactsViewProps) {
                 Close
               </button>
             </header>
-            <form onSubmit={(e) => void handleCreateArtifact(e)} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <form onSubmit={(e) => void handleCreateArtifact(e)} className="modal-body-scroll modal-form" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <label className="field-label">
                 Title
                 <input

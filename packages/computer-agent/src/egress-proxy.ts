@@ -12,6 +12,8 @@ export type EgressMode = 'deny_all' | 'allowlist_only' | 'internal_only';
 export interface EgressPolicyConfig {
   mode: EgressMode;
   allowlistHosts: string[];
+  /** Optional opt-in allowing explicitly allowlisted RFC1918/ULA targets in `internal_only` mode (IMDS and loopback remain unconditionally blocked). */
+  allowPrivateTargets?: boolean;
 }
 
 export interface EgressDecision {
@@ -278,6 +280,30 @@ export function evaluateEgressUrl(rawUrl: string, policy: EgressPolicyConfig): E
   return { allowed: true, reason: 'INTERNAL_ALLOWLIST_MATCH', host };
 }
 
+function isLoopbackOrLinkLocalIp(host: string): boolean {
+  const h = normalizeHostLiteral(host);
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
+  if (isIP(h) === 4) {
+    const parts = h.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts as [number, number, number, number];
+    return a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224;
+  }
+  const groups = expandIpv6(h);
+  if (groups) {
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+      return true;
+    }
+    const mapped = extractMappedIpv4FromGroups(groups);
+    if (mapped) return isLoopbackOrLinkLocalIp(mapped);
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    if ((g0 & 0xffc0) === 0xfec0) return true;
+    if ((g0 & 0xff00) === 0xff00) return true;
+  }
+  return false;
+}
+
 export async function evaluateEgressUrlWithDns(
   rawUrl: string,
   policy: EgressPolicyConfig,
@@ -307,7 +333,11 @@ export async function evaluateEgressUrlWithDns(
       if (isCloudImdsHost(rec.address)) {
         return { allowed: false, reason: 'CLOUD_IMDS_DNS_BLOCKED', host };
       }
-      if (isPrivateOrLoopbackIp(rec.address)) {
+      if (policy.mode === 'internal_only' && policy.allowPrivateTargets === true) {
+        if (isLoopbackOrLinkLocalIp(rec.address)) {
+          return { allowed: false, reason: 'LOOPBACK_LINK_LOCAL_DNS_BLOCKED', host };
+        }
+      } else if (isPrivateOrLoopbackIp(rec.address)) {
         return { allowed: false, reason: 'PRIVATE_RFC1918_DNS_SSRF_BLOCKED', host };
       }
     }

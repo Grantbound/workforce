@@ -21,18 +21,24 @@ async function getFreePort(): Promise<number> {
 
 async function startWorkforceProcess(dataDir: string, port: number): Promise<ChildProcess> {
   const childEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    NODE_ENV: 'test',
     GRANTBOUND_DATA_DIR: dataDir,
     HOST: '127.0.0.1',
     GRANTBOUND_DISABLE_BRIDGE_OUTBOUND: '1',
+    GRANTBOUND_ALLOW_SIMULATED: '1',
   };
-  delete childEnv.GEMINI_API_KEY;
-  delete childEnv.OPENAI_API_KEY;
-  delete childEnv.ANTHROPIC_API_KEY;
   const child = spawn(process.execPath, [CLI_ENTRY, 'serve', '--port', String(port)], {
     cwd: process.cwd(),
     env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderrTail = '';
+  child.stdout?.resume();
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2000);
   });
 
   const deadline = Date.now() + 15_000;
@@ -46,18 +52,21 @@ async function startWorkforceProcess(dataDir: string, port: number): Promise<Chi
     await new Promise((r) => setTimeout(r, 150));
   }
   child.kill('SIGTERM');
-  throw new Error(`Workforce server failed to start on port ${port}`);
+  throw new Error(`Workforce server failed to start on port ${port}${stderrTail ? `: ${stderrTail}` : ''}`);
 }
 
 async function stopWorkforceProcess(child: ChildProcess | null): Promise<void> {
   if (!child || child.killed) return;
   await new Promise<void>((resolveStop) => {
-    child.once('exit', () => resolveStop());
-    child.kill('SIGTERM');
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (!child.killed) child.kill('SIGKILL');
       resolveStop();
     }, 3000);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolveStop();
+    });
+    child.kill('SIGTERM');
   });
 }
 
@@ -544,6 +553,16 @@ test.describe('Grantbound Workforce Full Browser E2E', () => {
     await expect(page.getByRole('heading', { name: 'Artifacts' })).toBeVisible();
     await expect(page.getByText('Q4 Deal Desk Memo').first()).toBeVisible();
     await expect(page.locator('iframe[sandbox="allow-scripts"]').first()).toBeVisible();
+
+    // Verify + New Artifact modal (.modal-sheet) renders & publishes cleanly from the UI
+    await page.getByRole('button', { name: '+ New Artifact' }).click();
+    const artModal = page.locator('.modal-sheet');
+    await expect(artModal.getByRole('heading', { name: 'New Artifact' })).toBeVisible();
+    await artModal.getByPlaceholder('e.g. Q4 Enterprise Pricing Memo').fill('UI Published Brief');
+    await artModal.locator('textarea').fill('# UI Brief\n\nVerified modal-sheet rendering.');
+    await artModal.getByRole('button', { name: 'Publish Artifact' }).click();
+    await expect(page.locator('.modal-sheet')).toHaveCount(0);
+    await expect(page.getByText('UI Published Brief').first()).toBeVisible();
 
     // 3. Wave 7: Skills Registry, External AG-UI SSRF Preflight, and Zero-Exposure Browser Login Vault
     await page.locator('.nav-item', { hasText: 'Apps & AI Models' }).click();

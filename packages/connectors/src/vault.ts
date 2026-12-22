@@ -1,8 +1,10 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import {
   isCloudMetadataHost,
   isLoopbackHost,
   isPrivateOrLoopbackHost,
+  resolveAwsCredentials as resolveAwsDefaultCredentials,
 } from '@grantbound/workforce-model-router';
 
 export type KmsProviderKind = 'local-aes256' | 'aws-kms' | 'gcp-kms' | 'azure-keyvault' | 'hashicorp-vault';
@@ -203,6 +205,51 @@ export async function fetchAzureManagedIdentityToken(options?: {
 }): Promise<{ accessToken: string; expiresAt: number }> {
   const doFetch = options?.fetchImpl ?? fetch;
   const resource = options?.resource ?? 'https://vault.azure.net';
+
+  // AKS Workload Identity (federated OIDC token projection) takes precedence over node IMDS when configured.
+  const federatedTokenFile = process.env.AZURE_FEDERATED_TOKEN_FILE?.trim();
+  const tenantId = process.env.AZURE_TENANT_ID?.trim();
+  const wiClientId = options?.clientId?.trim() || process.env.AZURE_CLIENT_ID?.trim();
+  if (federatedTokenFile && tenantId && wiClientId) {
+    const assertion = (await readFile(federatedTokenFile, 'utf8')).trim();
+    if (!assertion) {
+      throw new Error('KMS_AUTH_FAILED: AZURE_FEDERATED_TOKEN_FILE is empty.');
+    }
+    const rawAuthority = (process.env.AZURE_AUTHORITY_HOST?.trim() || 'https://login.microsoftonline.com').replace(
+      /\/+$/,
+      '',
+    );
+    const authority = validateKmsEndpointUrl(rawAuthority, 'AZURE_AUTHORITY_HOST', { allowPrivateVpc: false });
+    const tokenUrl = `${authority}/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`;
+    const scope = `${resource.replace(/\/+$/, '')}/.default`;
+    const form = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: wiClientId,
+      client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+      client_assertion: assertion,
+      scope,
+    });
+    const wiRes = await doFetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!wiRes.ok) {
+      throw new Error(`KMS_AUTH_FAILED: Azure Workload Identity token endpoint returned HTTP ${wiRes.status}.`);
+    }
+    const wiJson = (await wiRes.json()) as { access_token?: string; expires_in?: string | number };
+    if (!wiJson.access_token) {
+      throw new Error('KMS_AUTH_FAILED: Azure Workload Identity response missing access_token.');
+    }
+    const expiresInSec = Number(wiJson.expires_in);
+    return {
+      accessToken: wiJson.access_token,
+      expiresAt: Date.now() + (Number.isFinite(expiresInSec) && expiresInSec > 0 ? expiresInSec : 300) * 1000,
+    };
+  }
+
   const query = new URLSearchParams({
     'api-version': '2018-02-01',
     resource,
@@ -273,7 +320,7 @@ function signAwsKmsSigV4(params: {
   if (params.sessionToken) {
     headersToSign.push(['x-amz-security-token', params.sessionToken]);
   }
-  headersToSign.sort(([a], [b]) => a.localeCompare(b));
+  headersToSign.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
   const canonicalHeaders = headersToSign.map(([k, v]) => `${k}:${v}\n`).join('');
   const signedHeaders = headersToSign.map(([k]) => k).join(';');
@@ -425,20 +472,33 @@ export class KmsSecretBroker {
 
     // 3. Optional or primary AWS KMS config
     const envAws = options.useAwsEnvCredentials ? resolveAwsCredentialsFromEnv() : undefined;
+    const hasAwsWorkloadCreds = Boolean(
+      options.useAwsEnvCredentials &&
+        ((process.env.AWS_WEB_IDENTITY_TOKEN_FILE?.trim() && process.env.AWS_ROLE_ARN?.trim()) ||
+          process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim() ||
+          process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim()),
+    );
+    const envAwsRegion =
+      envAws?.region ??
+      (options.useAwsEnvCredentials
+        ? process.env.AWS_REGION?.trim() || process.env.AWS_DEFAULT_REGION?.trim() || undefined
+        : undefined);
     const hasAwsPartial =
       provider === 'aws-kms' ||
       Boolean(
-        (options.awsRegion || envAws?.region) &&
+        (options.awsRegion || envAwsRegion) &&
           (options.awsCredentialsProvider ||
             (options.awsAccessKeyId && options.awsSecretAccessKey) ||
-            envAws),
+            envAws ||
+            hasAwsWorkloadCreds),
       );
     if (hasAwsPartial) {
-      const region = options.awsRegion ?? envAws?.region;
+      const region = options.awsRegion ?? envAwsRegion;
       const hasCreds = Boolean(
         options.awsCredentialsProvider ||
           (options.awsAccessKeyId && options.awsSecretAccessKey) ||
-          envAws,
+          envAws ||
+          hasAwsWorkloadCreds,
       );
       if (!region || !hasCreds || (provider === 'aws-kms' && !options.keyId)) {
         if (provider === 'aws-kms') {
@@ -649,10 +709,23 @@ export class KmsSecretBroker {
     }
     if (this.awsConfig.useEnvCredentials) {
       const envCreds = resolveAwsCredentialsFromEnv();
-      if (!envCreds) {
-        throw new Error('KMS_AUTH_FAILED: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set in environment.');
+      if (envCreds) {
+        return envCreds;
       }
-      return envCreds;
+      const workloadCreds = await resolveAwsDefaultCredentials({
+        region: this.awsConfig.region,
+        hooks: { enableMetadataFallback: false },
+      });
+      if (workloadCreds) {
+        return {
+          accessKeyId: workloadCreds.accessKeyId,
+          secretAccessKey: workloadCreds.secretAccessKey,
+          sessionToken: workloadCreds.sessionToken,
+        };
+      }
+      throw new Error(
+        'KMS_AUTH_FAILED: AWS credentials could not be resolved from environment, IRSA web identity, or ECS metadata.',
+      );
     }
     if (this.awsConfig.accessKeyId && this.awsConfig.secretAccessKey) {
       return {
@@ -894,7 +967,8 @@ export class KmsSecretBroker {
         this.vaultConfig.cache,
         'hashicorp-vault',
       );
-      const url = `${this.vaultConfig.addr}/v1/transit/decrypt/${encodeURIComponent(this.vaultConfig.transitKey)}`;
+      const transitKey = env.keyId || this.vaultConfig.transitKey;
+      const url = `${this.vaultConfig.addr}/v1/transit/decrypt/${encodeURIComponent(transitKey)}`;
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'X-Vault-Token': vaultToken,
@@ -1005,7 +1079,23 @@ export class KmsSecretBroker {
         'azure-keyvault',
       );
       const versionSegment = this.azureConfig.keyVersion ? `/${encodeURIComponent(this.azureConfig.keyVersion)}` : '';
-      const url = `${this.azureConfig.vaultUrl}/keys/${encodeURIComponent(this.azureConfig.keyName)}${versionSegment}/unwrapkey?api-version=7.4`;
+      let keyBaseUrl = `${this.azureConfig.vaultUrl}/keys/${encodeURIComponent(this.azureConfig.keyName)}${versionSegment}`;
+      if (env.keyId) {
+        if (/^https?:\/\//i.test(env.keyId)) {
+          try {
+            const kidUrl = new URL(env.keyId);
+            const vaultOrigin = new URL(this.azureConfig.vaultUrl).origin;
+            if (kidUrl.origin === vaultOrigin && kidUrl.pathname.startsWith('/keys/')) {
+              keyBaseUrl = `${kidUrl.origin}${kidUrl.pathname.replace(/\/+$/, '')}`;
+            }
+          } catch {
+            // Fall back to configured vaultUrl + keyName
+          }
+        } else {
+          keyBaseUrl = `${this.azureConfig.vaultUrl}/keys/${encodeURIComponent(env.keyId)}${versionSegment}`;
+        }
+      }
+      const url = `${keyBaseUrl}/unwrapkey?api-version=7.4`;
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers: {
