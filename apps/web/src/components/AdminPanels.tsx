@@ -847,6 +847,7 @@ export function RoutineModal(props: {
   );
   const [onlyIfValue, setOnlyIfValue] = useState(routine?.onlyIf?.value ?? '');
   const [busy, setBusy] = useState(false);
+  const [createdWebhook, setCreatedWebhook] = useState<{ name: string; webhookPath: string; webhookSecret?: string } | null>(null);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -874,7 +875,7 @@ export function RoutineModal(props: {
         maxDailyUsd,
         mode,
         threadRouting,
-        untilCriteria: untilCriteria.trim() || undefined,
+        untilCriteria: untilCriteria.trim() ? untilCriteria.trim() : editingId ? null : undefined,
         onlyIf,
       };
       const res = editingId
@@ -890,8 +891,21 @@ export function RoutineModal(props: {
           });
       if (res.ok) {
         const savedName = name.trim();
-        onClose();
+        const data = (await res.json().catch(() => ({}))) as {
+          routine?: Routine & { webhookSecret?: string };
+          webhookPath?: string;
+        };
         await onSaved();
+        if (!editingId && triggerKind === 'webhook' && data.webhookPath) {
+          setCreatedWebhook({
+            name: savedName,
+            webhookPath: data.webhookPath,
+            webhookSecret: data.routine?.webhookSecret,
+          });
+          onNotify(`Created webhook automation "${savedName}". Copy its webhook URL and signing secret below.`);
+          return;
+        }
+        onClose();
         onNotify(editingId ? `Updated automation "${savedName}".` : `Created automation "${savedName}".`);
       } else {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -900,6 +914,71 @@ export function RoutineModal(props: {
     } finally {
       setBusy(false);
     }
+  }
+
+  if (createdWebhook) {
+    const fullUrl = `${window.location.origin}${createdWebhook.webhookPath}`;
+    return (
+      <div className="modal-backdrop" onClick={onClose}>
+        <div
+          className="modal-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Webhook Automation Credentials"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <h2>Webhook Automation Ready</h2>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            Save the webhook endpoint and signing secret for <strong>{createdWebhook.name}</strong>. Use either{' '}
+            <code>X-Webhook-Secret</code> or HMAC-SHA256 <code>X-Hub-Signature-256</code>.
+          </div>
+          <div className="modal-form" style={{ marginTop: 10 }}>
+            <label className="field-label">
+              Webhook Endpoint URL
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input className="field-input" readOnly value={fullUrl} style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }} />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void navigator.clipboard?.writeText(fullUrl).then(() => onNotify('Copied webhook URL.'))}
+                >
+                  Copy
+                </button>
+              </div>
+            </label>
+            {createdWebhook.webhookSecret && (
+              <label className="field-label">
+                Webhook Signing Secret (shown once)
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="field-input"
+                    readOnly
+                    value={createdWebhook.webhookSecret}
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() =>
+                      void navigator.clipboard
+                        ?.writeText(createdWebhook.webhookSecret!)
+                        .then(() => onNotify('Copied webhook signing secret.'))
+                    }
+                  >
+                    Copy
+                  </button>
+                </div>
+              </label>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
+              <button type="button" className="btn btn-primary" onClick={onClose}>
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (

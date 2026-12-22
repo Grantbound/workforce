@@ -2,7 +2,7 @@
 // Security invariant: NEVER cache /api/*, /scim/*, or SSE streams so authorization,
 // HMAC approvals, and audit logs are always served live from the Control Plane.
 
-const CACHE_VERSION = 'gb-workforce-shell-v6';
+const CACHE_VERSION = 'gb-workforce-shell-v7';
 const PRECACHE_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -45,11 +45,16 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Fail-closed: API, SCIM, MCP, and SSE streams are always live network-only
+  // Fail-closed: API, SCIM, MCP, health/metrics, and SSE streams are always live network-only
   if (
+    url.pathname === '/api' ||
     url.pathname.startsWith('/api/') ||
+    url.pathname === '/scim' ||
     url.pathname.startsWith('/scim/') ||
     url.pathname === '/mcp' ||
+    url.pathname === '/healthz' ||
+    url.pathname === '/readyz' ||
+    url.pathname === '/metrics' ||
     req.headers.get('accept')?.includes('text/event-stream')
   ) {
     return;
@@ -76,15 +81,30 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static app assets (/assets/*, /icons/*, manifest): Stale-While-Revalidate
+  // Immutable content-hashed Vite bundles (/assets/*): Cache-first (zero redundant network revalidation)
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && !ct.includes('text/html')) {
+            const copy = res.clone();
+            caches.open(CACHE_VERSION).then((c) => c.put(req, copy)).catch(() => {});
+          }
+          return res;
+        });
+      }),
+    );
+    return;
+  }
+
+  // Static app icons & manifest: Stale-While-Revalidate
   event.respondWith(
     caches.match(req).then((cached) => {
       const networkFetch = fetch(req)
         .then((res) => {
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          // Never poison /assets/* cache entries with an HTML fallback page
-          const isPoisonedHtmlAsset = url.pathname.startsWith('/assets/') && ct.includes('text/html');
-          if (res.ok && !isPoisonedHtmlAsset) {
+          if (res.ok) {
             const copy = res.clone();
             caches.open(CACHE_VERSION).then((c) => c.put(req, copy)).catch(() => {});
           }

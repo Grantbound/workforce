@@ -1433,10 +1433,11 @@ export async function executeWorkforceMcpTool(
           ? allComputers
           : allComputers.filter((c) => visibleBotIds.has(c.botId) && isScopeVisibleToUser(c.scopeKey, sessionUser.id, visibleChannelIds));
       const allRoutines = engine.routines.listRoutines();
-      const routines =
+      const routines = (
         !sessionUser || isAdmin
           ? allRoutines
-          : allRoutines.filter((r) => r.ownerUserId === sessionUser.id || (visibleBotIds.has(r.botId) && visibleChannelIds.has(r.channelId)));
+          : allRoutines.filter((r) => r.ownerUserId === sessionUser.id || (visibleBotIds.has(r.botId) && visibleChannelIds.has(r.channelId)))
+      ).map(({ webhookSecret, ...rest }) => ({ ...rest, hasWebhookSecret: Boolean(webhookSecret) }));
       const allCheckpoints = engine.store.listCheckpointsSummary(engine.orgId, 40);
       const checkpoints =
         !sessionUser || isSecurityAdmin
@@ -1657,6 +1658,9 @@ export async function executeWorkforceMcpTool(
       if (newPassword.length < MIN_PASSWORD_LENGTH) {
         throw new Error(`PASSWORD_TOO_SHORT: New password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
       }
+      if (newPassword.length > 128) {
+        throw new Error('PASSWORD_TOO_LONG: New password must be at most 128 characters.');
+      }
       const isSelf = Boolean(sessionUser && targetUserId === sessionUser.id);
       if (!isSelf) {
         await assertAdminMcp(engine, context, 'cp.admin.users');
@@ -1672,6 +1676,13 @@ export async function executeWorkforceMcpTool(
           const currentPassword = String(args.currentPassword ?? '');
           if (!(await verifyPasswordAsync(currentPassword, existingHash))) {
             throw new Error('INVALID_PASSWORD: Current password is incorrect.');
+          }
+        } else if (!isAdmin) {
+          const idp = engine.identity.resolveProviderForEmail(sessionUser.email);
+          if (idp && idp.orgId === engine.orgId) {
+            throw new Error(
+              'SSO_ONLY_ACCOUNT: Local password cannot be self-enrolled for SSO-managed accounts. Contact an admin.',
+            );
           }
         }
       }
@@ -1707,6 +1718,9 @@ export async function executeWorkforceMcpTool(
           : resolveActorUserId(engine, context);
       if (sessionUser && uid !== sessionUser.id) {
         await assertAdminMcp(engine, context, 'cp.admin.users');
+        const target = engine.store.getUser(uid, engine.orgId);
+        if (!target) throw new Error(`USER_NOT_FOUND: ${uid}`);
+        engine.validateUserMutation({ actor: sessionUser, target });
       }
       const prefix = typeof args.prefix === 'string' && args.prefix.trim() ? args.prefix.trim() : undefined;
       let revoked = 0;
@@ -2211,7 +2225,7 @@ export async function executeWorkforceMcpTool(
 
     case 'workforce_add_model': {
       await assertAdminMcp(engine, context, 'cp.admin.models');
-      const endpoint = engine.configureModelEndpoint({
+      const endpoint = await engine.configureModelEndpointAsync({
         id: typeof args.id === 'string' ? args.id : undefined,
         label: typeof args.label === 'string' ? args.label : `${String(args.provider)} (${String(args.model)})`,
         provider: String(args.provider) as ModelProviderKind,
@@ -2375,7 +2389,11 @@ export async function executeWorkforceMcpTool(
       });
       if (typeof args.apiKey === 'string' && args.apiKey.trim()) {
         const secName = `MCP_KEY_${id.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
-        engine.setVaultSecret(secName, args.apiKey.trim(), [connector.id]);
+        await engine.setVaultSecretAsync({
+          name: secName,
+          plaintext: args.apiKey.trim(),
+          allowTargets: [connector.id],
+        });
       }
       if (args.grantAllBots !== false) {
         for (const b of engine.store.listBots(engine.orgId)) {
@@ -2388,9 +2406,26 @@ export async function executeWorkforceMcpTool(
 
     case 'workforce_list_routines': {
       const all = engine.routines.listRoutines();
-      if (!sessionUser || isAdmin) return { routines: all };
+      const sanitize = (list: typeof all) =>
+        list.map(({ webhookSecret, ...rest }) => ({ ...rest, hasWebhookSecret: Boolean(webhookSecret) }));
+      if (!sessionUser || isAdmin) return { routines: sanitize(all) };
       const myChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
-      return { routines: all.filter((r) => r.ownerUserId === sessionUser.id || myChIds.has(r.channelId)) };
+      const sharesByBot = engine.store.listBotSharesByBotMap(engine.orgId);
+      const visibleBotIds = new Set(
+        engine.store
+          .listBots(engine.orgId)
+          .filter((b) => engine.store.canUserAccessBot(sessionUser, b, sharesByBot.get(b.id) ?? []))
+          .map((b) => b.id),
+      );
+      return {
+        routines: sanitize(
+          all.filter(
+            (r) =>
+              r.ownerUserId === sessionUser.id ||
+              (myChIds.has(r.channelId) && visibleBotIds.has(r.botId)),
+          ),
+        ),
+      };
     }
 
     case 'workforce_create_routine': {
@@ -2510,17 +2545,33 @@ export async function executeWorkforceMcpTool(
       assertWriteWorkspaceMcp(engine, sessionUser, 'initiate coworker handoffs');
       const actorUserId = resolveActorUserId(engine, context, args.actorUserId);
       const channelId = String(args.channelId);
+      const fromBotId = String(args.fromBotId);
+      const targetBotId = String(args.targetBotId);
+      const ch = engine.store.getChannel(channelId, engine.orgId);
+      if (!ch) {
+        throw new Error(`CHANNEL_NOT_FOUND: ${channelId}`);
+      }
       if (sessionUser && !isAdmin) {
-        const ch = engine.store.getChannel(channelId, engine.orgId);
-        if (!ch || !ch.memberUserIds.includes(sessionUser.id)) {
+        if (!ch.memberUserIds.includes(sessionUser.id)) {
           throw new Error('CHANNEL_ACCESS_DENIED: You do not have access to this channel.');
+        }
+        const fromBot = engine.store.getBot(fromBotId, engine.orgId);
+        const targetBot = engine.store.getBot(targetBotId, engine.orgId);
+        if (!fromBot || !engine.store.canUserAccessBot(sessionUser, fromBot)) {
+          throw new Error(`BOT_ACCESS_DENIED: You do not have access to coworker "${fromBotId}".`);
+        }
+        if (!targetBot || !engine.store.canUserAccessBot(sessionUser, targetBot)) {
+          throw new Error(`BOT_ACCESS_DENIED: You do not have access to coworker "${targetBotId}".`);
+        }
+        if (!ch.botIds.includes(fromBotId) || !ch.botIds.includes(targetBotId)) {
+          throw new Error('CHANNEL_BOT_NOT_MEMBER: Both source and target coworkers must belong to this channel.');
         }
       }
       const liveGuardrail = Boolean(engine.store.getChannelGuardrail(channelId, engine.orgId)?.armed);
       return executeTypedBotHandoff(engine, {
         channelId,
-        fromBotId: String(args.fromBotId),
-        targetBotId: String(args.targetBotId),
+        fromBotId,
+        targetBotId,
         actorUserId,
         objective: String(args.objective),
         constraints: Array.isArray(args.constraints) ? args.constraints.map(String) : [],
@@ -2962,7 +3013,8 @@ export async function executeWorkforceMcpTool(
         authorize: idpAuthorizeHook,
       });
       engine.persistIdentityState();
-      return { provider };
+      const { encryptedSecret: _redactedSecret, ...safeProvider } = provider;
+      return { provider: safeProvider };
     }
 
     case 'workforce_update_idp_provider': {
@@ -2984,7 +3036,8 @@ export async function executeWorkforceMcpTool(
         authorize: idpAuthorizeHook,
       });
       engine.persistIdentityState();
-      return { provider };
+      const { encryptedSecret: _redactedSecret, ...safeProvider } = provider;
+      return { provider: safeProvider };
     }
 
     case 'workforce_delete_idp_provider': {
@@ -3059,7 +3112,11 @@ export async function executeWorkforceMcpTool(
       if (!secName || !secVal || targets.length === 0) {
         throw new Error('VALIDATION_ERROR: name, value, and non-empty allowTargets are required.');
       }
-      const meta = engine.setVaultSecret(secName, secVal, targets);
+      await engine.setVaultSecretAsync({ name: secName, plaintext: secVal, allowTargets: targets });
+      const rec = engine.vault.getSecretRecord(engine.orgId, secName);
+      const meta = rec
+        ? { name: rec.name, orgId: rec.orgId, allowTargets: rec.allowTargets, createdAt: rec.createdAt }
+        : { name: secName, orgId: engine.orgId, allowTargets: targets, createdAt: new Date().toISOString() };
       return { secret: meta };
     }
 

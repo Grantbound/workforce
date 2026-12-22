@@ -231,6 +231,12 @@ export function setDefaultDnsLookup(fn?: DnsLookupFn): void {
 export interface OutboundUrlValidationOptions {
   allowHttpLoopback?: boolean;
   allowPrivateVpc?: boolean;
+  /**
+   * Allow plain `http://` ONLY for private RFC1918/ULA/loopback VPC services (e.g. in-cluster MinIO, OTLP, vLLM).
+   * Requires `allowPrivateVpc: true`. Public IP literals and hostnames resolving to any public IP are still rejected
+   * with `SSRF_HTTPS_REQUIRED`, and cloud IMDS/reserved addresses remain unconditionally blocked.
+   */
+  allowHttpPrivateVpc?: boolean;
   /** Optional per-call DNS resolver override (useful for deterministic unit tests or custom VPC resolvers). */
   dnsLookup?: DnsLookupFn;
 }
@@ -265,8 +271,11 @@ export function validateOutboundUrlSync(rawUrl: string, options: OutboundUrlVali
   const isPrivate = isPrivateOrLoopbackHost(host);
 
   if (parsed.protocol === 'http:') {
-    if (!(options.allowHttpLoopback && isLoopback)) {
-      throw new Error('SSRF_HTTPS_REQUIRED: Outbound endpoints must use HTTPS (HTTP allowed only for loopback local models).');
+    const allowLoopbackHttp = Boolean(options.allowHttpLoopback && isLoopback);
+    const allowPrivateHttp = Boolean(options.allowHttpPrivateVpc && options.allowPrivateVpc);
+    const isPublicIpLiteral = isIP(host) !== 0 && !isPrivate;
+    if (!allowLoopbackHttp && (!allowPrivateHttp || isPublicIpLiteral)) {
+      throw new Error('SSRF_HTTPS_REQUIRED: Outbound endpoints must use HTTPS (HTTP allowed only for loopback or explicitly permitted private VPC services).');
     }
   }
 
@@ -305,6 +314,9 @@ export async function assertSafeOutboundUrl(rawUrl: string, options: OutboundUrl
       }
       if (!options.allowPrivateVpc && isPrivateOrLoopbackHost(rec.address)) {
         throw new Error('SSRF_DNS_PRIVATE_BLOCKED: Hostname resolved to a private or loopback IP address.');
+      }
+      if (parsed.protocol === 'http:' && options.allowHttpPrivateVpc && options.allowPrivateVpc && !isPrivateOrLoopbackHost(rec.address)) {
+        throw new Error('SSRF_HTTPS_REQUIRED: Plain HTTP private-VPC endpoint resolved to a public IP address.');
       }
     }
   }

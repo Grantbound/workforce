@@ -245,6 +245,18 @@ resource "aws_vpc_endpoint" "s3" {
   route_table_ids   = [aws_route_table.private.id]
 }
 
+# Required AWS PrivateLink Interface endpoints for zero-public-internet EKS node bootstrap,
+# ECR image pulls, IRSA STS token exchange, and CloudWatch logging.
+resource "aws_vpc_endpoint" "eks_core" {
+  for_each            = toset(["ecr.api", "ecr.dkr", "eks", "ec2", "sts", "logs"])
+  vpc_id              = aws_vpc.grantbound.id
+  service_name        = "com.amazonaws.${var.region}.${each.value}"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = aws_subnet.private[*].id
+  security_group_ids  = [aws_security_group.vpc_endpoints.id]
+  private_dns_enabled = true
+}
+
 # ---------------------------------------------------------------------------
 # Private EKS Cluster + Managed Node Groups (Control Plane + Sandboxes)
 # ---------------------------------------------------------------------------
@@ -263,6 +275,26 @@ resource "aws_iam_role" "eks_cluster" {
 resource "aws_iam_role_policy_attachment" "eks_cluster_policy" {
   role       = aws_iam_role.eks_cluster.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"
+}
+
+resource "aws_iam_role_policy" "eks_cluster_kms" {
+  name = "${var.cluster_name}-kms-secrets"
+  role = aws_iam_role.eks_cluster.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid    = "EksSecretsCmek"
+      Effect = "Allow"
+      Action = [
+        "kms:Encrypt",
+        "kms:Decrypt",
+        "kms:CreateGrant",
+        "kms:ListGrants",
+        "kms:DescribeKey"
+      ]
+      Resource = aws_kms_key.cmek.arn
+    }]
+  })
 }
 
 resource "aws_security_group" "eks_cluster" {
@@ -308,7 +340,10 @@ resource "aws_eks_cluster" "grantbound" {
 
   enabled_cluster_log_types = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
 
-  depends_on = [aws_iam_role_policy_attachment.eks_cluster_policy]
+  depends_on = [
+    aws_iam_role_policy_attachment.eks_cluster_policy,
+    aws_iam_role_policy.eks_cluster_kms,
+  ]
 }
 
 resource "aws_iam_role" "eks_nodes" {
@@ -338,12 +373,27 @@ resource "aws_iam_role_policy_attachment" "eks_ecr_ro" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
 }
 
+resource "aws_launch_template" "eks_imdsv2" {
+  name_prefix = "${var.cluster_name}-imdsv2-"
+
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+}
+
 resource "aws_eks_node_group" "control_plane" {
   cluster_name    = aws_eks_cluster.grantbound.name
   node_group_name = "control-plane"
   node_role_arn   = aws_iam_role.eks_nodes.arn
   subnet_ids      = aws_subnet.private[*].id
   instance_types  = ["m6i.xlarge"]
+
+  launch_template {
+    id      = aws_launch_template.eks_imdsv2.id
+    version = aws_launch_template.eks_imdsv2.latest_version
+  }
 
   scaling_config {
     desired_size = 2
@@ -359,6 +409,7 @@ resource "aws_eks_node_group" "control_plane" {
     aws_iam_role_policy_attachment.eks_worker_node,
     aws_iam_role_policy_attachment.eks_cni,
     aws_iam_role_policy_attachment.eks_ecr_ro,
+    aws_vpc_endpoint.eks_core,
   ]
 }
 
@@ -368,6 +419,11 @@ resource "aws_eks_node_group" "sandbox" {
   node_role_arn   = aws_iam_role.eks_nodes.arn
   subnet_ids      = aws_subnet.private[*].id
   instance_types  = ["c6i.metal"]
+
+  launch_template {
+    id      = aws_launch_template.eks_imdsv2.id
+    version = aws_launch_template.eks_imdsv2.latest_version
+  }
 
   scaling_config {
     desired_size = 2
@@ -379,10 +435,17 @@ resource "aws_eks_node_group" "sandbox" {
     "grantbound.workforce/plane" = "sandbox"
   }
 
+  taint {
+    key    = "grantbound.workforce/plane"
+    value  = "sandbox"
+    effect = "NO_SCHEDULE"
+  }
+
   depends_on = [
     aws_iam_role_policy_attachment.eks_worker_node,
     aws_iam_role_policy_attachment.eks_cni,
     aws_iam_role_policy_attachment.eks_ecr_ro,
+    aws_vpc_endpoint.eks_core,
   ]
 }
 
@@ -472,6 +535,17 @@ resource "aws_db_subnet_group" "aurora" {
   tags       = { Name = "grantbound-workforce-aurora-subnets" }
 }
 
+resource "aws_rds_cluster_parameter_group" "aurora_pg16" {
+  name        = "grantbound-workforce-aurora-pg16"
+  family      = "aurora-postgresql16"
+  description = "Enforce TLS encryption in transit for Grantbound Workforce Aurora PostgreSQL 16"
+
+  parameter {
+    name  = "rds.force_ssl"
+    value = "1"
+  }
+}
+
 resource "aws_security_group" "aurora" {
   name        = "grantbound-workforce-aurora-sg"
   description = "Allow PostgreSQL strictly from Grantbound private VPC"
@@ -497,13 +571,14 @@ resource "aws_rds_cluster" "aurora_postgres" {
   master_username                 = var.db_master_username
   master_password                 = var.db_master_password
   db_subnet_group_name            = aws_db_subnet_group.aurora.name
+  db_cluster_parameter_group_name = aws_rds_cluster_parameter_group.aurora_pg16.name
   vpc_security_group_ids          = [aws_security_group.aurora.id]
   storage_encrypted               = true
   kms_key_id                      = aws_kms_key.cmek.arn
   backup_retention_period         = 14
   deletion_protection             = true
   skip_final_snapshot             = false
-  final_snapshot_identifier       = "grantbound-workforce-aurora-final"
+  final_snapshot_identifier       = "${var.cluster_name}-aurora-final-${aws_vpc.grantbound.id}"
   enabled_cloudwatch_logs_exports = ["postgresql"]
 
   serverlessv2_scaling_configuration {
@@ -574,7 +649,7 @@ resource "aws_lb_target_group" "control_plane" {
   vpc_id      = aws_vpc.grantbound.id
 
   health_check {
-    path                = "/api/v1/health"
+    path                = "/readyz"
     protocol            = "HTTP"
     matcher             = "200"
     interval            = 15

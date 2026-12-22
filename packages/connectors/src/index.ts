@@ -199,6 +199,7 @@ export interface CompleteOAuthCallbackParams {
   state: string;
   code: string;
   clientSecret?: string;
+  expectedUserId?: string;
   nowMs?: number;
   fetchImpl?: typeof fetch;
   dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
@@ -424,7 +425,8 @@ function decryptTokenMap<T>(blob: EncryptedTokenBlob, encryptionKey: string, aad
   }
 }
 
-export function assertSafeMcpUrl(rawUrl: string): URL {
+export function assertSafeMcpUrl(rawUrl: string, opts: { allowHttpLoopback?: boolean } = {}): URL {
+  const allowHttpLoopback = opts.allowHttpLoopback ?? true;
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -439,8 +441,11 @@ export function assertSafeMcpUrl(rawUrl: string): URL {
   }
   const host = normalizeHost(parsed.hostname);
   const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host.startsWith('127.');
-  if (parsed.protocol !== 'https:' && !isLoopback) {
-    throw new Error('MCP_HTTPS_REQUIRED: Custom MCP servers must use HTTPS outside localhost.');
+  if (parsed.protocol !== 'https:' && !(allowHttpLoopback && isLoopback)) {
+    throw new Error('MCP_HTTPS_REQUIRED: Outbound endpoints must use HTTPS.');
+  }
+  if (!allowHttpLoopback && isPrivateOrLoopbackHost(host)) {
+    throw new Error('MCP_SSRF_PRIVATE_BLOCKED: Private or loopback network addresses are not permitted.');
   }
   const mappedV4 = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)?.[1]
     ?? (() => {
@@ -580,17 +585,13 @@ function assertSafeSqlIdentifier(ident: string, label: string): string {
 function resolveTenantBaseUrl(
   connectorId: string,
   params: BuiltInConnectorInvokeParams,
-  args: Record<string, unknown>,
+  _args: Record<string, unknown>,
   label: string,
 ): string {
-  const raw =
-    asString(params.instanceUrl) ??
-    asString(params.accountUrl) ??
-    asString(args.instanceUrl) ??
-    asString(args.accountUrl);
+  const raw = asString(params.instanceUrl) ?? asString(params.accountUrl);
   if (!raw) {
     throw new Error(
-      `CONNECTOR_CONFIG_MISSING: Connector "${connectorId}" requires ${label} (provide via args, token record, or connector config).`,
+      `CONNECTOR_CONFIG_MISSING: Connector "${connectorId}" requires ${label} (configure via token record or admin connector config).`,
     );
   }
   return raw.replace(/\/+$/, '');
@@ -695,7 +696,7 @@ export async function invokeBuiltInConnector(
 
   // 1. GitHub REST API v3
   if (params.connectorId === 'github') {
-    const base = (asString(params.apiBaseUrl) ?? asString(args.apiBaseUrl) ?? 'https://api.github.com').replace(/\/+$/, '');
+    const base = (asString(params.apiBaseUrl) ?? 'https://api.github.com').replace(/\/+$/, '');
     const headers: Record<string, string> = {
       Authorization: `Bearer ${params.accessToken}`,
       Accept: 'application/vnd.github+json',
@@ -1530,8 +1531,8 @@ export class ConnectorRegistry {
     if (!this.connectors.has(params.connectorId)) {
       throw new Error(`CONNECTOR_NOT_FOUND: ${params.connectorId}`);
     }
-    const authUrl = assertSafeMcpUrl(params.authorizationEndpoint);
-    const tokenUrl = assertSafeMcpUrl(params.tokenEndpoint);
+    const authUrl = assertSafeMcpUrl(params.authorizationEndpoint, { allowHttpLoopback: false });
+    const tokenUrl = assertSafeMcpUrl(params.tokenEndpoint, { allowHttpLoopback: false });
     let parsedRedirect: URL;
     try {
       parsedRedirect = new URL(params.redirectUri);
@@ -1542,11 +1543,15 @@ export class ConnectorRegistry {
       throw new Error('OAUTH_INVALID_REDIRECT_URI: redirectUri must be a valid HTTP(S) URL.');
     }
     if (params.instanceUrl) {
-      assertSafeMcpUrl(params.instanceUrl);
+      assertSafeMcpUrl(params.instanceUrl, { allowHttpLoopback: false });
     }
 
     const nowMs = params.nowMs ?? Date.now();
     this.pruneExpiredOAuthFlows(nowMs);
+    if (this.pendingOAuthFlows.size >= 2000) {
+      const oldest = this.pendingOAuthFlows.keys().next().value;
+      if (oldest !== undefined) this.pendingOAuthFlows.delete(oldest);
+    }
 
     const ttlMs = params.ttlMs ?? DEFAULT_OAUTH_STATE_TTL_MS;
     const codeVerifier = randomBytes(32).toString('base64url');
@@ -1598,6 +1603,9 @@ export class ConnectorRegistry {
     if (!pending) {
       throw new Error('OAUTH_STATE_INVALID: Unknown or already consumed OAuth state.');
     }
+    if (params.expectedUserId && pending.userId !== params.expectedUserId) {
+      throw new Error('OAUTH_USER_MISMATCH_DENIED: OAuth callback session user does not match the initiating user.');
+    }
     // Single-use state: delete immediately to prevent replay even on error/expiry
     this.pendingOAuthFlows.delete(params.state);
     this.pruneExpiredOAuthFlows(nowMs);
@@ -1610,6 +1618,8 @@ export class ConnectorRegistry {
     }
 
     const tokenUrl = await assertSafeMcpUrlWithDns(pending.tokenEndpoint, {
+      allowHttpLoopback: false,
+      allowPrivateVpc: false,
       dnsLookup: params.dnsLookup ?? this.dnsLookup,
     });
 
@@ -1714,6 +1724,8 @@ export class ConnectorRegistry {
     }
 
     const tokenUrl = await assertSafeMcpUrlWithDns(rec.tokenEndpoint, {
+      allowHttpLoopback: false,
+      allowPrivateVpc: false,
       dnsLookup: options?.dnsLookup ?? this.dnsLookup,
     });
     const form = new URLSearchParams({

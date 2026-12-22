@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './styles.css';
-import { SetupWizard } from './SetupWizard';
 import { usePwa } from './usePwa';
 import { useWorkspaceRealtime } from './useWorkspaceRealtime';
 import { cleanDirectChannelName, formatApprovalTitle, getPrimaryRole } from './friendly';
@@ -27,37 +26,48 @@ import {
   type User,
   type WorkspaceState,
 } from './types';
-import { AuthView } from './components/AuthView';
 import { MobileBottomNav, MobileTopBar, Sidebar } from './components/Sidebar';
 import { ApprovalsPanel, ChatWorkspace } from './components/ChatWorkspace';
-import { ConnectorsPanel } from './components/ConnectorsPanel';
-import { AutomationsPanel } from './components/AutomationsPanel';
-import { SecurityPanel } from './components/SecurityPanel';
-import { SettingsPanel } from './components/SettingsPanel';
-import { ChannelModal, CreateBotModal, EditBotModal, ImportBotYamlModal } from './components/BotsPanel';
-import {
-  AddIdpModal,
-  AddMcpModal,
-  AddModelModal,
-  BackupModal,
-  BridgeModal,
-  CreateUserModal,
-  InstallGuideModal,
-  RestoreModal,
-  RoutineModal,
-} from './components/AdminPanels';
-import { WatchtowerView } from './components/WatchtowerView';
-import { TasksView } from './components/TasksView';
-import { ArtifactsView } from './components/ArtifactsView';
-import { VisibilityModal } from './components/VisibilityModal';
-import { NewTaskModal } from './components/NewTaskModal';
+
+const SetupWizard = lazy(() => import('./SetupWizard').then((m) => ({ default: m.SetupWizard })));
+const AuthView = lazy(() => import('./components/AuthView').then((m) => ({ default: m.AuthView })));
+const ConnectorsPanel = lazy(() => import('./components/ConnectorsPanel').then((m) => ({ default: m.ConnectorsPanel })));
+const AutomationsPanel = lazy(() => import('./components/AutomationsPanel').then((m) => ({ default: m.AutomationsPanel })));
+const SecurityPanel = lazy(() => import('./components/SecurityPanel').then((m) => ({ default: m.SecurityPanel })));
+const SettingsPanel = lazy(() => import('./components/SettingsPanel').then((m) => ({ default: m.SettingsPanel })));
+const WatchtowerView = lazy(() => import('./components/WatchtowerView').then((m) => ({ default: m.WatchtowerView })));
+const TasksView = lazy(() => import('./components/TasksView').then((m) => ({ default: m.TasksView })));
+const ArtifactsView = lazy(() => import('./components/ArtifactsView').then((m) => ({ default: m.ArtifactsView })));
+const VisibilityModal = lazy(() => import('./components/VisibilityModal').then((m) => ({ default: m.VisibilityModal })));
+const NewTaskModal = lazy(() => import('./components/NewTaskModal').then((m) => ({ default: m.NewTaskModal })));
+
+const ChannelModal = lazy(() => import('./components/BotsPanel').then((m) => ({ default: m.ChannelModal })));
+const CreateBotModal = lazy(() => import('./components/BotsPanel').then((m) => ({ default: m.CreateBotModal })));
+const EditBotModal = lazy(() => import('./components/BotsPanel').then((m) => ({ default: m.EditBotModal })));
+const ImportBotYamlModal = lazy(() => import('./components/BotsPanel').then((m) => ({ default: m.ImportBotYamlModal })));
+
+const AddIdpModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.AddIdpModal })));
+const AddMcpModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.AddMcpModal })));
+const AddModelModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.AddModelModal })));
+const BackupModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.BackupModal })));
+const BridgeModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.BridgeModal })));
+const CreateUserModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.CreateUserModal })));
+const InstallGuideModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.InstallGuideModal })));
+const RestoreModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.RestoreModal })));
+const RoutineModal = lazy(() => import('./components/AdminPanels').then((m) => ({ default: m.RoutineModal })));
+
+const LazyViewFallback = (
+  <div style={{ padding: 24, fontSize: 13, color: 'var(--text-muted)' }}>Loading…</div>
+);
 
 export function App() {
   const pwa = usePwa();
   const [state, setState] = useState<WorkspaceState | null>(null);
   const [userId, setUserId] = useState<string>('');
   const [activeChannelId, setActiveChannelId] = useState<string>('');
+  const messageFeedRef = useRef<HTMLDivElement | null>(null);
   const messageFeedEndRef = useRef<HTMLDivElement | null>(null);
+  const prevChannelIdRef = useRef<string>('');
 
   const [tab, setTab] = useState<NavTab>(() => readInitialTab());
   const [settingsTab, setSettingsTab] = useState<SettingsSubTab>('preferences');
@@ -76,8 +86,10 @@ export function App() {
 
   // Session Auth state (HttpOnly signed cookie — no insecure user-switcher dropdown)
   const [authChecked, setAuthChecked] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
   const [hasUsers, setHasUsers] = useState(false);
+  const [setupTokenRequired, setSetupTokenRequired] = useState(false);
   const [authIdpProviders, setAuthIdpProviders] = useState<IdpMeta[]>([]);
 
   // Modal coordination state
@@ -105,27 +117,58 @@ export function App() {
   }, []);
 
   const hydrateActiveRunsRef = useRef<(runs?: WorkspaceState['activeRuns']) => void>(() => {});
+  const resetRealtimeRef = useRef<() => void>(() => {});
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const pendingRefreshUidRef = useRef<string | null>(null);
 
   const refreshState = useCallback(async (uid = userId) => {
-    try {
-      const { ok, status, data } = await workforceApi.fetchState();
-      if (status === 401) {
-        setAuthenticated(false);
-        setHasUsers(true);
-        setState(null);
-        setUserId('');
-        return;
-      }
-      if (!ok) return;
-      if (data.orgId) setActiveOrgId(data.orgId);
-      setState(data);
-      hydrateActiveRunsRef.current(data.activeRuns);
-      if (data.activeUser && data.activeUser.id !== uid) setUserId(data.activeUser.id);
-      setActiveChannelId((prev) => (prev && data.channels.some((c) => c.id === prev) ? prev : data.channels[0]?.id ?? ''));
-    } catch {
-      // Offline banner informs user
+    if (refreshInFlightRef.current) {
+      pendingRefreshUidRef.current = uid;
+      return refreshInFlightRef.current;
     }
+    const run = async (targetUid: string) => {
+      try {
+        const { ok, status, data } = await workforceApi.fetchState();
+        if (status === 401) {
+          setAuthenticated(false);
+          setHasUsers(true);
+          setState(null);
+          setUserId('');
+          return;
+        }
+        if (!ok) return;
+        if (data.orgId) setActiveOrgId(data.orgId);
+        setState(data);
+        hydrateActiveRunsRef.current(data.activeRuns);
+        if (data.activeUser && data.activeUser.id !== targetUid) setUserId(data.activeUser.id);
+        setActiveChannelId((prev) => (prev && data.channels.some((c) => c.id === prev) ? prev : data.channels[0]?.id ?? ''));
+      } catch {
+        // Offline banner informs user
+      }
+    };
+    const promise = (async () => {
+      await run(uid);
+      while (pendingRefreshUidRef.current !== null) {
+        const nextUid = pendingRefreshUidRef.current;
+        pendingRefreshUidRef.current = null;
+        await run(nextUid);
+      }
+    })().finally(() => {
+      refreshInFlightRef.current = null;
+    });
+    refreshInFlightRef.current = promise;
+    return promise;
   }, [userId]);
+
+  const handleSessionRevoked = useCallback(() => {
+    setAuthenticated(false);
+    setHasUsers(true);
+    setState(null);
+    setUserId('');
+    setActiveChannelId('');
+    resetRealtimeRef.current();
+    notify('Your session was revoked. Please sign in again.');
+  }, [notify]);
 
   const realtime = useWorkspaceRealtime({
     authenticated,
@@ -138,8 +181,10 @@ export function App() {
     activeUser: state?.activeUser,
     onRefreshState: refreshState,
     onNotify: notify,
+    onSessionRevoked: handleSessionRevoked,
   });
   hydrateActiveRunsRef.current = realtime.hydrateActiveRuns;
+  resetRealtimeRef.current = realtime.resetRealtimeState;
   const {
     messagesByChannel,
     channelCanReplyByChannel,
@@ -225,10 +270,16 @@ export function App() {
   }
 
   async function checkAuth() {
+    setAuthError(null);
     try {
-      const { ok, data } = await workforceApi.fetchAuthMe();
-      if (!ok) return;
+      const { ok, status, data } = await workforceApi.fetchAuthMe();
+      if (!ok) {
+        setAuthError(`Control plane returned HTTP ${status}. Check that the Grantbound Workforce server is running.`);
+        setAuthChecked(true);
+        return;
+      }
       setHasUsers(data.hasUsers);
+      setSetupTokenRequired(Boolean(data.setupTokenRequired));
       setAuthenticated(data.authenticated);
       setAuthIdpProviders(data.idpProviders ?? []);
       if (data.authenticated && data.user) {
@@ -242,8 +293,9 @@ export function App() {
         setUserId('');
       }
       setAuthChecked(true);
-    } catch {
-      // Offline banner handles network loss
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to connect to the Grantbound Workforce control plane.');
+      setAuthChecked(true);
     }
   }
 
@@ -378,7 +430,17 @@ export function App() {
   const activeMessagesLen = activeChannelId ? (messagesByChannel[activeChannelId]?.length ?? 0) : 0;
   const activeStreamingLen = activeChannelId ? (liveRunsByChannel[activeChannelId]?.streamingText.length ?? 0) : 0;
   useEffect(() => {
-    if (tab === 'workspace') messageFeedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (tab !== 'workspace') return;
+    const channelChanged = prevChannelIdRef.current !== activeChannelId;
+    prevChannelIdRef.current = activeChannelId;
+    const feed = messageFeedRef.current;
+    const nearBottom = !feed || feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
+    if (channelChanged || nearBottom) {
+      messageFeedEndRef.current?.scrollIntoView({
+        behavior: channelChanged || activeStreamingLen > 0 ? 'auto' : 'smooth',
+        block: 'end',
+      });
+    }
   }, [tab, activeChannelId, activeMessagesLen, activeStreamingLen]);
 
   useEffect(() => {
@@ -441,39 +503,66 @@ export function App() {
     [state?.channelGuardrails, activeChannelId],
   );
   const activeComputer = useMemo(() => {
-    if (!state || !activeChannel) return state?.computers[0];
-    return state.computers.find((c) => c.botId === activeChannel.botIds[0]) ?? state.computers[0];
-  }, [state, activeChannel]);
+    if (!state || !activeChannel) return undefined;
+    const expectedScopeKey =
+      activeChannel.kind === 'direct'
+        ? `user_${activeChannel.memberUserIds.includes(userId) ? userId : activeChannel.memberUserIds[0] ?? userId}`
+        : `channel_${activeChannel.id}`;
+    const primaryBotId = activeChannel.botIds[0];
+    return (
+      state.computers.find((c) => c.botId === primaryBotId && c.scopeKey === expectedScopeKey) ??
+      state.computers.find((c) => activeChannel.botIds.includes(c.botId) && c.scopeKey === expectedScopeKey)
+    );
+  }, [state, activeChannel, userId]);
   const activeDirectBot = useMemo(() => {
     if (!activeChannel || activeChannel.kind === 'group_multi_bot') return undefined;
     return activeChannel.botIds[0] ? botById.get(activeChannel.botIds[0]) : undefined;
   }, [activeChannel, botById]);
 
   if (!authChecked) {
-    return <div style={{ padding: 32, fontSize: 14, color: '#475569' }}>Loading Grantbound Workforce…</div>;
+    return <div style={{ padding: 32, fontSize: 14, color: 'var(--text-muted)' }}>Loading Grantbound Workforce…</div>;
+  }
+
+  if (authError) {
+    return (
+      <div style={{ padding: 32, maxWidth: 480, margin: '48px auto' }}>
+        <h2 style={{ marginBottom: 8 }}>Unable to reach Grantbound Workforce</h2>
+        <p style={{ fontSize: 13.5, color: 'var(--text-muted)', marginBottom: 16 }}>{authError}</p>
+        <button type="button" className="btn btn-primary" onClick={() => void checkAuth()}>
+          Retry Connection
+        </button>
+      </div>
+    );
   }
 
   if (!hasUsers) {
     return (
-      <SetupWizard
-        onComplete={async ({ userId: newUid, channelId, message }) => {
-          setHasUsers(true);
-          setAuthenticated(true);
-          setUserId(newUid);
-          await refreshState(newUid);
-          if (channelId) {
-            setActiveChannelId(channelId);
-            await refreshMessages(channelId);
-          }
-          setTab('workspace');
-          notify(message);
-        }}
-      />
+      <Suspense fallback={LazyViewFallback}>
+        <SetupWizard
+          setupTokenRequired={setupTokenRequired}
+          onComplete={async ({ userId: newUid, channelId, message }) => {
+            setHasUsers(true);
+            setAuthenticated(true);
+            setUserId(newUid);
+            await refreshState(newUid);
+            if (channelId) {
+              setActiveChannelId(channelId);
+              await refreshMessages(channelId);
+            }
+            setTab('workspace');
+            notify(message);
+          }}
+        />
+      </Suspense>
     );
   }
 
   if (!authenticated) {
-    return <AuthView idpProviders={authIdpProviders} onSignedIn={handleSignedIn} />;
+    return (
+      <Suspense fallback={LazyViewFallback}>
+        <AuthView idpProviders={authIdpProviders} onSignedIn={handleSignedIn} />
+      </Suspense>
+    );
   }
 
   if (!state) {
@@ -749,6 +838,7 @@ export function App() {
           </div>
         )}
 
+        <Suspense fallback={LazyViewFallback}>
         {tab === 'watchtower' && (
           <WatchtowerView
             watchtower={state.watchtower}
@@ -833,6 +923,7 @@ export function App() {
             canManageBot={canManageBot}
             canEditChannel={canEditChannel}
             canApproveItem={canApproveItem}
+            messageFeedRef={messageFeedRef}
             messageFeedEndRef={messageFeedEndRef}
             onSetMobilePane={setMobilePane}
             onSetShowComputerPane={setShowComputerPane}
@@ -851,9 +942,9 @@ export function App() {
             onSelectTab={selectTab}
             onSendMessage={sendMessage}
             onAttachFile={async (file) => {
-              if (!activeChannel) return;
+              if (!activeChannel) return false;
               const targetBotId = activeDirectBot?.id ?? activeChannel.botIds[0];
-              if (!targetBotId) return;
+              if (!targetBotId) return false;
               const scopeKey = activeChannel.kind === 'direct' ? `user_${userId}` : `channel_${activeChannel.id}`;
               const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
               const { ok, data } = await workforceApi.uploadWorkspaceFile({
@@ -867,7 +958,8 @@ export function App() {
                   ? `Uploaded "${safeName}" into isolated coworker sandbox.`
                   : `Could not upload file: ${data.detail ?? 'Permission denied'}`,
               );
-              await refreshState(userId);
+              if (ok) await refreshState(userId);
+              return ok;
             }}
             onResolveApproval={(ap, decision) => void resolveApproval(ap, decision)}
             onApproveTaskPlan={handleApproveTaskPlan}
@@ -1128,6 +1220,7 @@ export function App() {
             onNotify={notify}
           />
         )}
+        </Suspense>
       </main>
 
       <MobileBottomNav
@@ -1137,6 +1230,7 @@ export function App() {
         onSelectTab={selectTab}
       />
 
+      <Suspense fallback={null}>
       {installModalOpen && (
         <InstallGuideModal isIosInstallable={pwa.isIosInstallable} onClose={() => setInstallModalOpen(false)} />
       )}
@@ -1294,6 +1388,7 @@ export function App() {
           }}
         />
       )}
+      </Suspense>
     </div>
   );
 }

@@ -340,6 +340,13 @@ test('Encrypted AES-256-GCM backup/restore and portable .gb-bot.yaml round-trip'
   const { engine, alice, bot } = createTestEngine();
   const engine2 = new WorkforceEngine({ dataDir: ':memory:', orgId: 'acme' });
   try {
+    engine2.createUser({
+      id: alice.id,
+      email: alice.email,
+      displayName: alice.displayName,
+      roles: alice.roles,
+      groups: alice.groups,
+    });
     const yaml = engine.exportBotYaml(bot.id);
     assert.match(yaml, /apiVersion: grantbound\.workforce\/v1/);
     const imported = engine2.importBotYaml(yaml, alice.id);

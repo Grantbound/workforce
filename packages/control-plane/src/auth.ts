@@ -109,7 +109,7 @@ export function buildSessionCookie(token: string, maxAgeSec = SESSION_TTL_SECOND
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Strict',
+    'SameSite=Lax',
     `Max-Age=${maxAgeSec}`,
   ];
   if (secure) parts.push('Secure');
@@ -117,7 +117,7 @@ export function buildSessionCookie(token: string, maxAgeSec = SESSION_TTL_SECOND
 }
 
 export function buildClearSessionCookie(secure = false): string {
-  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'SameSite=Strict', 'Max-Age=0'];
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
   if (secure) parts.push('Secure');
   return parts.join('; ');
 }

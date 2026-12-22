@@ -3,6 +3,8 @@ import { createHash, createHmac } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   ComputerAgentRuntime,
+  detectAppleVirt,
+  detectFirecrackerKata,
   detectGvisorDocker,
   detectOsJail,
   type ComputerExecutionMode,
@@ -114,33 +116,43 @@ export function preflightDriver(
   }
 
   if (driver === 'firecracker-kata') {
-    const hasKvm = platform === 'linux' && checkExists('/dev/kvm');
-    const hasHypervisor = hasBinary('kata-runtime', spawnFn) || hasBinary('firecracker', spawnFn);
-    if (!hasKvm || !hasHypervisor) {
+    const kata = detectFirecrackerKata(platform, spawnFn, checkExists);
+    const hasKvmFirecracker = platform === 'linux' && checkExists('/dev/kvm') && hasBinary('firecracker', spawnFn);
+    if (!kata.available && !hasKvmFirecracker) {
       return {
         driver,
         available: false,
         isolationMode: 'hardware',
         errorCode: 'SANDBOX_DRIVER_UNAVAILABLE',
-        reason: 'firecracker-kata requires Linux with /dev/kvm and either kata-runtime or firecracker installed.',
+        reason:
+          kata.reason ??
+          'firecracker-kata requires Linux with Docker Kata runtime or /dev/kvm with kata-runtime/firecracker installed.',
       };
     }
     return { driver, available: true, isolationMode: 'hardware' };
   }
 
   if (driver === 'apple-virt-arm64') {
+    const appleVirt = detectAppleVirt({
+      platform,
+      arch,
+      env,
+      spawnFn,
+      existsSyncImpl: checkExists,
+    });
     const isAppleSilicon = platform === 'darwin' && arch === 'arm64';
     const hasVirtHelper =
-      hasBinary('vfkit', spawnFn) ||
-      hasBinary('tart', spawnFn) ||
-      checkExists('/usr/local/bin/grantbound-apple-virt');
+      appleVirt.available ||
+      (isAppleSilicon && (hasBinary('vfkit', spawnFn) || hasBinary('tart', spawnFn)));
     if (!isAppleSilicon || !hasVirtHelper) {
       return {
         driver,
         available: false,
         isolationMode: 'hardware',
         errorCode: 'SANDBOX_DRIVER_UNAVAILABLE',
-        reason: 'apple-virt-arm64 requires macOS on Apple Silicon (darwin/arm64) with vfkit, tart, or the Apple Virtualization helper installed.',
+        reason:
+          appleVirt.reason ??
+          'apple-virt-arm64 requires macOS on Apple Silicon (darwin/arm64) with vfkit, tart, or the Apple Virtualization helper installed.',
       };
     }
     return { driver, available: true, isolationMode: 'hardware' };
@@ -484,13 +496,28 @@ export class ComputerSupervisor {
   }
 
   /**
-   * Auto-suspends idle computers and evicts long-stopped entries to keep memory bounded.
+   * Stops and disposes all active computer sandboxes (used during graceful control-plane shutdown).
+   */
+  stopAll(): string[] {
+    const stopped: string[] = [];
+    for (const entry of this.computers.values()) {
+      entry.record.status = 'stopped';
+      this.clearControlLock(entry.record);
+      this.disposeRuntimeSafe(entry.runtime);
+      stopped.push(entry.record.computerId);
+    }
+    this.computers.clear();
+    return stopped;
+  }
+
+  /**
+   * Auto-suspends idle computers and evicts long-stopped/suspended entries to keep memory bounded.
    * Expires stale human control locks (>30m) first so abandoned locks never block culling.
    */
-  cullIdle(maxIdleMs = 10 * 60_000, now = new Date()): string[] {
+  cullIdle(maxIdleMs = 10 * 60_000, now = new Date(), maxEntries = 256): string[] {
     const suspended: string[] = [];
     const nowMs = now.getTime();
-    const evictStoppedMs = Math.max(maxIdleMs * 6, 60 * 60_000);
+    const evictIdleMs = Math.max(maxIdleMs * 6, 60 * 60_000);
     for (const [k, entry] of [...this.computers.entries()]) {
       this.expireStaleControlLock(entry.record, nowMs);
       const idleMs = nowMs - new Date(entry.record.lastActivityAt).getTime();
@@ -501,7 +528,17 @@ export class ComputerSupervisor {
           this.disposeRuntimeSafe(entry.runtime);
           suspended.push(entry.record.computerId);
         }
-      } else if (entry.record.status === 'stopped' && idleMs >= evictStoppedMs) {
+      } else if ((entry.record.status === 'stopped' || entry.record.status === 'suspended') && idleMs >= evictIdleMs) {
+        this.disposeRuntimeSafe(entry.runtime);
+        this.computers.delete(k);
+      }
+    }
+    if (this.computers.size > maxEntries) {
+      const evictable = [...this.computers.entries()]
+        .filter(([, entry]) => entry.record.status !== 'running')
+        .sort(([, a], [, b]) => Date.parse(a.record.lastActivityAt) - Date.parse(b.record.lastActivityAt));
+      for (const [k, entry] of evictable) {
+        if (this.computers.size <= maxEntries) break;
         this.disposeRuntimeSafe(entry.runtime);
         this.computers.delete(k);
       }

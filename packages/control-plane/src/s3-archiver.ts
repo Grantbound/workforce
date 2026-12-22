@@ -1,5 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
-import { assertSafeOutboundUrl } from '@grantbound/workforce-model-router';
+import { assertSafeOutboundUrl, resolveAwsCredentials } from '@grantbound/workforce-model-router';
 import type { AuditEvent } from './types.js';
 import { exportAuditOcsfNdjson } from './siem.js';
 
@@ -62,9 +62,11 @@ export interface S3WormArchiverConfig {
   endpoint: string;
   bucket: string;
   region: string;
-  accessKeyId: string;
-  secretAccessKey: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
   sessionToken?: string;
+  /** Resolve AWS credentials dynamically via IRSA / ECS / IMDSv2 when static access keys are omitted. */
+  useAwsDefaultCredentials?: boolean;
   objectLockMode?: ObjectLockMode;
   retentionDays?: number;
   prefix?: string;
@@ -72,6 +74,7 @@ export interface S3WormArchiverConfig {
 }
 
 export interface S3ArchiveResult {
+  bucket: string;
   key: string;
   url: string;
   eventCount: number;
@@ -89,32 +92,42 @@ export class S3WormArchiver {
   private readonly cfg: S3WormArchiverConfig;
 
   constructor(config: S3WormArchiverConfig) {
-    if (!config.endpoint || !config.bucket || !config.region || !config.accessKeyId || !config.secretAccessKey) {
+    const hasStaticCreds = Boolean(config.accessKeyId && config.secretAccessKey);
+    if (!config.endpoint || !config.bucket || !config.region || (!hasStaticCreds && !config.useAwsDefaultCredentials)) {
       throw new Error(
-        'S3_CONFIG_INVALID: S3WormArchiver requires endpoint, bucket, region, accessKeyId, and secretAccessKey.',
+        'S3_CONFIG_INVALID: S3WormArchiver requires endpoint, bucket, region, and accessKeyId/secretAccessKey (or useAwsDefaultCredentials).',
       );
     }
     this.cfg = config;
   }
 
   static fromEnv(env: Record<string, string | undefined> = process.env): S3WormArchiver | undefined {
-    const endpoint = env.S3_ENDPOINT?.trim();
     const bucket = env.S3_BUCKET?.trim();
-    if (!endpoint && !bucket) return undefined;
+    const rawEndpoint = env.S3_ENDPOINT?.trim();
+    if (!rawEndpoint && !bucket) return undefined;
     const region = env.S3_REGION?.trim() || env.AWS_REGION?.trim() || 'us-east-1';
+    const endpoint = rawEndpoint || `https://s3.${region}.amazonaws.com`;
     const accessKeyId = env.S3_ACCESS_KEY_ID?.trim() || env.AWS_ACCESS_KEY_ID?.trim() || '';
     const secretAccessKey = env.S3_SECRET_ACCESS_KEY?.trim() || env.AWS_SECRET_ACCESS_KEY?.trim() || '';
     const sessionToken = env.S3_SESSION_TOKEN?.trim() || env.AWS_SESSION_TOKEN?.trim();
+    const hasStaticCreds = Boolean(accessKeyId && secretAccessKey);
+    const hasAmbientAwsAuth = Boolean(
+      (env.AWS_WEB_IDENTITY_TOKEN_FILE && env.AWS_ROLE_ARN)
+      || env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+      || env.AWS_CONTAINER_CREDENTIALS_FULL_URI
+      || env.S3_USE_AWS_CREDENTIALS === 'true',
+    );
     const modeRaw = (env.S3_OBJECT_LOCK_MODE ?? 'COMPLIANCE').toUpperCase();
     const objectLockMode: ObjectLockMode = modeRaw === 'GOVERNANCE' ? 'GOVERNANCE' : 'COMPLIANCE';
     const retentionDays = Math.max(1, Number(env.S3_RETENTION_DAYS ?? 2555) || 2555);
     return new S3WormArchiver({
-      endpoint: endpoint ?? '',
+      endpoint,
       bucket: bucket ?? '',
       region,
-      accessKeyId,
-      secretAccessKey,
+      accessKeyId: accessKeyId || undefined,
+      secretAccessKey: secretAccessKey || undefined,
       sessionToken,
+      useAwsDefaultCredentials: !hasStaticCreds && hasAmbientAwsAuth,
       objectLockMode,
       retentionDays,
       prefix: env.S3_ARCHIVE_PREFIX?.trim() || 'grantbound-audit',
@@ -134,7 +147,27 @@ export class S3WormArchiver {
 
     const base = this.cfg.endpoint.replace(/\/+$/, '');
     const url = `${base}/${encodeURIComponent(this.cfg.bucket)}/${key.split('/').map(encodeURIComponent).join('/')}`;
-    await assertSafeOutboundUrl(url, { allowHttpLoopback: true, allowPrivateVpc: true });
+    await assertSafeOutboundUrl(url, {
+      allowHttpLoopback: true,
+      allowPrivateVpc: true,
+      allowHttpPrivateVpc: true,
+    });
+
+    let accessKeyId = this.cfg.accessKeyId;
+    let secretAccessKey = this.cfg.secretAccessKey;
+    let sessionToken = this.cfg.sessionToken;
+    if ((!accessKeyId || !secretAccessKey) && this.cfg.useAwsDefaultCredentials) {
+      const resolved = await resolveAwsCredentials({ region: this.cfg.region, endpoint: this.cfg.endpoint });
+      if (!resolved?.accessKeyId || !resolved.secretAccessKey) {
+        throw new Error('S3_AUTH_FAILED: Unable to resolve AWS credentials via IRSA/ECS/IMDSv2 for S3 archival.');
+      }
+      accessKeyId = resolved.accessKeyId;
+      secretAccessKey = resolved.secretAccessKey;
+      sessionToken = resolved.sessionToken;
+    }
+    if (!accessKeyId || !secretAccessKey) {
+      throw new Error('S3_AUTH_FAILED: Missing S3 access credentials.');
+    }
 
     const objectLockMode: ObjectLockMode = this.cfg.objectLockMode ?? 'COMPLIANCE';
     const retentionDays = Math.max(1, this.cfg.retentionDays ?? 2555);
@@ -143,9 +176,9 @@ export class S3WormArchiver {
     const signedHeaders = signS3PutHeaders({
       url,
       region: this.cfg.region,
-      accessKeyId: this.cfg.accessKeyId,
-      secretAccessKey: this.cfg.secretAccessKey,
-      sessionToken: this.cfg.sessionToken,
+      accessKeyId,
+      secretAccessKey,
+      sessionToken,
       body: bodyBuf,
       extraHeaders: {
         'content-type': 'application/x-ndjson',
@@ -171,6 +204,7 @@ export class S3WormArchiver {
     }
 
     return {
+      bucket: this.cfg.bucket,
       key,
       url,
       eventCount: events.length,

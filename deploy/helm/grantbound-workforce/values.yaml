@@ -29,15 +29,26 @@ sandbox:
   egressProxyIpv6Cidr: ""
   egressProxyPort: 3128
   dedicatedDeployment:
-    enabled: true
+    # Enable only when deploying a dedicated sandbox supervisor pod pool on labeled Kata/gVisor nodes;
+    # otherwise the control plane runs its in-process supervisor.
+    enabled: false
     replicaCount: 1
     # Set to "kata" or "gvisor" when running on Kata/Firecracker or GKE Sandbox nodes
     k8sRuntimeClassName: ""
     nodeSelector:
       grantbound.workforce/plane: sandbox
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
 
 networkPolicy:
   enabled: true
+  # Set true on GKE Workload Identity clusters where pods must reach the local metadata server (169.254.169.254:80)
+  allowCloudMetadata: false
   # Additional VPC egress ports for Control Plane (e.g. MinIO/S3 9000, Ollama/vLLM 11434, OTEL 4318)
   extraEgressPorts:
     - 4318
@@ -52,7 +63,7 @@ serviceAccount:
   # Set IRSA (eks.amazonaws.com/role-arn), GCP WI (iam.gke.io/gcp-service-account), or Azure WI annotations here
   annotations: {}
 
-# Enable PDB only when replicaCount >= 2 (enabling with 1 replica blocks node drain)
+# Enable PDB only when replicaCount >= 2 or autoscaling.enabled is true (enabling with 1 replica blocks node drain)
 pdb:
   enabled: false
   minAvailable: 1
@@ -74,6 +85,19 @@ ingress:
         - path: /
           pathType: Prefix
   tls: []
+
+nodeSelector: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+tmpSizeLimit: 512Mi
 
 securityContext:
   runAsNonRoot: true
@@ -112,6 +136,10 @@ kms:
   keyId: ""
   keyArn: ""
   vaultAddr: ""
+  vaultTransitKey: ""
+  gcpKeyResourceName: ""
+  azureVaultUrl: ""
+  azureKeyName: ""
 
 s3:
   endpoint: ""

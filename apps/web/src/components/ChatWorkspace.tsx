@@ -66,6 +66,7 @@ export interface ChatWorkspaceProps {
   canManageBot: (bot: Bot | undefined | null) => boolean;
   canEditChannel: (ch: Channel | undefined | null) => boolean;
   canApproveItem: (ap: Approval) => { ok: boolean; reason?: string };
+  messageFeedRef?: RefObject<HTMLDivElement | null>;
   messageFeedEndRef: RefObject<HTMLDivElement | null>;
   onSetMobilePane: (pane: 'chat' | 'computer') => void;
   onSetShowComputerPane: (updater: boolean | ((prev: boolean) => boolean)) => void;
@@ -83,7 +84,7 @@ export interface ChatWorkspaceProps {
   onOpenCreateChannel: () => void;
   onSelectTab: (tab: NavTab) => void;
   onSendMessage: (text: string) => Promise<void>;
-  onAttachFile?: (file: { name: string; content: string }) => Promise<void>;
+  onAttachFile?: (file: { name: string; content: string }) => Promise<boolean | void>;
   onResolveApproval: (ap: Approval, decision: 'approve' | 'deny') => void;
   onApproveTaskPlan: (taskId: string) => Promise<void>;
   onStopTask: (taskId: string) => Promise<void>;
@@ -136,6 +137,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     canManageBot,
     canEditChannel,
     canApproveItem,
+    messageFeedRef,
     messageFeedEndRef,
     onSetMobilePane,
     onSetShowComputerPane,
@@ -321,7 +323,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
           </div>
         </header>
 
-        <div className="message-feed">
+        <div className="message-feed" ref={messageFeedRef}>
           {/* Inline Task Plan & Checklist Card */}
           {activeChannelTask && (
             <div className="w5-inline-plan-card">

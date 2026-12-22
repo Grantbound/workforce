@@ -116,4 +116,17 @@ spec:
           port: 443
         - protocol: TCP
           port: 5432
+        {{- range .Values.networkPolicy.extraEgressPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- if .Values.networkPolicy.allowCloudMetadata }}
+    # Opt-in GKE Workload Identity metadata server access (control-plane ONLY; never enabled on sandbox pods)
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+    {{- end }}
 {{- end }}

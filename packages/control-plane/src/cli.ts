@@ -119,6 +119,58 @@ function buildRouterFromEnv(): ModelRouter {
       costPer1kOutputUsd: 0.0025,
     });
   }
+  const rawByomProvider = process.env.GRANTBOUND_BYOM_PROVIDER?.trim().toLowerCase();
+  const byomBaseUrl =
+    process.env.GRANTBOUND_BYOM_ENDPOINT?.trim() || process.env.GRANTBOUND_BYOM_VPC_URL?.trim() || undefined;
+  const byomModel = process.env.GRANTBOUND_BYOM_MODEL?.trim();
+  const byomApiKey = process.env.GRANTBOUND_BYOM_API_KEY?.trim() || undefined;
+  const byomProvider = rawByomProvider || (byomBaseUrl && byomModel ? 'openai-compat' : undefined);
+  const validByomProviders: readonly ModelProviderKind[] = [
+    'ollama',
+    'mlx',
+    'vllm',
+    'openai-compat',
+    'anthropic',
+    'gemini',
+    'bedrock',
+    'vertex',
+  ];
+  const requiresExplicitModel =
+    byomProvider === 'bedrock' ||
+    byomProvider === 'vertex' ||
+    byomProvider === 'anthropic' ||
+    byomProvider === 'gemini';
+  if (
+    byomProvider &&
+    validByomProviders.includes(byomProvider as ModelProviderKind) &&
+    (requiresExplicitModel ? Boolean(byomModel) : Boolean(byomModel || byomBaseUrl))
+  ) {
+    const provider = byomProvider as ModelProviderKind;
+    const isSovereign =
+      provider === 'ollama' ||
+      provider === 'mlx' ||
+      provider === 'vllm' ||
+      provider === 'bedrock' ||
+      provider === 'vertex' ||
+      Boolean(process.env.GRANTBOUND_BYOM_VPC_URL?.trim()) ||
+      isLoopbackUrl(byomBaseUrl);
+    router.registerEndpoint(
+      {
+        id: 'env-byom',
+        label: `BYOM (${provider})`,
+        provider,
+        model: byomModel || 'default',
+        baseUrl: byomBaseUrl,
+        apiKey: byomApiKey,
+        sovereignVpcOnly: isSovereign,
+        zeroDataRetention:
+          isSovereign ||
+          process.env.GRANTBOUND_BYOM_ZDR_REQUIRED === 'true' ||
+          process.env.GRANTBOUND_ZDR_REQUIRED === 'true',
+      },
+      { makeDefault: true },
+    );
+  }
   return router;
 }
 
@@ -559,7 +611,7 @@ async function main(): Promise<void> {
     const isMac = process.platform === 'darwin';
     const content = isMac ? printMacOsLaunchdPlist(dataDir, port) : printLinuxSystemdUnit(dataDir, port);
     const targetPath = isMac
-      ? join(homedir(), 'Library', 'LaunchAgents', 'io.grantbound.workforce.plist')
+      ? join(homedir(), 'Library', 'LaunchAgents', 'com.grantbound.workforce.plist')
       : join(homedir(), '.config', 'systemd', 'user', 'grantbound-workforce.service');
     if (dryRun) {
       printJson({ installed: false, dryRun: true, platform: process.platform, targetPath, content });
@@ -583,7 +635,7 @@ async function main(): Promise<void> {
     const { migrateGrantboundSqliteSchemaSync } = await import('./kernel.js');
     const { WorkforceStore } = await import('./store.js');
     const gbDbPath = join(dataDir, 'grantbound.db');
-    const wsDbPath = join(dataDir, 'workforce.db');
+    const wsDbPath = join(dataDir, 'workspace.db');
     const gbMigration = migrateGrantboundSqliteSchemaSync(gbDbPath);
     const store = new WorkforceStore(wsDbPath);
     const sqliteVersion = store.getSchemaVersion();
@@ -1296,10 +1348,11 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'serve') {
-    const portIdx = args.indexOf('--port');
-    const port = portIdx >= 0 ? Number(args[portIdx + 1]) : Number(process.env.PORT ?? 4110);
-    const host = process.env.HOST ?? '127.0.0.1';
-    const publicUrl = process.env.GRANTBOUND_PUBLIC_URL;
+    const rawPort = typeof flags.port === 'string' ? flags.port.trim() : process.env.PORT?.trim();
+    const parsedPort = rawPort ? Number(rawPort) : 4110;
+    const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 4110;
+    const host = process.env.HOST?.trim() || '127.0.0.1';
+    const publicUrl = process.env.GRANTBOUND_PUBLIC_URL?.trim() || undefined;
     const isContainer =
       existsSync('/.dockerenv') ||
       Boolean(process.env.KUBERNETES_SERVICE_HOST) ||
@@ -1311,12 +1364,13 @@ async function main(): Promise<void> {
         : process.env.GRANTBOUND_SINGLE_USER === 'false'
           ? false
           : isLoopbackBind && !isContainer && !publicUrl;
+    const requireAuth = process.env.GRANTBOUND_REQUIRE_AUTH !== 'false';
 
     engine.identity.assertSafeAuthBoot({
       publicUrl,
       host,
       singleUserMode,
-      requireAuth: true,
+      requireAuth,
     });
 
     engine.routines.start(15_000);
@@ -1356,15 +1410,34 @@ async function main(): Promise<void> {
       console.log(`\nReceived ${signal} — shutting down Grantbound Workforce gracefully...`);
       clearInterval(maintenanceTimer);
       engine.routines.stop();
-      server.close(() => {
-        void pgStore?.close();
+      const forceTimer = setTimeout(() => {
         engine.close();
         process.exit(0);
-      });
-      setTimeout(() => {
-        engine.close();
-        process.exit(0);
-      }, 8_000).unref();
+      }, 5_000);
+      forceTimer.unref();
+
+      const closeSse = (server as { closeSseClients?: () => void }).closeSseClients;
+      closeSse?.();
+      (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+
+      void (async () => {
+        try {
+          await new Promise<void>((resolveClose) => {
+            server.close(() => resolveClose());
+          });
+          await engine.closeAsync();
+          await pgStore?.close();
+        } catch {
+          try {
+            engine.close();
+          } catch {
+            // ignore during forced shutdown
+          }
+        } finally {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        }
+      })();
     };
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('SIGINT', () => shutdown('SIGINT'));

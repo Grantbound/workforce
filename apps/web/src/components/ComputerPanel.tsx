@@ -143,10 +143,18 @@ export function ComputerPanel(props: ComputerPanelProps) {
 
   async function handleViewportPointerClick(e: React.MouseEvent<HTMLElement>) {
     if (!computer || !isControlling || actionBusy) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.max(0, Math.round(e.clientX - rect.left));
-    const y = Math.max(0, Math.round(e.clientY - rect.top));
-    setLastClickPos({ x, y });
+    const containerRect = e.currentTarget.getBoundingClientRect();
+    const img = e.currentTarget.querySelector('img');
+    const targetRect = img ? img.getBoundingClientRect() : containerRect;
+    const displayX = Math.max(0, Math.round(e.clientX - containerRect.left));
+    const displayY = Math.max(0, Math.round(e.clientY - containerRect.top));
+    const naturalW = img && img.naturalWidth > 0 ? img.naturalWidth : 1280;
+    const naturalH = img && img.naturalHeight > 0 ? img.naturalHeight : 800;
+    const scaleX = targetRect.width > 0 ? naturalW / targetRect.width : 1;
+    const scaleY = targetRect.height > 0 ? naturalH / targetRect.height : 1;
+    const x = Math.max(0, Math.round((e.clientX - targetRect.left) * scaleX));
+    const y = Math.max(0, Math.round((e.clientY - targetRect.top) * scaleY));
+    setLastClickPos({ x: displayX, y: displayY });
     setActionBusy(true);
     try {
       const { ok, data } = await workforceApi.computerInput(computer.botId, {

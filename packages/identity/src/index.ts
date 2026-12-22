@@ -709,6 +709,10 @@ export class EnterpriseIdentityManager {
       await assertSafeOidcUrl(doc.userinfo_endpoint, ssrfOpts);
     }
 
+    if (this.discoveryCache.size >= 128 && !this.discoveryCache.has(clean)) {
+      const oldest = this.discoveryCache.keys().next().value;
+      if (oldest !== undefined) this.discoveryCache.delete(oldest);
+    }
     this.discoveryCache.set(clean, { doc, fetchedAt: Date.now() });
     return doc;
   }
@@ -797,6 +801,10 @@ export class EnterpriseIdentityManager {
       throw new Error('OIDC_JWKS_INVALID');
     }
 
+    if (this.jwksCache.size >= 128 && !this.jwksCache.has(jwksUri)) {
+      const oldest = this.jwksCache.keys().next().value;
+      if (oldest !== undefined) this.jwksCache.delete(oldest);
+    }
     this.jwksCache.set(jwksUri, { keys: jwks.keys, fetchedAtMs: Date.now() });
     return { jwks: { keys: jwks.keys }, fromCache: false };
   }
@@ -904,6 +912,16 @@ export class EnterpriseIdentityManager {
         this.pendingSamlRequests.delete(reqId);
       }
     }
+    while (this.seenSamlAssertions.size > 10_000) {
+      const oldest = this.seenSamlAssertions.keys().next().value;
+      if (oldest === undefined) break;
+      this.seenSamlAssertions.delete(oldest);
+    }
+    while (this.pendingSamlRequests.size > 5_000) {
+      const oldest = this.pendingSamlRequests.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingSamlRequests.delete(oldest);
+    }
   }
 
   /**
@@ -983,8 +1001,8 @@ export class EnterpriseIdentityManager {
     }
 
     const nowMs = params.nowMs ?? Date.now();
-    this.pruneSamlCaches(nowMs);
 
+    // Check pending AuthnRequest BEFORE pruning so expired requests fail with SAML_IN_RESPONSE_TO_EXPIRED
     if (params.expectedInResponseTo) {
       const pending = this.pendingSamlRequests.get(params.expectedInResponseTo);
       if (pending) {
@@ -999,6 +1017,8 @@ export class EnterpriseIdentityManager {
         }
       }
     }
+
+    this.pruneSamlCaches(nowMs);
 
     const certPem = provider.idpCertificatePem ?? this.decryptProviderSecret(provider.id) ?? '';
     const claims = verifySaml2Response({
@@ -1039,6 +1059,12 @@ export class EnterpriseIdentityManager {
 
     const consumedRequestId = params.expectedInResponseTo ?? claims.inResponseTo;
     if (consumedRequestId) {
+      const pending = this.pendingSamlRequests.get(consumedRequestId);
+      if (pending && (pending.providerId !== provider.id || pending.orgId !== provider.orgId)) {
+        throw new Error(
+          `SAML_IN_RESPONSE_TO_MISMATCH: Pending request "${consumedRequestId}" does not belong to provider "${provider.id}".`,
+        );
+      }
       this.pendingSamlRequests.delete(consumedRequestId);
     }
 

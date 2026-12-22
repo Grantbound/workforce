@@ -309,6 +309,8 @@ export interface PendingApproval {
   runId: string;
   botId: string;
   actorUserId: string;
+  initiatorKind?: InitiatorKind;
+  credentialKind?: CredentialKind;
   approverGroup?: string;
   capability: string;
   input: Record<string, unknown>;

@@ -14,7 +14,12 @@ export interface PgSqlClient {
 
 export const WORKFORCE_POSTGRES_SCHEMA = /* sql */ `
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
-CREATE EXTENSION IF NOT EXISTS vector;
+DO $$
+BEGIN
+  CREATE EXTENSION IF NOT EXISTS vector;
+EXCEPTION WHEN OTHERS THEN
+  NULL;
+END $$;
 
 CREATE TABLE IF NOT EXISTS ws_users (
   id TEXT PRIMARY KEY,
@@ -76,6 +81,7 @@ CREATE TABLE IF NOT EXISTS ws_bots (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_bots_org ON ws_bots (org_id);
+CREATE INDEX IF NOT EXISTS idx_ws_bots_org_owner ON ws_bots (org_id, owner_user_id);
 
 CREATE TABLE IF NOT EXISTS ws_bot_shares (
   id TEXT PRIMARY KEY,
@@ -127,6 +133,7 @@ CREATE TABLE IF NOT EXISTS ws_messages (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_messages_channel_time ON ws_messages (channel_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_messages_org ON ws_messages (org_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS ws_pending_approvals (
   request_id TEXT PRIMARY KEY,
@@ -135,6 +142,8 @@ CREATE TABLE IF NOT EXISTS ws_pending_approvals (
   run_id TEXT NOT NULL,
   bot_id TEXT NOT NULL,
   actor_user_id TEXT NOT NULL,
+  initiator_kind TEXT NOT NULL DEFAULT 'person',
+  credential_kind TEXT NOT NULL DEFAULT 'local_session',
   approver_group TEXT,
   capability TEXT NOT NULL,
   input_json JSONB NOT NULL,
@@ -148,6 +157,8 @@ CREATE TABLE IF NOT EXISTS ws_pending_approvals (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_approvals_org_status ON ws_pending_approvals (org_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_approvals_channel ON ws_pending_approvals (org_id, channel_id);
+CREATE INDEX IF NOT EXISTS idx_ws_approvals_bot ON ws_pending_approvals (org_id, bot_id);
 
 CREATE TABLE IF NOT EXISTS ws_memories (
   id TEXT PRIMARY KEY,
@@ -157,7 +168,6 @@ CREATE TABLE IF NOT EXISTS ws_memories (
   channel_id TEXT,
   bot_id TEXT NOT NULL,
   content TEXT NOT NULL,
-  embedding vector(1536),
   provenance_run_id TEXT,
   provenance_source TEXT,
   status TEXT NOT NULL DEFAULT 'pending_review',
@@ -165,6 +175,14 @@ CREATE TABLE IF NOT EXISTS ws_memories (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector') THEN
+    ALTER TABLE ws_memories ADD COLUMN IF NOT EXISTS embedding vector(1536);
+  ELSE
+    ALTER TABLE ws_memories ADD COLUMN IF NOT EXISTS embedding JSONB;
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_ws_memories_org_scope ON ws_memories (org_id, scope, status);
 CREATE INDEX IF NOT EXISTS idx_ws_memories_bot ON ws_memories (org_id, bot_id);
 
@@ -204,6 +222,7 @@ CREATE TABLE IF NOT EXISTS ws_audit_events (
 CREATE INDEX IF NOT EXISTS idx_ws_audit_org_seq ON ws_audit_events (org_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_audit_org_actor ON ws_audit_events (org_id, actor_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_audit_org_bot ON ws_audit_events (org_id, bot_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_audit_org_channel ON ws_audit_events (org_id, channel_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_audit_org_decision ON ws_audit_events (org_id, decision, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_audit_org_created ON ws_audit_events (org_id, created_at DESC);
 
@@ -288,7 +307,7 @@ CREATE TABLE IF NOT EXISTS ws_kv_state (
 );
 
 CREATE TABLE IF NOT EXISTS ws_work_items (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  id TEXT PRIMARY KEY,
   org_id TEXT NOT NULL,
   kind TEXT NOT NULL,
   payload JSONB NOT NULL,
@@ -499,12 +518,28 @@ export interface ClaimedWorkItem {
 /**
  * Atomic PostgreSQL `FOR UPDATE SKIP LOCKED` work-item claimer for multi-replica routines & handoffs.
  */
-export async function claimNextWorkItem(pg: PgSqlClient, leaseSeconds = 120): Promise<ClaimedWorkItem | null> {
+export async function claimNextWorkItem(
+  pg: PgSqlClient,
+  leaseSeconds = 120,
+  filter?: { orgId?: string; kind?: string },
+): Promise<ClaimedWorkItem | null> {
+  const params: unknown[] = [String(leaseSeconds)];
+  const extraClauses: string[] = [];
+  if (filter?.orgId) {
+    params.push(filter.orgId);
+    extraClauses.push(`org_id = $${params.length}`);
+  }
+  if (filter?.kind) {
+    params.push(filter.kind);
+    extraClauses.push(`kind = $${params.length}`);
+  }
+  const extraWhere = extraClauses.length > 0 ? `AND ${extraClauses.join(' AND ')}` : '';
   const { rows } = await pg.query<ClaimedWorkItem>(
     `WITH next_item AS (
        SELECT id FROM ws_work_items
-       WHERE (status = 'queued' AND available_at <= NOW())
-          OR (status = 'running' AND leased_until < NOW() AND attempts < max_attempts)
+       WHERE ((status = 'queued' AND available_at <= NOW())
+          OR (status = 'running' AND leased_until < NOW() AND attempts < max_attempts))
+         ${extraWhere}
        ORDER BY available_at ASC
        FOR UPDATE SKIP LOCKED
        LIMIT 1
@@ -516,7 +551,7 @@ export async function claimNextWorkItem(pg: PgSqlClient, leaseSeconds = 120): Pr
      FROM next_item
      WHERE w.id = next_item.id
      RETURNING w.id, w.org_id, w.kind, w.payload, w.attempts`,
-    [String(leaseSeconds)],
+    params,
   );
   return rows[0] ?? null;
 }
@@ -729,31 +764,7 @@ CREATE TABLE IF NOT EXISTS ws_state_snapshots (
   snapshot_json JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
--- @grantbound/core durable tables for multi-replica policy/receipt/confirmation synchronization
-CREATE TABLE IF NOT EXISTS gb_grants (
-  id TEXT PRIMARY KEY,
-  org_id TEXT NOT NULL DEFAULT 'default',
-  payload_json JSONB NOT NULL,
-  revoked_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS gb_receipts (
-  id TEXT PRIMARY KEY,
-  org_id TEXT NOT NULL DEFAULT 'default',
-  capability TEXT NOT NULL,
-  payload_json JSONB NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS gb_confirmations (
-  id TEXT PRIMARY KEY,
-  org_id TEXT NOT NULL DEFAULT 'default',
-  payload_json JSONB NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+-- Note: @grantbound/core owns its own gb_grants / gb_receipts / gb_confirmations schema (GRANTBOUND_POSTGRES_SCHEMA).
 `;
 
 export interface WorkforcePostgresMigration {
@@ -838,6 +849,22 @@ CREATE INDEX IF NOT EXISTS idx_ws_skills_org_status ON ws_skills (org_id, status
 CREATE INDEX IF NOT EXISTS idx_ws_browser_logins_org_host ON ws_browser_logins (org_id, hostname);
 `,
   },
+  {
+    version: 8,
+    name: '008_work_items_text_id_and_approval_provenance',
+    sql: /* sql */ `
+ALTER TABLE ws_work_items ALTER COLUMN id DROP DEFAULT;
+ALTER TABLE ws_work_items ALTER COLUMN id TYPE TEXT USING id::text;
+ALTER TABLE ws_pending_approvals ADD COLUMN IF NOT EXISTS initiator_kind TEXT NOT NULL DEFAULT 'person';
+ALTER TABLE ws_pending_approvals ADD COLUMN IF NOT EXISTS credential_kind TEXT NOT NULL DEFAULT 'local_session';
+CREATE INDEX IF NOT EXISTS idx_ws_bots_org_owner ON ws_bots (org_id, owner_user_id);
+CREATE INDEX IF NOT EXISTS idx_ws_messages_org ON ws_messages (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_approvals_channel ON ws_pending_approvals (org_id, channel_id);
+CREATE INDEX IF NOT EXISTS idx_ws_approvals_bot ON ws_pending_approvals (org_id, bot_id);
+CREATE INDEX IF NOT EXISTS idx_ws_audit_org_channel ON ws_audit_events (org_id, channel_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_artifact_comments_art ON ws_artifact_comments (artifact_id, created_at ASC);
+`,
+  },
 ];
 
 export const WORKFORCE_POSTGRES_SCHEMA_VERSION =
@@ -851,18 +878,21 @@ export interface PgPoolLike {
 /**
  * Production PostgreSQL 16 + pgvector Workforce Store adapter.
  * Connects via `pg.Pool` when `DATABASE_URL` is configured, applies both core and extended
- * schemas (including `@grantbound/core` tables), supports durable AG-UI `ws_run_events` replay,
+ * schemas, supports durable AG-UI `ws_run_events` replay,
  * KV/push subscriptions, multi-replica state snapshots, `FOR UPDATE SKIP LOCKED` routine claims,
  * and `LISTEN/NOTIFY` realtime fan-out. ALWAYS fails closed (`POSTGRES_CONNECTION_FAILED`).
  */
 export class PostgresWorkforceStore {
   private readonly pool: PgPoolLike;
   private readonly databaseUrl?: string;
+  private readonly ssl?: boolean | Record<string, unknown>;
   private notifyClient?: { end: () => Promise<void> };
+  private closed = false;
 
-  constructor(pool: PgPoolLike, databaseUrl?: string) {
+  constructor(pool: PgPoolLike, databaseUrl?: string, ssl?: boolean | Record<string, unknown>) {
     this.pool = pool;
     this.databaseUrl = databaseUrl;
+    this.ssl = ssl;
   }
 
   static async connect(
@@ -884,7 +914,11 @@ export class PostgresWorkforceStore {
         connectionTimeoutMillis: options?.connectionTimeoutMillis ?? 5000,
         ...(options?.ssl !== undefined ? { ssl: options.ssl } : {}),
       });
-      const store = new PostgresWorkforceStore(pool, databaseUrl);
+      // Prevent unhandled 'error' event crash on idle client drop or PostgreSQL primary failover
+      pool.on?.('error', () => {
+        // Pool automatically evicts failed idle clients and opens fresh connections on next query
+      });
+      const store = new PostgresWorkforceStore(pool, databaseUrl, options?.ssl);
       await store.healthCheck();
       return store;
     } catch (err) {
@@ -989,11 +1023,15 @@ export class PostgresWorkforceStore {
     );
   }
 
-  async claimNextRoutineWorkItem(_workerId?: string, leaseSeconds = 120): Promise<ClaimedWorkItem | null> {
+  async claimNextRoutineWorkItem(
+    _workerId?: string,
+    leaseSeconds = 120,
+    filter?: { orgId?: string; kind?: string },
+  ): Promise<ClaimedWorkItem | null> {
     const client: PgSqlClient = {
       query: <T = Record<string, unknown>>(text: string, values?: unknown[]) => this.pool.query<T>(text, values),
     };
-    return claimNextWorkItem(client, leaseSeconds);
+    return claimNextWorkItem(client, leaseSeconds, filter);
   }
 
   async completeRoutineWorkItem(workItemId: string, status: 'done' | 'failed'): Promise<void> {
@@ -1059,7 +1097,8 @@ export class PostgresWorkforceStore {
   }
 
   /**
-   * Creates a live cross-replica `PostgresNotifyRealtimeBus` backed by a dedicated `pg.Client` listening on `LISTEN`.
+   * Creates a live cross-replica `PostgresNotifyRealtimeBus` backed by a dedicated `pg.Client` listening on `LISTEN`,
+   * with SSL forwarding, error-event handling, persistent listener rebinding, and exponential-backoff reconnect.
    */
   async createNotifyRealtimeBus(): Promise<PostgresNotifyRealtimeBus | undefined> {
     if (!this.databaseUrl) return undefined;
@@ -1067,18 +1106,82 @@ export class PostgresWorkforceStore {
       const pgMod = await import('pg');
       const ClientCtor = pgMod.Client ?? pgMod.default?.Client;
       if (!ClientCtor) return undefined;
-      const subscriber = new ClientCtor({ connectionString: this.databaseUrl });
-      await subscriber.connect();
+
+      const connectSubscriber = async () => {
+        const client = new ClientCtor({
+          connectionString: this.databaseUrl,
+          ...(this.ssl !== undefined ? { ssl: this.ssl } : {}),
+        });
+        client.on('error', () => {
+          // Handled via reconnect listener below; prevents unhandled 'error' event crash
+        });
+        await client.connect();
+        return client;
+      };
+
+      let subscriber = await connectSubscriber();
       this.notifyClient = subscriber;
+      let reconnecting = false;
+      let reconnectAttempt = 0;
+
       const sqlClient: PgSqlClient = {
         query: <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
-          subscriber.query(text, values) as unknown as Promise<{ rows: T[] }>,
+          this.pool.query<T>(text, values),
         on: (event, listener) => {
-          subscriber.on(event, listener);
+          if (event === 'notification') {
+            subscriber.on('notification', listener);
+          }
         },
       };
       const bus = new PostgresNotifyRealtimeBus(sqlClient);
-      await bus.startListening();
+      const onNotify = (msg: { channel: string; payload?: string }) => {
+        if (msg.channel === PG_NOTIFY_CHANNEL && msg.payload) {
+          bus.handleRemoteNotification(msg.payload);
+        }
+      };
+
+      const scheduleReconnect = () => {
+        if (this.closed || reconnecting) return;
+        reconnecting = true;
+        const delayMs = Math.min(30_000, 1_000 * Math.pow(2, Math.min(reconnectAttempt, 5)));
+        reconnectAttempt += 1;
+        const timer = setTimeout(() => {
+          if (this.closed) {
+            reconnecting = false;
+            return;
+          }
+          void (async () => {
+            try {
+              const next = await connectSubscriber();
+              if (this.closed) {
+                await next.end().catch(() => {});
+                reconnecting = false;
+                return;
+              }
+              this.notifyClient = next;
+              subscriber = next;
+              reconnectAttempt = 0;
+              bindLifecycle(next);
+              await next.query(`LISTEN ${PG_NOTIFY_CHANNEL}`);
+              reconnecting = false;
+            } catch {
+              // Retry with exponential backoff until PostgreSQL recovers or store closes
+              reconnecting = false;
+              scheduleReconnect();
+            }
+          })();
+        }, delayMs);
+        timer.unref();
+      };
+
+      const bindLifecycle = (client: typeof subscriber) => {
+        client.on('notification', onNotify);
+        client.on('error', scheduleReconnect);
+        client.on('end', scheduleReconnect);
+      };
+
+      bindLifecycle(subscriber);
+      await subscriber.query(`LISTEN ${PG_NOTIFY_CHANNEL}`);
       return bus;
     } catch {
       return undefined;
@@ -1139,6 +1242,7 @@ export class PostgresWorkforceStore {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     if (this.notifyClient) {
       await this.notifyClient.end().catch(() => {});
       this.notifyClient = undefined;

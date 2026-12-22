@@ -164,6 +164,7 @@ export interface ModelTurnResponse {
   };
   dlpRedactions: number;
   streamed?: boolean;
+  stopReason?: string;
 }
 
 export async function detectLocalProviders(): Promise<LocalProviderDetection> {
@@ -292,19 +293,20 @@ export class ModelRouter {
 
     if (preferredEndpointId) {
       const preferred = this.endpoints.get(preferredEndpointId);
-      if (preferred) {
-        if (!isSovereignOk(preferred)) {
-          throw new Error(
-            `DATA_CLASSIFICATION_BLOCKED: Endpoint "${preferred.id}" is not sovereign/VPC-only and cannot process "restricted" data.`,
-          );
-        }
-        if (!isZdrOk(preferred)) {
-          throw new Error(
-            `ZDR_POLICY_BLOCKED: Endpoint "${preferred.id}" does not guarantee zero data retention (zeroDataRetention or sovereignVpcOnly required).`,
-          );
-        }
-        return preferred;
+      if (!preferred) {
+        throw new Error(`MODEL_ENDPOINT_NOT_FOUND: Preferred endpoint "${preferredEndpointId}" is not configured.`);
       }
+      if (!isSovereignOk(preferred)) {
+        throw new Error(
+          `DATA_CLASSIFICATION_BLOCKED: Endpoint "${preferred.id}" is not sovereign/VPC-only and cannot process "restricted" data.`,
+        );
+      }
+      if (!isZdrOk(preferred)) {
+        throw new Error(
+          `ZDR_POLICY_BLOCKED: Endpoint "${preferred.id}" does not guarantee zero data retention (zeroDataRetention or sovereignVpcOnly required).`,
+        );
+      }
+      return preferred;
     }
 
     const all = [...this.endpoints.values()];
@@ -428,7 +430,14 @@ export class ModelRouter {
     onTextDelta?: (delta: string) => void,
     maxTokens?: number,
     reasoningEffort?: string,
-  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
+  ): Promise<{
+    text: string;
+    toolCalls: RouterToolCall[];
+    inputTokens: number;
+    outputTokens: number;
+    streamed?: boolean;
+    stopReason?: string;
+  }> {
     if (endpoint.provider === 'local-sim') {
       return this.runLocalSim(messages, tools);
     }
@@ -439,15 +448,15 @@ export class ModelRouter {
       return this.callAnthropic(endpoint, messages, tools, combinedSignal, onTextDelta, maxTokens);
     }
     if (endpoint.provider === 'gemini') {
-      return callGeminiGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta);
+      return callGeminiGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta, { maxTokens });
     }
     if (endpoint.provider === 'bedrock') {
-      return callBedrockConverse(endpoint, messages, tools, combinedSignal, onTextDelta);
+      return callBedrockConverse(endpoint, messages, tools, combinedSignal, { onTextDelta, maxTokens });
     }
     if (endpoint.provider === 'vertex') {
-      return callVertexGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta);
+      return callVertexGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta, { maxTokens });
     }
-    return this.callOpenAiCompat(endpoint, messages, tools, combinedSignal, onTextDelta, reasoningEffort);
+    return this.callOpenAiCompat(endpoint, messages, tools, combinedSignal, onTextDelta, reasoningEffort, maxTokens);
   }
 
   async complete(req: ModelTurnRequest): Promise<ModelTurnResponse> {
@@ -490,9 +499,19 @@ export class ModelRouter {
 
     const timeoutMs = req.timeoutMs ?? 60_000;
     let chosenEndpoint = candidates[0]!;
-    let result: { text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean } | undefined;
+    let result:
+      | {
+          text: string;
+          toolCalls: RouterToolCall[];
+          inputTokens: number;
+          outputTokens: number;
+          streamed?: boolean;
+          stopReason?: string;
+        }
+      | undefined;
     let lastError: unknown;
     let emittedAnyDelta = false;
+    let nonRetryableFailClosed = false;
     const trackedOnTextDelta = req.onTextDelta
       ? (delta: string) => {
           if (delta.length > 0) emittedAnyDelta = true;
@@ -501,7 +520,7 @@ export class ModelRouter {
       : undefined;
 
     for (const endpoint of candidates) {
-      if (emittedAnyDelta) break;
+      if (emittedAnyDelta || nonRetryableFailClosed) break;
       chosenEndpoint = endpoint;
       const maxAttempts = endpoint.provider === 'local-sim' ? 1 : 3;
       let endpointSucceeded = false;
@@ -525,26 +544,39 @@ export class ModelRouter {
           break;
         } catch (err) {
           lastError = err;
-          // Never retry or failover once any streamed text delta was already delivered to the caller
-          if (emittedAnyDelta || req.signal?.aborted || !isRetryableModelError(err) || attempt === maxAttempts) {
+          // Never retry or failover once any streamed text delta was already delivered or on non-retryable client/policy/SSRF errors
+          const retryable = isRetryableModelError(err);
+          if (!retryable) {
+            nonRetryableFailClosed = true;
+            break;
+          }
+          if (emittedAnyDelta || req.signal?.aborted || attempt === maxAttempts) {
             break;
           }
           const backoffMs = Math.min(2000, 250 * 2 ** (attempt - 1));
           await sleepWithAbort(backoffMs, req.signal);
         }
       }
-      if (endpointSucceeded || emittedAnyDelta) break;
+      if (endpointSucceeded || emittedAnyDelta || nonRetryableFailClosed) break;
     }
 
     if (!result) {
       throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'MODEL_CALL_FAILED'));
     }
 
-    const estimatedUsd =
-      (result.inputTokens / 1000) * (chosenEndpoint.costPer1kInputUsd ?? 0) +
-      (result.outputTokens / 1000) * (chosenEndpoint.costPer1kOutputUsd ?? 0);
+    const toolOutputChars = result.toolCalls.reduce(
+      (sum, tc) => sum + tc.name.length + JSON.stringify(tc.arguments ?? {}).length,
+      0,
+    );
+    const inputTokens = result.inputTokens > 0 ? result.inputTokens : estimateTokens(sanitizedMessages);
+    const outputTokens =
+      result.outputTokens > 0 ? result.outputTokens : Math.max(1, Math.ceil((result.text.length + toolOutputChars) / 4));
 
-    this.circuitBreaker.recordUsage(req.scopeKey, result.inputTokens, result.outputTokens, estimatedUsd);
+    const estimatedUsd =
+      (inputTokens / 1000) * (chosenEndpoint.costPer1kInputUsd ?? 0) +
+      (outputTokens / 1000) * (chosenEndpoint.costPer1kOutputUsd ?? 0);
+
+    this.circuitBreaker.recordUsage(req.scopeKey, inputTokens, outputTokens, estimatedUsd);
 
     return {
       endpointId: chosenEndpoint.id,
@@ -552,12 +584,13 @@ export class ModelRouter {
       text: result.text,
       toolCalls: result.toolCalls,
       usage: {
-        inputTokens: result.inputTokens,
-        outputTokens: result.outputTokens,
+        inputTokens,
+        outputTokens,
         estimatedUsd: Number(estimatedUsd.toFixed(6)),
       },
       dlpRedactions,
       streamed: result.streamed,
+      stopReason: result.stopReason,
     };
   }
 
@@ -568,9 +601,23 @@ export class ModelRouter {
     signal?: AbortSignal,
     onTextDelta?: (delta: string) => void,
     reasoningEffort?: string,
-  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
+    maxTokens?: number,
+  ): Promise<{
+    text: string;
+    toolCalls: RouterToolCall[];
+    inputTokens: number;
+    outputTokens: number;
+    streamed?: boolean;
+    stopReason?: string;
+  }> {
     let base = (endpoint.baseUrl ?? (endpoint.provider === 'ollama' ? 'http://127.0.0.1:11434/v1' : 'https://api.openai.com/v1')).replace(/\/$/, '');
-    const isAzureFoundry = base.includes('.openai.azure.com') || base.includes('.services.ai.azure.com');
+    let isAzureFoundry = false;
+    try {
+      const host = new URL(base).hostname.toLowerCase();
+      isAzureFoundry = host.endsWith('.openai.azure.com') || host.endsWith('.services.ai.azure.com');
+    } catch {
+      isAzureFoundry = false;
+    }
     if (endpoint.provider === 'ollama' && !base.endsWith('/v1')) {
       base = `${base}/v1`;
     }
@@ -579,14 +626,15 @@ export class ModelRouter {
       : isAzureFoundry && base.includes('/openai/deployments/')
         ? `${base}/chat/completions${base.includes('api-version=') ? '' : '?api-version=2024-10-21'}`
         : `${base}/chat/completions`;
-    const allowHttpLoopback =
+    const isLocalOrVpcProvider =
       endpoint.provider === 'ollama' ||
       endpoint.provider === 'mlx' ||
       endpoint.provider === 'vllm' ||
       (endpoint.provider === 'openai-compat' && Boolean(endpoint.sovereignVpcOnly));
     await assertSafeOutboundUrl(targetUrl, {
-      allowHttpLoopback,
+      allowHttpLoopback: isLocalOrVpcProvider,
       allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+      allowHttpPrivateVpc: isLocalOrVpcProvider && Boolean(endpoint.sovereignVpcOnly),
     });
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -627,9 +675,16 @@ export class ModelRouter {
       normalizedEffort && !['default', 'auto', 'automatic', 'none', 'off'].includes(normalizedEffort)
         ? normalizedEffort
         : undefined;
+    const resolvedMaxTokens =
+      typeof maxTokens === 'number' && Number.isInteger(maxTokens) && maxTokens > 0
+        ? maxTokens
+        : typeof endpoint.maxTokens === 'number' && Number.isInteger(endpoint.maxTokens) && endpoint.maxTokens > 0
+          ? endpoint.maxTokens
+          : undefined;
     const body: Record<string, unknown> = {
       model: endpoint.model,
       messages: serializedMessages,
+      ...(resolvedMaxTokens ? { max_tokens: resolvedMaxTokens } : {}),
       ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
       ...(wireEffort && endpoint.provider === 'openai-compat' ? { reasoning_effort: wireEffort } : {}),
     };
@@ -659,7 +714,10 @@ export class ModelRouter {
       let fullText = '';
       let promptTokens = 0;
       let completionTokens = 0;
-      const toolCallMap = new Map<number, { id: string; name: string; argumentsJson: string }>();
+      let finishReason: string | undefined;
+      const toolCallsOrdered: Array<{ id: string; name: string; argumentsJson: string }> = [];
+      const indexToSlot = new Map<number, number>();
+      let lastToolSlot = -1;
 
       const processLine = (rawLine: string) => {
         const line = rawLine.trim();
@@ -669,6 +727,7 @@ export class ModelRouter {
         try {
           const chunk = JSON.parse(payload) as {
             choices?: Array<{
+              finish_reason?: string | null;
               delta?: {
                 content?: string | null;
                 tool_calls?: Array<{
@@ -680,19 +739,45 @@ export class ModelRouter {
             }>;
             usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
           };
-          const deltaObj = chunk.choices?.[0]?.delta;
+          const choice0 = chunk.choices?.[0];
+          if (choice0?.finish_reason) finishReason = choice0.finish_reason;
+          const deltaObj = choice0?.delta;
           if (deltaObj?.content) {
             fullText += deltaObj.content;
             onTextDelta?.(deltaObj.content);
           }
           if (Array.isArray(deltaObj?.tool_calls)) {
             for (const tcDelta of deltaObj.tool_calls) {
-              const idx = typeof tcDelta.index === 'number' ? tcDelta.index : toolCallMap.size;
-              const entry = toolCallMap.get(idx) ?? { id: '', name: '', argumentsJson: '' };
-              if (tcDelta.id) entry.id = entry.id || tcDelta.id;
+              let slot: number;
+              if (typeof tcDelta.index === 'number') {
+                const existingSlot = indexToSlot.get(tcDelta.index);
+                if (
+                  existingSlot !== undefined &&
+                  tcDelta.id &&
+                  toolCallsOrdered[existingSlot]?.id &&
+                  toolCallsOrdered[existingSlot]!.id !== tcDelta.id
+                ) {
+                  slot = toolCallsOrdered.length;
+                  toolCallsOrdered.push({ id: tcDelta.id, name: '', argumentsJson: '' });
+                  indexToSlot.set(tcDelta.index, slot);
+                } else if (existingSlot !== undefined) {
+                  slot = existingSlot;
+                } else {
+                  slot = toolCallsOrdered.length;
+                  toolCallsOrdered.push({ id: tcDelta.id ?? '', name: '', argumentsJson: '' });
+                  indexToSlot.set(tcDelta.index, slot);
+                }
+              } else if (tcDelta.id || lastToolSlot < 0) {
+                slot = toolCallsOrdered.length;
+                toolCallsOrdered.push({ id: tcDelta.id ?? '', name: '', argumentsJson: '' });
+              } else {
+                slot = lastToolSlot;
+              }
+              lastToolSlot = slot;
+              const entry = toolCallsOrdered[slot]!;
+              if (tcDelta.id && !entry.id) entry.id = tcDelta.id;
               if (tcDelta.function?.name) entry.name += tcDelta.function.name;
               if (tcDelta.function?.arguments) entry.argumentsJson += tcDelta.function.arguments;
-              toolCallMap.set(idx, entry);
             }
           }
           if (chunk.usage && typeof chunk.usage === 'object') {
@@ -718,15 +803,14 @@ export class ModelRouter {
       }
       if (buffer.trim()) processLine(buffer);
 
-      const toolCalls: RouterToolCall[] = [...toolCallMap.entries()]
-        .sort(([a], [b]) => a - b)
-        .filter(([, entry]) => Boolean(entry.name))
-        .map(([idx, entry]) => ({
+      const toolCalls: RouterToolCall[] = toolCallsOrdered
+        .filter((entry) => Boolean(entry.name))
+        .map((entry, idx) => ({
           id: entry.id || `tc_${Date.now()}_${idx}`,
           name: entry.name,
           arguments: safeJsonParse(entry.argumentsJson),
         }));
-      const toolJsonChars = [...toolCallMap.values()].reduce((acc, e) => acc + e.name.length + e.argumentsJson.length, 0);
+      const toolJsonChars = toolCallsOrdered.reduce((acc, e) => acc + e.name.length + e.argumentsJson.length, 0);
 
       return {
         text: fullText,
@@ -734,11 +818,13 @@ export class ModelRouter {
         inputTokens: promptTokens || estimateTokens(messages),
         outputTokens: completionTokens || Math.ceil((fullText.length + toolJsonChars) / 4),
         streamed: true,
+        stopReason: finishReason,
       };
     }
 
     const json = (await res.json()) as {
       choices?: Array<{
+        finish_reason?: string | null;
         message?: {
           content?: string | null;
           tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
@@ -746,7 +832,8 @@ export class ModelRouter {
       }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
-    const msg = json.choices?.[0]?.message;
+    const choice0 = json.choices?.[0];
+    const msg = choice0?.message;
     const toolCalls: RouterToolCall[] = (msg?.tool_calls ?? []).map((tc) => ({
       id: tc.id,
       name: tc.function.name,
@@ -760,6 +847,7 @@ export class ModelRouter {
       inputTokens: json.usage?.prompt_tokens ?? estimateTokens(messages),
       outputTokens: json.usage?.completion_tokens ?? Math.ceil(fullText.length / 4),
       streamed: false,
+      stopReason: choice0?.finish_reason ?? undefined,
     };
   }
 
@@ -770,7 +858,14 @@ export class ModelRouter {
     signal?: AbortSignal,
     onTextDelta?: (delta: string) => void,
     maxTokens?: number,
-  ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
+  ): Promise<{
+    text: string;
+    toolCalls: RouterToolCall[];
+    inputTokens: number;
+    outputTokens: number;
+    streamed?: boolean;
+    stopReason?: string;
+  }> {
     const base = (endpoint.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
     const targetUrl = `${base}/v1/messages`;
     await assertSafeOutboundUrl(targetUrl, {
@@ -784,6 +879,25 @@ export class ModelRouter {
       .join('\n\n');
 
     const anthropicMessages: Array<Record<string, unknown>> = [];
+    const appendUserBlock = (block: Record<string, unknown>, rawText?: string) => {
+      const prev = anthropicMessages[anthropicMessages.length - 1];
+      if (prev && prev.role === 'user') {
+        if (Array.isArray(prev.content)) {
+          (prev.content as Array<Record<string, unknown>>).push(block);
+        } else if (typeof prev.content === 'string') {
+          if (rawText !== undefined) {
+            prev.content = prev.content ? `${prev.content}\n\n${rawText}` : rawText;
+          } else {
+            prev.content = [{ type: 'text', text: prev.content }, block];
+          }
+        }
+        return;
+      }
+      anthropicMessages.push({
+        role: 'user',
+        content: rawText !== undefined ? rawText : [block],
+      });
+    };
     for (const m of messages) {
       if (m.role === 'system') continue;
       if (m.role === 'assistant') {
@@ -798,20 +912,14 @@ export class ModelRouter {
         continue;
       }
       if (m.role === 'tool') {
-        const resultBlock = {
+        appendUserBlock({
           type: 'tool_result',
           tool_use_id: m.toolCallId ?? `tc_${Date.now()}`,
           content: m.content,
-        };
-        const prev = anthropicMessages[anthropicMessages.length - 1];
-        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
-          (prev.content as Array<Record<string, unknown>>).push(resultBlock);
-        } else {
-          anthropicMessages.push({ role: 'user', content: [resultBlock] });
-        }
+        });
         continue;
       }
-      anthropicMessages.push({ role: 'user', content: m.content });
+      appendUserBlock({ type: 'text', text: m.content }, m.content);
     }
 
     const wantStream = Boolean(onTextDelta);
@@ -859,6 +967,7 @@ export class ModelRouter {
       let fullText = '';
       let inputTokens = 0;
       let outputTokens = 0;
+      let stopReason: string | undefined;
       const toolBlocks = new Map<
         number,
         { id: string; name: string; partialJson: string; initialInput?: Record<string, unknown> }
@@ -880,8 +989,8 @@ export class ModelRouter {
               text?: string;
               input?: Record<string, unknown>;
             };
-            delta?: { type?: string; text?: string; partial_json?: string };
-            message?: { usage?: { input_tokens?: number } };
+            delta?: { type?: string; text?: string; partial_json?: string; stop_reason?: string };
+            message?: { usage?: { input_tokens?: number }; stop_reason?: string };
             usage?: { output_tokens?: number };
           };
           if (ev.type === 'content_block_start') {
@@ -910,6 +1019,10 @@ export class ModelRouter {
               }
             }
           }
+          if (ev.type === 'message_delta' && ev.delta?.stop_reason) {
+            stopReason = ev.delta.stop_reason;
+          }
+          if (ev.message?.stop_reason) stopReason = ev.message.stop_reason;
           if (ev.message?.usage?.input_tokens) inputTokens = ev.message.usage.input_tokens;
           if (ev.usage?.output_tokens) outputTokens = ev.usage.output_tokens;
         } catch {
@@ -944,10 +1057,12 @@ export class ModelRouter {
         inputTokens: inputTokens || estimateTokens(messages),
         outputTokens: outputTokens || Math.ceil((fullText.length + toolJsonChars) / 4),
         streamed: true,
+        stopReason,
       };
     }
 
     const json = (await res.json()) as {
+      stop_reason?: string;
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
       usage?: { input_tokens?: number; output_tokens?: number };
     };
@@ -967,10 +1082,19 @@ export class ModelRouter {
       inputTokens: json.usage?.input_tokens ?? estimateTokens(messages),
       outputTokens: json.usage?.output_tokens ?? Math.ceil(fullText.length / 4),
       streamed: false,
+      stopReason: json.stop_reason,
     };
   }
 
   private runLocalSim(
+    messages: RouterMessage[],
+    tools: RouterToolSpec[],
+  ): { text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; stopReason: string } {
+    const res = this.runLocalSimCore(messages, tools);
+    return { ...res, stopReason: res.toolCalls.length > 0 ? 'tool_use' : 'end_turn' };
+  }
+
+  private runLocalSimCore(
     messages: RouterMessage[],
     tools: RouterToolSpec[],
   ): { text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number } {

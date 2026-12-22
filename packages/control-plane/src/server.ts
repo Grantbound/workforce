@@ -3,8 +3,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { existsSync, realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
-import { gzipSync } from 'node:zlib';
-import { discoverCustomMcpTools } from '@grantbound/workforce-connectors';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
+
+const gzipAsync = promisify(gzip);
+import { assertSafeMcpUrl, discoverCustomMcpTools } from '@grantbound/workforce-connectors';
 import {
   buildScimError,
   buildScimGroupResource,
@@ -115,7 +118,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
     const ext = extname(realPath);
     const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
     const etag = `"${createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`;
-    const gz = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : undefined;
+    const gz = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? await gzipAsync(raw, { level: 6 }) : undefined;
     const entry: CachedStaticAsset = { raw, gz, etag, mime, mtimeMs: st.mtimeMs };
     if (staticCache.size >= 200) {
       const oldest = staticCache.keys().next().value;
@@ -125,7 +128,41 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
     return entry;
   };
   const pushSubscriptions = new Map<string, Record<string, unknown>>();
+  for (const persistedSub of engine.store.listPushSubscriptions(engine.orgId).slice(0, MAX_PUSH_SUBSCRIPTIONS)) {
+    pushSubscriptions.set(`${persistedSub.userId}:${persistedSub.endpoint}`, {
+      userId: persistedSub.userId,
+      endpoint: persistedSub.endpoint,
+      keys: { p256dh: persistedSub.p256dh, auth: persistedSub.auth },
+    });
+  }
+  const userHasPushSubscription = (userId: string): boolean => {
+    const prefix = `${userId}:`;
+    for (const key of pushSubscriptions.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  };
+  const countUserPushSubscriptions = (userId: string): number => {
+    const prefix = `${userId}:`;
+    let count = 0;
+    for (const key of pushSubscriptions.keys()) {
+      if (key.startsWith(prefix)) count += 1;
+    }
+    return count;
+  };
+  const activeSseCleanups = new Set<() => void>();
+  const closeSseClients = (): void => {
+    for (const closeFn of [...activeSseCleanups]) {
+      try {
+        closeFn();
+      } catch {
+        // ignore cleanup errors on shutdown
+      }
+    }
+    activeSseCleanups.clear();
+  };
   const loginFailures = new Map<string, { count: number; resetAt: number }>();
+  const webhookRateBuckets = new Map<string, { count: number; resetAt: number }>();
   let httpRequestsTotal = 0;
   let httpErrorsTotal = 0;
 
@@ -164,9 +201,18 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
   function getClientIp(req: IncomingMessage): string {
     if (isTrustedProxy()) {
       const xff = req.headers['x-forwarded-for'];
-      const raw = Array.isArray(xff) ? xff[0] : xff;
-      const first = raw?.split(',')[0]?.trim();
-      if (first) return first;
+      const raw = Array.isArray(xff) ? xff.join(',') : xff;
+      const parts = (raw ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      // Rightmost hop appended by the trusted edge proxy cannot be spoofed by client-supplied XFF prefixes.
+      const trustedHops = Math.max(1, Number(process.env.GRANTBOUND_TRUSTED_PROXY_HOPS ?? 1) || 1);
+      if (parts.length > 0) {
+        const idx = Math.max(0, parts.length - trustedHops);
+        const hopIp = parts[idx];
+        if (hopIp) return hopIp;
+      }
     }
     return req.socket.remoteAddress ?? 'unknown';
   }
@@ -181,23 +227,27 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
     if (hostHeader) {
       const expectedProto = isHttps ? 'https' : 'http';
       if (normalized === `${expectedProto}://${hostHeader}`) return true;
-      // Also allow loopback alias between localhost and 127.0.0.1 on the same port
-      const portMatch = hostHeader.match(/:(\d+)$/);
-      const portSuffix = portMatch ? `:${portMatch[1]}` : '';
-      if (hostHeader.startsWith('127.0.0.1') && normalized === `${expectedProto}://localhost${portSuffix}`) return true;
-      if (hostHeader.startsWith('localhost') && normalized === `${expectedProto}://127.0.0.1${portSuffix}`) return true;
+      // Also allow loopback alias between exact localhost and 127.0.0.1 on the same port (reject localhost.evil.com)
+      try {
+        const parsedHost = new URL(`${expectedProto}://${hostHeader}`);
+        const portSuffix = parsedHost.port ? `:${parsedHost.port}` : '';
+        if (parsedHost.hostname === '127.0.0.1' && normalized === `${expectedProto}://localhost${portSuffix}`) return true;
+        if (parsedHost.hostname === 'localhost' && normalized === `${expectedProto}://127.0.0.1${portSuffix}`) return true;
+      } catch {
+        // Malformed Host header — fail closed
+      }
     }
     return false;
   }
 
-  function checkRateLimit(key: string, now = Date.now()): boolean {
+  function checkRateLimit(key: string, maxFailures = LOGIN_MAX_FAILURES, now = Date.now()): boolean {
     const bucket = loginFailures.get(key);
     if (!bucket) return true;
     if (bucket.resetAt <= now) {
       loginFailures.delete(key);
       return true;
     }
-    return bucket.count < LOGIN_MAX_FAILURES;
+    return bucket.count < maxFailures;
   }
 
   function recordLoginFailure(key: string, now = Date.now()): void {
@@ -215,6 +265,21 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
   function clearLoginFailures(key: string): void {
     loginFailures.delete(key);
+  }
+
+  function checkWebhookRateLimit(key: string, maxPerMin = 60, now = Date.now()): boolean {
+    const existing = webhookRateBuckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      if (webhookRateBuckets.size >= MAX_RATE_BUCKETS) {
+        const oldest = webhookRateBuckets.keys().next().value;
+        if (oldest !== undefined) webhookRateBuckets.delete(oldest);
+      }
+      webhookRateBuckets.set(key, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (existing.count >= maxPerMin) return false;
+    existing.count += 1;
+    return true;
   }
 
   // Server-side OIDC PKCE / CSRF state + nonce store (10-minute TTL, bounded to 2,000 in-flight logins)
@@ -250,6 +315,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
@@ -316,13 +382,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
       }
       const envApiToken = process.env.GRANTBOUND_API_TOKEN;
-      if (envApiToken && bearer.length === envApiToken.length) {
-        const match = timingSafeEqual(Buffer.from(bearer, 'utf8'), Buffer.from(envApiToken, 'utf8'));
-        if (match) {
-          const adminUser = engine.store.listUsers(engine.orgId).find((u) => u.active && engine.kernel.isOrgAdmin(u));
-          if (adminUser) {
-            return { user: adminUser, viaCookie: false };
-          }
+      if (envApiToken && safeEqualUtf8(bearer, envApiToken)) {
+        const adminUser = engine.store.listUsers(engine.orgId).find((u) => u.active && engine.kernel.isOrgAdmin(u));
+        if (adminUser) {
+          return { user: adminUser, viaCookie: false };
         }
       }
     }
@@ -330,7 +393,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
     return { viaCookie: false };
   }
 
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     httpRequestsTotal += 1;
     res.on('finish', () => {
       if (res.statusCode >= 500) {
@@ -339,10 +402,17 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
     });
     try {
       const socketEncrypted = Boolean((req.socket as { encrypted?: boolean }).encrypted);
-      const isHttpsReq = isTrustedProxy() ? req.headers['x-forwarded-proto'] === 'https' : socketEncrypted;
+      const rawXfp = req.headers['x-forwarded-proto'];
+      const xfpFirst = (Array.isArray(rawXfp) ? rawXfp[0] : rawXfp)?.split(',')[0]?.trim().toLowerCase();
+      const isHttpsReq = isTrustedProxy() ? xfpFirst === 'https' : socketEncrypted;
       setSecurityHeaders(res, isHttpsReq);
 
-      const url = new URL(req.url ?? '/', `${isHttpsReq ? 'https' : 'http'}://${req.headers.host ?? '127.0.0.1'}`);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', `${isHttpsReq ? 'https' : 'http'}://${req.headers.host ?? '127.0.0.1'}`);
+      } catch {
+        return sendJson(res, 400, { error: 'bad_request', detail: 'Malformed request URL or Host header.' });
+      }
       const publicOrigin = getConfiguredPublicOrigin() ?? url.origin;
       const pathname = url.pathname;
       const method = req.method ?? 'GET';
@@ -350,12 +420,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
       // Strict CORS allowlist (never blindly reflect arbitrary origins or '*')
       if (originHeader) {
-        res.setHeader('Vary', 'Origin');
+        appendVaryHeader(res, 'Origin');
         if (isOriginAllowed(originHeader, req, isHttpsReq)) {
           res.setHeader('Access-Control-Allow-Origin', originHeader);
           res.setHeader('Access-Control-Allow-Credentials', 'true');
           res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key, X-Setup-Token');
+          res.setHeader(
+            'Access-Control-Allow-Headers',
+            'Content-Type, Authorization, Idempotency-Key, X-Setup-Token, X-Grantbound-Setup-Token',
+          );
         } else if (method === 'OPTIONS') {
           return sendJson(res, 403, { error: 'cors_origin_denied', detail: 'Origin is not allowed.' });
         }
@@ -369,34 +442,54 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
       // --- PUBLIC / EXTERNALLY-AUTHENTICATED ROUTES ---
 
-      // 1. Minimal non-sensitive health check
+      // 1. Minimal non-sensitive health check (liveness)
       if ((pathname === '/api/v1/health' || pathname === '/healthz') && method === 'GET') {
         return sendJson(res, 200, { ok: true, status: 'healthy' });
       }
 
-      // 1b. Prometheus metrics endpoint (loopback, GRANTBOUND_METRICS_TOKEN, or authenticated admin/API token)
+      // 1a. Readiness probe (verifies backing storage connectivity before receiving traffic)
+      if ((pathname === '/readyz' || pathname === '/api/v1/readyz') && method === 'GET') {
+        if (engine.pgStore) {
+          try {
+            const pgOk = await engine.pgStore.healthCheck();
+            if (!pgOk) {
+              return sendJson(res, 503, { ok: false, status: 'not_ready', storage: 'postgres' });
+            }
+          } catch {
+            return sendJson(res, 503, { ok: false, status: 'not_ready', storage: 'postgres' });
+          }
+          return sendJson(res, 200, { ok: true, status: 'ready', storage: 'postgres' });
+        }
+        try {
+          engine.store.getSchemaVersion();
+          return sendJson(res, 200, { ok: true, status: 'ready', storage: 'sqlite' });
+        } catch {
+          return sendJson(res, 503, { ok: false, status: 'not_ready', storage: 'sqlite' });
+        }
+      }
+
+      // 1b. Prometheus metrics endpoint (direct loopback without proxy forwarding, GRANTBOUND_METRICS_TOKEN, or authenticated admin)
       if (pathname === '/metrics' && method === 'GET' && process.env.GRANTBOUND_METRICS_ENABLED !== 'false') {
         const remoteAddr = req.socket.remoteAddress ?? '';
-        const isLoopbackClient =
-          remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+        const hasForwardedFor = Boolean(req.headers['x-forwarded-for']);
+        const isDirectLoopbackClient =
+          !isTrustedProxy() &&
+          !hasForwardedFor &&
+          (remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1');
         const metricsToken = process.env.GRANTBOUND_METRICS_TOKEN;
         const bearer = extractBearer(req);
-        const tokenOk = Boolean(
-          metricsToken &&
-            bearer.length === metricsToken.length &&
-            timingSafeEqual(Buffer.from(bearer, 'utf8'), Buffer.from(metricsToken, 'utf8')),
-        );
+        const tokenOk = Boolean(metricsToken && safeEqualUtf8(bearer, metricsToken));
         const metricsSession = resolveSessionFromRequest(req);
         const isAuthorizedAdmin = Boolean(metricsSession.user && engine.kernel.isOrgAdmin(metricsSession.user));
-        if (!isLoopbackClient && !tokenOk && !isAuthorizedAdmin) {
-          return sendJson(res, 401, { error: 'unauthorized', detail: 'Metrics access requires loopback or admin/metrics bearer token.' });
+        if (!isDirectLoopbackClient && !tokenOk && !isAuthorizedAdmin) {
+          return sendJson(res, 401, { error: 'unauthorized', detail: 'Metrics access requires direct loopback or admin/metrics bearer token.' });
         }
         const auditSummary = engine.store.getAuditChainSummary(engine.orgId);
         const body = renderPrometheusMetrics({
           httpRequestsTotal,
           httpErrorsTotal,
           activeRuns: engine.listActiveRuns().length,
-          pendingApprovals: engine.store.listPendingApprovals(engine.orgId).length,
+          pendingApprovals: engine.store.listPendingApprovals(engine.orgId, 'pending').length,
           auditEventsTotal: auditSummary.checked,
           dlpRedactionsTotal: engine.modelRouter.getDlpStats().totalRedactions,
           siemDlqSize: engine.getSiemStats().dlqSize,
@@ -655,9 +748,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       const orgPrefix = `/api/v1/orgs/${engine.orgId}`;
+      const orgPrefixRe = orgPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
       // 3. Signed Slack & Microsoft Teams Bridge Webhooks (strictly signature-authenticated, fail-closed)
-      const slackEventsMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/slack/([^/]+)/events$`));
+      const slackEventsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/slack/([^/]+)/events$`));
       if (slackEventsMatch && method === 'POST') {
         const rawBody = await readRawBody(req);
         const result = await engine.bridges.handleSlackEventsWebhook(
@@ -668,7 +762,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, result.status, result.body);
       }
 
-      const slackInteractMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/slack/([^/]+)/interactions$`));
+      const slackInteractMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/slack/([^/]+)/interactions$`));
       if (slackInteractMatch && method === 'POST') {
         const rawBody = await readRawBody(req);
         const result = await engine.bridges.handleSlackInteractionWebhook(
@@ -679,7 +773,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, result.status, result.body);
       }
 
-      const teamsMsgMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/teams/([^/]+)/messages$`));
+      const teamsMsgMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/teams/([^/]+)/messages$`));
       if (teamsMsgMatch && method === 'POST') {
         const rawBody = await readRawBody(req);
         const result = await engine.bridges.handleTeamsActivityWebhook(
@@ -690,7 +784,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, result.status, result.body);
       }
 
-      const emailInboundMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/email/([^/]+)/inbound$`));
+      const emailInboundMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/email/([^/]+)/inbound$`));
       if (emailInboundMatch && method === 'POST') {
         const rawBody = await readRawBody(req);
         const result = await engine.bridges.handleEmailInbound(
@@ -701,7 +795,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, result.status, result.body);
       }
 
-      const telegramWebhookMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/telegram/([^/]+)/webhook$`));
+      const telegramWebhookMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/telegram/([^/]+)/webhook$`));
       if (telegramWebhookMatch && method === 'POST') {
         const rawBody = await readRawBody(req);
         const result = await engine.bridges.handleTelegramWebhook(
@@ -712,7 +806,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, result.status, result.body);
       }
 
-      const whatsappWebhookMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/whatsapp/([^/]+)/webhook$`));
+      const whatsappWebhookMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/whatsapp/([^/]+)/webhook$`));
       if (whatsappWebhookMatch && (method === 'GET' || method === 'POST')) {
         const rawBody = method === 'POST' ? await readRawBody(req) : '';
         const query: Record<string, string | undefined> = {};
@@ -732,9 +826,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // 3b. Signed Webhook Routine Trigger (HMAC-SHA256 or shared webhook secret, fail-closed, arms Priority-50)
-      const routineWebhookMatch = pathname.match(new RegExp(`^${orgPrefix}/webhooks/routines/([^/]+)$`));
+      const routineWebhookMatch = pathname.match(new RegExp(`^${orgPrefixRe}/webhooks/routines/([^/]+)$`));
       if (routineWebhookMatch && method === 'POST') {
         const rid = decodeURIComponent(routineWebhookMatch[1]!);
+        const webhookIp = getClientIp(req);
+        if (!checkWebhookRateLimit(`wh:${rid}:${webhookIp}`, 60)) {
+          return sendJson(res, 429, {
+            error: 'rate_limited',
+            detail: 'Too many webhook invocations for this routine. Try again shortly.',
+          });
+        }
         const rawBody = await readRawBody(req);
         const secretHeader =
           typeof req.headers['x-webhook-secret'] === 'string'
@@ -771,10 +872,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       if (!isApiOrMcpRoute && staticRoot && (method === 'GET' || method === 'HEAD')) {
         const serveCachedFile = async (realPath: string, rel: string) => {
           const asset = await loadStaticAssetAsync(realPath);
+          appendVaryHeader(res, 'Accept-Encoding');
           const headers: Record<string, string> = {
             'Content-Type': asset.mime,
             ETag: asset.etag,
-            Vary: 'Accept-Encoding',
           };
           if (rel === 'sw.js') {
             headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
@@ -882,6 +983,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, {
           authenticated: Boolean(authCtx.user),
           hasUsers: users.length > 0,
+          setupTokenRequired: Boolean(process.env.GRANTBOUND_SETUP_TOKEN?.trim()),
           user: authCtx.user,
           idpProviders: engine.identity.listProviders(engine.orgId).map((p) => ({
             id: p.id,
@@ -893,7 +995,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // OIDC Authorization Code + PKCE SSO Login Start
-      const oidcStartMatch = pathname.match(new RegExp(`^${orgPrefix}/auth/oidc/([^/]+)/start$`));
+      const oidcStartMatch = pathname.match(new RegExp(`^${orgPrefixRe}/auth/oidc/([^/]+)/start$`));
       if (oidcStartMatch && method === 'GET') {
         const providerId = decodeURIComponent(oidcStartMatch[1]!);
         const redirectUri = `${publicOrigin}${orgPrefix}/auth/oidc/${encodeURIComponent(providerId)}/callback`;
@@ -910,7 +1012,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // OIDC Authorization Code + PKCE SSO Callback (JWKS RS256/ES256 verified)
-      const oidcCbMatch = pathname.match(new RegExp(`^${orgPrefix}/auth/oidc/([^/]+)/callback$`));
+      const oidcCbMatch = pathname.match(new RegExp(`^${orgPrefixRe}/auth/oidc/([^/]+)/callback$`));
       if (oidcCbMatch && method === 'GET') {
         const providerId = decodeURIComponent(oidcCbMatch[1]!);
         const code = url.searchParams.get('code') ?? '';
@@ -961,7 +1063,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // SAML 2.0 SP Metadata XML
-      const samlMetaMatch = pathname.match(new RegExp(`^${orgPrefix}/auth/saml/([^/]+)/metadata$`));
+      const samlMetaMatch = pathname.match(new RegExp(`^${orgPrefixRe}/auth/saml/([^/]+)/metadata$`));
       if (samlMetaMatch && method === 'GET') {
         const providerId = decodeURIComponent(samlMetaMatch[1]!);
         const acsUrl = `${publicOrigin}${orgPrefix}/auth/saml/${encodeURIComponent(providerId)}/acs`;
@@ -972,7 +1074,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // SAML 2.0 SP-Initiated Login Redirect (HTTP-Redirect AuthnRequest)
-      const samlLoginMatch = pathname.match(new RegExp(`^${orgPrefix}/auth/saml/([^/]+)/login$`));
+      const samlLoginMatch = pathname.match(new RegExp(`^${orgPrefixRe}/auth/saml/([^/]+)/login$`));
       if (samlLoginMatch && method === 'GET') {
         const providerId = decodeURIComponent(samlLoginMatch[1]!);
         const acsUrl = `${publicOrigin}${orgPrefix}/auth/saml/${encodeURIComponent(providerId)}/acs`;
@@ -984,7 +1086,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // SAML 2.0 Assertion Consumer Service (HTTP-POST XMLDSig + XSW + Replay verified)
-      const samlAcsMatch = pathname.match(new RegExp(`^${orgPrefix}/auth/saml/([^/]+)/acs$`));
+      const samlAcsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/auth/saml/([^/]+)/acs$`));
       if (samlAcsMatch && method === 'POST') {
         const providerId = decodeURIComponent(samlAcsMatch[1]!);
         const rawBody = await readRawBody(req);
@@ -1048,14 +1150,24 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
 
-      // Connector OAuth2 PKCE Callback (session-authenticated browser redirect)
+      // Connector OAuth2 PKCE Callback (session-authenticated browser redirect bound to initiating user)
       if (pathname === `${orgPrefix}/connectors/oauth/callback` && method === 'GET') {
+        if (!authCtx.user) {
+          return sendJson(res, 401, {
+            error: 'unauthenticated',
+            detail: 'An active authenticated session is required to complete connector OAuth.',
+          });
+        }
         const code = url.searchParams.get('code') ?? '';
         const state = url.searchParams.get('state') ?? '';
         if (!code || !state) {
           return sendJson(res, 400, { error: 'oauth_invalid_callback', detail: 'Missing code or state parameter.' });
         }
-        const result = await engine.completeConnectorOAuth({ state, code });
+        const result = await engine.completeConnectorOAuth({
+          state,
+          code,
+          expectedUserId: authCtx.user.id,
+        });
         const wantsJson = String(req.headers.accept ?? '').includes('application/json');
         if (wantsJson) {
           return sendJson(res, 200, { connected: true, ...result });
@@ -1075,8 +1187,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
         const clientIp = getClientIp(req);
         const ipKey = `ip:${clientIp}`;
-        const emailKey = `email:${email}`;
-        if (!checkRateLimit(ipKey) || !checkRateLimit(emailKey)) {
+        const ipEmailKey = `ip_email:${clientIp}:${email}`;
+        const globalEmailKey = `email:${email}`;
+        // Per-(IP, email) & per-IP limits block brute-force without allowing a single remote attacker to lock out
+        // a valid user on another IP (global email ceiling is intentionally higher: 3x).
+        if (
+          !checkRateLimit(ipKey) ||
+          !checkRateLimit(ipEmailKey) ||
+          !checkRateLimit(globalEmailKey, LOGIN_MAX_FAILURES * 3)
+        ) {
           return sendJson(res, 429, { error: 'rate_limited', detail: 'Too many failed login attempts. Try again later.' });
         }
 
@@ -1084,7 +1203,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (!user) {
           await verifyPasswordDummyAsync(password);
           recordLoginFailure(ipKey);
-          recordLoginFailure(emailKey);
+          recordLoginFailure(ipEmailKey);
+          recordLoginFailure(globalEmailKey);
           return sendJson(res, 401, { error: 'invalid_credentials', detail: 'Invalid email or password.' });
         }
 
@@ -1093,13 +1213,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           // Fail closed: accounts without a password hash cannot be enrolled passwordlessly
           await verifyPasswordDummyAsync(password);
           recordLoginFailure(ipKey);
-          recordLoginFailure(emailKey);
+          recordLoginFailure(ipEmailKey);
+          recordLoginFailure(globalEmailKey);
           return sendJson(res, 401, { error: 'invalid_credentials', detail: 'Invalid email or password.' });
         }
 
         if (!(await verifyPasswordAsync(password, storedHash))) {
           recordLoginFailure(ipKey);
-          recordLoginFailure(emailKey);
+          recordLoginFailure(ipEmailKey);
+          recordLoginFailure(globalEmailKey);
           return sendJson(res, 401, { error: 'invalid_credentials', detail: 'Invalid email or password.' });
         }
 
@@ -1111,7 +1233,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
 
         clearLoginFailures(ipKey);
-        clearLoginFailures(emailKey);
+        clearLoginFailures(ipEmailKey);
+        clearLoginFailures(globalEmailKey);
 
         const setCookie = issueSessionCookie(user.id);
         engine.store.appendAuditEvent({
@@ -1138,6 +1261,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (rawTok) {
           engine.store.deleteSessionByTokenHash(hashSessionToken(rawTok));
         }
+        const bearerTok = extractBearer(req);
+        if (bearerTok) {
+          engine.store.deleteSessionByTokenHash(hashSessionToken(bearerTok));
+        }
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Set-Cookie': buildClearSessionCookie(isHttpsReq),
@@ -1146,14 +1273,39 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
 
+      const verifyBootstrapSetupToken = (body?: Record<string, unknown>): boolean => {
+        const requiredSetupToken = process.env.GRANTBOUND_SETUP_TOKEN?.trim();
+        if (!requiredSetupToken) return true;
+        const headerTok =
+          typeof req.headers['x-grantbound-setup-token'] === 'string'
+            ? req.headers['x-grantbound-setup-token'].trim()
+            : typeof req.headers['x-setup-token'] === 'string'
+              ? req.headers['x-setup-token'].trim()
+              : '';
+        const providedSetupToken = headerTok || (typeof body?.setupToken === 'string' ? body.setupToken.trim() : '');
+        return safeEqualUtf8(providedSetupToken, requiredSetupToken);
+      };
+
       // First-Run SetupWizard Model Probes ONLY while zero users exist (bootstrap phase)
       if (engine.store.listUsers(engine.orgId).length === 0) {
         if (pathname === `${orgPrefix}/models/detect-local` && method === 'GET') {
+          if (!verifyBootstrapSetupToken()) {
+            return sendJson(res, 403, {
+              error: 'setup_token_required',
+              detail: 'Valid X-Grantbound-Setup-Token or X-Setup-Token header is required during initial setup.',
+            });
+          }
           const detected = await detectLocalProviders();
           return sendJson(res, 200, detected);
         }
         if (pathname === `${orgPrefix}/models/test` && method === 'POST') {
           const body = await readJson(req);
+          if (!verifyBootstrapSetupToken(body)) {
+            return sendJson(res, 403, {
+              error: 'setup_token_required',
+              detail: 'Valid X-Grantbound-Setup-Token or X-Setup-Token header is required during initial setup.',
+            });
+          }
           const result = await engine.testModelEndpoint({
             provider: String(body.provider ?? 'openai-compat') as ModelProviderKind,
             model: String(body.model ?? ''),
@@ -1171,23 +1323,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (engine.store.listUsers(engine.orgId).length > 0) {
           return sendJson(res, 409, { error: 'already_bootstrapped', detail: 'Initial workspace admin already exists.' });
         }
-        const requiredSetupToken = process.env.GRANTBOUND_SETUP_TOKEN?.trim();
-        if (requiredSetupToken) {
-          const providedSetupToken =
-            typeof req.headers['x-setup-token'] === 'string'
-              ? req.headers['x-setup-token'].trim()
-              : typeof body.setupToken === 'string'
-                ? body.setupToken.trim()
-                : '';
-          const tokenMatches =
-            providedSetupToken.length === requiredSetupToken.length &&
-            timingSafeEqual(Buffer.from(providedSetupToken, 'utf8'), Buffer.from(requiredSetupToken, 'utf8'));
-          if (!tokenMatches) {
-            return sendJson(res, 403, {
-              error: 'setup_token_required',
-              detail: 'Valid X-Setup-Token header or setupToken is required to bootstrap the initial workspace admin.',
-            });
-          }
+        if (!verifyBootstrapSetupToken(body)) {
+          return sendJson(res, 403, {
+            error: 'setup_token_required',
+            detail: 'Valid X-Setup-Token header or setupToken is required to bootstrap the initial workspace admin.',
+          });
         }
         const displayName = String(body.displayName ?? '').trim();
         const email = String(body.email ?? '').trim();
@@ -1302,15 +1442,59 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           const liveIsSecurityAdmin = engine.kernel.isSecurityAdmin(liveUser);
 
           if (ev.channelId !== '*' && !isChannelVisibleCached(ev.channelId, liveUser, !isHighFreqStream)) return null;
-          if (
-            ev.channelId === '*' &&
-            !liveIsSecurityAdmin &&
-            ev.type !== 'run_killed' &&
-            ev.type !== 'org_resumed' &&
-            ev.type !== 'group_updated' &&
-            ev.type !== 'visibility_updated'
-          ) {
-            return null;
+          if (ev.channelId === '*' && !liveIsSecurityAdmin) {
+            if (
+              ev.type === 'run_killed' ||
+              ev.type === 'org_resumed' ||
+              ev.type === 'group_updated' ||
+              ev.type === 'visibility_updated'
+            ) {
+              // Org-wide operational updates safe for signed-in members
+            } else if (ev.type === 'computer_updated') {
+              const comp = ev.payload.computer as { scopeKey?: string; botId?: string } | undefined;
+              const scopeKey = String(comp?.scopeKey ?? ev.payload.scopeKey ?? '');
+              const botId = String(comp?.botId ?? ev.payload.botId ?? '');
+              const bot = botId ? engine.store.getBot(botId, engine.orgId) : undefined;
+              const scopeOk =
+                scopeKey === `user_${liveUser.id}` ||
+                (scopeKey.startsWith('channel_') && isChannelVisibleCached(scopeKey.slice('channel_'.length), liveUser, false));
+              if (!scopeOk || (bot && !engine.store.canUserAccessBot(liveUser, bot))) return null;
+            } else if (ev.type === 'workspace_archived' || ev.type === 'workspace_restored') {
+              const scopeKey = String(ev.payload.scopeKey ?? '');
+              const botId = String(ev.payload.botId ?? '');
+              const bot = botId ? engine.store.getBot(botId, engine.orgId) : undefined;
+              const scopeOk =
+                scopeKey === `user_${liveUser.id}` ||
+                (scopeKey.startsWith('channel_') && isChannelVisibleCached(scopeKey.slice('channel_'.length), liveUser, false));
+              if (!scopeOk || (bot && !engine.store.canUserAccessBot(liveUser, bot))) return null;
+            } else if (ev.type === 'checkpoint_reverted') {
+              const botId = String(ev.payload.botId ?? '');
+              const bot = botId ? engine.store.getBot(botId, engine.orgId) : undefined;
+              if (!bot || !engine.store.canUserAccessBot(liveUser, bot)) return null;
+            } else if (ev.type === 'skill_updated') {
+              const skill = ev.payload.skill as { scope?: string; ownerUserId?: string; botId?: string } | undefined;
+              if (skill) {
+                if (skill.scope === 'org' || skill.ownerUserId === liveUser.id) {
+                  // visible
+                } else if (skill.scope === 'bot' && skill.botId) {
+                  const bot = engine.store.getBot(skill.botId, engine.orgId);
+                  if (!bot || !engine.store.canUserAccessBot(liveUser, bot)) return null;
+                } else {
+                  return null;
+                }
+              } else if (!ev.payload.deletedId) {
+                return null;
+              }
+            } else if (ev.type === 'browser_login_updated') {
+              const login = ev.payload.login as { ownerUserId?: string } | undefined;
+              if (login) {
+                if (login.ownerUserId !== liveUser.id) return null;
+              } else if (!ev.payload.deletedId) {
+                return null;
+              }
+            } else {
+              return null;
+            }
           }
 
           if (ev.type === 'approval_required' && ev.payload.approval && typeof ev.payload.approval === 'object') {
@@ -1374,9 +1558,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const closeStream = () => {
           if (closed) return;
           closed = true;
+          activeSseCleanups.delete(closeStream);
           for (const fn of cleanupFns) fn();
           if (!res.writableEnded) res.end();
         };
+        activeSseCleanups.add(closeStream);
 
         const safeWrite = (chunk: string) => {
           if (closed || res.writableEnded) return;
@@ -1397,6 +1583,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
         const unsubscribe = engine.realtime.subscribe(channelId, (ev) => {
           if (ev.type === 'user_revoked' && ev.payload.userId === sessionUser.id) {
+            safeWrite(`id: ${ev.seq}\nevent: user_revoked\ndata: ${JSON.stringify(ev)}\n\n`);
             closeStream();
             return;
           }
@@ -1434,6 +1621,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             detail: `New password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
           });
         }
+        if (newPassword.length > 128) {
+          return sendJson(res, 400, {
+            error: 'password_too_long',
+            detail: 'New password must be at most 128 characters.',
+          });
+        }
         const isSelf = targetUserId === sessionUser.id;
         if (!isSelf && !(await requireAdmin(res, sessionUser, 'cp.admin.users'))) {
           return;
@@ -1451,6 +1644,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             if (!(await verifyPasswordAsync(currentPassword, existingHash))) {
               return sendJson(res, 401, { error: 'invalid_password', detail: 'Current password is incorrect.' });
             }
+          } else if (!isAdmin) {
+            const idp = engine.identity.resolveProviderForEmail(sessionUser.email);
+            if (idp && idp.orgId === engine.orgId) {
+              return sendJson(res, 403, {
+                error: 'sso_only_account',
+                detail: 'Local password cannot be self-enrolled for SSO-managed accounts. Contact an admin.',
+              });
+            }
           }
         }
         engine.store.setUserPasswordHash(target.id, await hashPasswordAsync(newPassword));
@@ -1463,7 +1664,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Active Session Management (Self or Org Admin)
-      const userSessionsMatch = pathname.match(new RegExp(`^${orgPrefix}/users/([^/]+)/sessions$`));
+      const userSessionsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/users/([^/]+)/sessions$`));
       if (userSessionsMatch && method === 'GET') {
         const uid = decodeURIComponent(userSessionsMatch[1]!);
         if (uid !== sessionUser.id && !(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
@@ -1476,7 +1677,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
       if (userSessionsMatch && method === 'DELETE') {
         const uid = decodeURIComponent(userSessionsMatch[1]!);
-        if (uid !== sessionUser.id && !(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
+        if (uid !== sessionUser.id) {
+          if (!(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
+          const target = engine.store.getUser(uid, engine.orgId);
+          if (!target) return sendJson(res, 404, { error: 'user_not_found' });
+          engine.validateUserMutation({ actor: sessionUser, target });
+        }
         const prefix = url.searchParams.get('prefix');
         let revoked = 0;
         if (prefix) {
@@ -1489,11 +1695,21 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           engine.realtime.publish('*', 'user_revoked', { userId: uid, actorUserId: sessionUser.id });
           revoked = 1;
         }
+        engine.store.appendAuditEvent({
+          orgId: engine.orgId,
+          actorId: sessionUser.id,
+          initiatorKind: 'person',
+          credentialKind: 'local_session',
+          guardrailTriggered: false,
+          capability: 'user.revoke_sessions',
+          decision: 'allowed',
+          summary: `${sessionUser.displayName} revoked sessions for user ${uid}${prefix ? ` (prefix ${prefix})` : ''}`,
+        });
         return sendJson(res, 200, { revoked });
       }
 
       // Admin One-Click Full User Offboard
-      const userOffboardMatch = pathname.match(new RegExp(`^${orgPrefix}/users/([^/]+)/offboard$`));
+      const userOffboardMatch = pathname.match(new RegExp(`^${orgPrefixRe}/users/([^/]+)/offboard$`));
       if (userOffboardMatch && method === 'POST') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.users'))) return;
         const uid = decodeURIComponent(userOffboardMatch[1]!);
@@ -1530,7 +1746,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         return sendJson(res, 201, { group });
       }
-      const groupSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/groups/([^/]+)$`));
+      const groupSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/groups/([^/]+)$`));
       if (groupSingleMatch && method === 'PATCH') {
         const gid = decodeURIComponent(groupSingleMatch[1]!);
         const body = await readJson(req);
@@ -1734,13 +1950,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             );
 
         const allRoutines = engine.routines.listRoutines();
-        const routines = isAdmin
-          ? allRoutines
-          : allRoutines.filter(
-              (r) =>
-                r.ownerUserId === activeUser.id ||
-                (visibleBotIds.has(r.botId) && visibleChannelIds.has(r.channelId)),
-            );
+        const routines = (
+          isAdmin
+            ? allRoutines
+            : allRoutines.filter(
+                (r) =>
+                  r.ownerUserId === activeUser.id ||
+                  (visibleBotIds.has(r.botId) && visibleChannelIds.has(r.channelId)),
+              )
+        ).map(({ webhookSecret, ...rest }) => ({ ...rest, hasWebhookSecret: Boolean(webhookSecret) }));
 
         // Omit large `previous_content` file blobs from /state checkpoints payload
         const allCheckpoints = engine.store.listCheckpointsSummary(engine.orgId, 40);
@@ -1848,8 +2066,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
               ? engine.modelRouter.getDlpStats()
               : { totalRedactions: 0, byCategory: {}, rulesCount: 0 },
             usage,
-            pushSubscribersCount: isAdmin ? pushSubscriptions.size : pushSubscriptions.has(activeUser.id) ? 1 : 0,
-            userPushSubscribed: pushSubscriptions.has(activeUser.id),
+            pushSubscribersCount: isAdmin ? pushSubscriptions.size : countUserPushSubscriptions(activeUser.id),
+            userPushSubscribed: userHasPushSubscription(activeUser.id),
             activeRuns,
             bridges,
             workspaceRetention: engine.getWorkspaceRetentionPolicy(),
@@ -1914,7 +2132,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Update User (Self may update displayName only; role/active/password/other-user requires Admin + owner validation)
-      const userPatchMatch = pathname.match(new RegExp(`^${orgPrefix}/users/([^/]+)$`));
+      const userPatchMatch = pathname.match(new RegExp(`^${orgPrefixRe}/users/([^/]+)$`));
       if (userPatchMatch && method === 'PATCH') {
         const uid = decodeURIComponent(userPatchMatch[1]!);
         const existing = engine.store.getUser(uid, engine.orgId);
@@ -2003,7 +2221,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Portable .gb-bot.yaml Export & Import (scoped to accessible bots)
-      const yamlMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/yaml$`));
+      const yamlMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/yaml$`));
       if (yamlMatch && method === 'GET') {
         const botId = decodeURIComponent(yamlMatch[1]!);
         const bot = engine.store.getBot(botId, engine.orgId);
@@ -2023,7 +2241,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Share Bot & Revoke Share
-      const shareMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/share$`));
+      const shareMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/share$`));
       if (shareMatch && method === 'POST') {
         const body = await readJson(req);
         const share = engine.shareBot({
@@ -2034,14 +2252,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         return sendJson(res, 201, { share });
       }
-      const shareRevokeMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/shares/([^/]+)$`));
+      const shareRevokeMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/shares/([^/]+)$`));
       if (shareRevokeMatch && method === 'DELETE') {
         const removed = engine.revokeBotShare(decodeURIComponent(shareRevokeMatch[2]!), sessionUser.id);
         return sendJson(res, 200, { removed });
       }
 
       // Update / Delete Bot
-      const botSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)$`));
+      const botSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)$`));
       if (botSingleMatch && method === 'PATCH') {
         const botId = decodeURIComponent(botSingleMatch[1]!);
         const body = await readJson(req);
@@ -2081,12 +2299,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Kill Switch & Resume (Bot & Org)
-      const killMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/kill$`));
+      const killMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/kill$`));
       if (killMatch && method === 'POST') {
         const result = await engine.killBot(decodeURIComponent(killMatch[1]!), sessionUser.id);
         return sendJson(res, 200, result);
       }
-      const resumeMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/resume$`));
+      const resumeMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/resume$`));
       if (resumeMatch && method === 'POST') {
         const botId = decodeURIComponent(resumeMatch[1]!);
         engine.unfreezeBot(botId, sessionUser.id);
@@ -2104,7 +2322,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Isolated Bot Computer Controls ("Take Control", scoped to sessionUser)
-      const takeCtrlMatch = pathname.match(new RegExp(`^${orgPrefix}/computers/([^/]+)/take-control$`));
+      const takeCtrlMatch = pathname.match(new RegExp(`^${orgPrefixRe}/computers/([^/]+)/take-control$`));
       if (takeCtrlMatch && method === 'POST') {
         if (!canWriteWorkspace) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot take control of a coworker computer.' });
@@ -2115,7 +2333,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const computer = engine.takeComputerControl(botId, scopeKey, sessionUser.id);
         return sendJson(res, 200, { computer });
       }
-      const relCtrlMatch = pathname.match(new RegExp(`^${orgPrefix}/computers/([^/]+)/release-control$`));
+      const relCtrlMatch = pathname.match(new RegExp(`^${orgPrefixRe}/computers/([^/]+)/release-control$`));
       if (relCtrlMatch && method === 'POST') {
         const body = await readJson(req);
         const botId = decodeURIComponent(relCtrlMatch[1]!);
@@ -2131,7 +2349,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { computer });
       }
       const compActionMatch = pathname.match(
-        new RegExp(`^${orgPrefix}/computers/([^/]+)/(action|navigate|click|type|screenshot|shell)$`),
+        new RegExp(`^${orgPrefixRe}/computers/([^/]+)/(action|navigate|click|type|screenshot|shell)$`),
       );
       if (compActionMatch && method === 'POST') {
         if (!canWriteWorkspace) {
@@ -2177,7 +2395,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // One-Click Checkpoint Revert (write-role required; security_admin parity)
-      const revertMatch = pathname.match(new RegExp(`^${orgPrefix}/checkpoints/([^/]+)/revert$`));
+      const revertMatch = pathname.match(new RegExp(`^${orgPrefixRe}/checkpoints/([^/]+)/revert$`));
       if (revertMatch && method === 'POST') {
         if (!canWriteWorkspace && !isSecurityAdmin) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot revert workspace checkpoints.' });
@@ -2241,7 +2459,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           webhookPath: routine.triggerKind === 'webhook' ? `${orgPrefix}/webhooks/routines/${routine.id}` : undefined,
         });
       }
-      const routineSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/routines/([^/]+)$`));
+      const routineSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/routines/([^/]+)$`));
       if (routineSingleMatch && method === 'PATCH') {
         const rid = decodeURIComponent(routineSingleMatch[1]!);
         const routine = engine.routines.getRoutine(rid);
@@ -2255,8 +2473,26 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Only the routine owner or an admin may edit this routine.' });
         }
         const body = await readJson(req);
+        let nextBotId: string | undefined;
+        if (body.botId !== undefined && String(body.botId).trim()) {
+          nextBotId = String(body.botId).trim();
+          const targetBot = engine.store.getBot(nextBotId, engine.orgId);
+          if (!targetBot || (!isAdmin && !engine.store.canUserAccessBot(sessionUser, targetBot))) {
+            return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to this coworker.' });
+          }
+        }
+        let nextChannelId: string | undefined;
+        if (body.channelId !== undefined && String(body.channelId).trim()) {
+          nextChannelId = String(body.channelId).trim();
+          const targetCh = engine.store.getChannel(nextChannelId, engine.orgId);
+          if (!targetCh || (!isAdmin && !engine.evaluateChannelAccess(sessionUser, targetCh).canReply)) {
+            return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have reply access to this channel.' });
+          }
+        }
         const updated = engine.routines.updateRoutine(rid, {
           name: body.name !== undefined ? String(body.name) : undefined,
+          botId: nextBotId,
+          channelId: nextChannelId,
           prompt: body.prompt !== undefined ? String(body.prompt) : undefined,
           triggerKind:
             body.triggerKind === 'interval' || body.triggerKind === 'cron' || body.triggerKind === 'webhook'
@@ -2268,7 +2504,12 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           maxDailyUsd: body.maxDailyUsd !== undefined ? Number(body.maxDailyUsd) : undefined,
           enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
           mode: body.mode === 'notify_only' || body.mode === 'act' ? body.mode : undefined,
-          untilCriteria: body.untilCriteria !== undefined ? String(body.untilCriteria) : undefined,
+          untilCriteria:
+            body.untilCriteria === null
+              ? null
+              : body.untilCriteria !== undefined
+                ? String(body.untilCriteria)
+                : undefined,
           onlyIf:
             body.onlyIf === null
               ? null
@@ -2299,7 +2540,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const removed = engine.routines.deleteRoutine(rid);
         return sendJson(res, 200, { removed, id: rid });
       }
-      const runRoutineMatch = pathname.match(new RegExp(`^${orgPrefix}/routines/([^/]+)/run$`));
+      const runRoutineMatch = pathname.match(new RegExp(`^${orgPrefixRe}/routines/([^/]+)/run$`));
       if (runRoutineMatch && method === 'POST') {
         const rid = decodeURIComponent(runRoutineMatch[1]!);
         const routine = engine.routines.getRoutine(rid);
@@ -2319,7 +2560,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         );
         return sendJson(res, 200, result);
       }
-      const toggleRoutineMatch = pathname.match(new RegExp(`^${orgPrefix}/routines/([^/]+)/toggle$`));
+      const toggleRoutineMatch = pathname.match(new RegExp(`^${orgPrefixRe}/routines/([^/]+)/toggle$`));
       if (toggleRoutineMatch && method === 'POST') {
         const rid = decodeURIComponent(toggleRoutineMatch[1]!);
         const routine = engine.routines.getRoutine(rid);
@@ -2360,21 +2601,21 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         engine.persistConnectorsState();
         return sendJson(res, 201, { request });
       }
-      const approveAccMatch = pathname.match(new RegExp(`^${orgPrefix}/connectors/access-requests/([^/]+)/approve$`));
+      const approveAccMatch = pathname.match(new RegExp(`^${orgPrefixRe}/connectors/access-requests/([^/]+)/approve$`));
       if (approveAccMatch && method === 'POST') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.connectors_approve'))) return;
         const request = engine.connectors.approveAccessRequest(decodeURIComponent(approveAccMatch[1]!));
         engine.persistConnectorsState();
         return sendJson(res, 200, { request });
       }
-      const denyAccMatch = pathname.match(new RegExp(`^${orgPrefix}/connectors/access-requests/([^/]+)/deny$`));
+      const denyAccMatch = pathname.match(new RegExp(`^${orgPrefixRe}/connectors/access-requests/([^/]+)/deny$`));
       if (denyAccMatch && method === 'POST') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.connectors_approve'))) return;
         const request = engine.connectors.denyAccessRequest(decodeURIComponent(denyAccMatch[1]!));
         engine.persistConnectorsState();
         return sendJson(res, 200, { request });
       }
-      const oauthStartMatch = pathname.match(new RegExp(`^${orgPrefix}/connectors/([^/]+)/oauth/start$`));
+      const oauthStartMatch = pathname.match(new RegExp(`^${orgPrefixRe}/connectors/([^/]+)/oauth/start$`));
       if (oauthStartMatch && method === 'POST') {
         if (!canWriteWorkspace) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot connect apps.' });
@@ -2402,6 +2643,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const body = await readJson(req);
         const cid = String(body.connectorId);
         if (typeof body.accessToken === 'string' && body.accessToken.trim()) {
+          const tokenEndpoint = typeof body.tokenEndpoint === 'string' ? body.tokenEndpoint.trim() : undefined;
+          const instanceUrl = typeof body.instanceUrl === 'string' ? body.instanceUrl.trim() : undefined;
+          if (tokenEndpoint) {
+            assertSafeMcpUrl(tokenEndpoint, { allowHttpLoopback: false });
+          }
+          if (instanceUrl) {
+            assertSafeMcpUrl(instanceUrl, { allowHttpLoopback: false });
+          }
           const expiresAtNum =
             typeof body.expiresAt === 'number'
               ? body.expiresAt
@@ -2413,10 +2662,10 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           engine.connectors.storeUserOAuthToken(sessionUser.id, cid, {
             accessToken: body.accessToken.trim(),
             refreshToken: typeof body.refreshToken === 'string' ? body.refreshToken.trim() : undefined,
-            tokenEndpoint: typeof body.tokenEndpoint === 'string' ? body.tokenEndpoint.trim() : undefined,
+            tokenEndpoint,
             clientId: typeof body.clientId === 'string' ? body.clientId.trim() : undefined,
             clientSecret: typeof body.clientSecret === 'string' ? body.clientSecret.trim() : undefined,
-            instanceUrl: typeof body.instanceUrl === 'string' ? body.instanceUrl.trim() : undefined,
+            instanceUrl,
             scopes: Array.isArray(body.scopes) ? (body.scopes as string[]).map(String) : [],
             expiresAt: Number.isFinite(expiresAtNum) ? expiresAtNum : Date.now() + 3600_000,
           });
@@ -2502,7 +2751,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         if (body.apiKey && String(body.apiKey).trim()) {
           const secName = `MCP_KEY_${id.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
-          engine.setVaultSecret(secName, String(body.apiKey).trim(), [connector.id]);
+          await engine.setVaultSecretAsync({
+            name: secName,
+            plaintext: String(body.apiKey).trim(),
+            allowTargets: [connector.id],
+          });
         }
         if (body.grantAllBots !== false) {
           for (const b of engine.store.listBots(engine.orgId)) {
@@ -2518,7 +2771,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.bridges'))) return;
         return sendJson(res, 200, { bridges: engine.bridges.listSnapshots() });
       }
-      const bridgeManifestMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/manifests/(slack|teams)$`));
+      const bridgeManifestMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/manifests/(slack|teams)$`));
       if (bridgeManifestMatch && method === 'GET') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.bridges'))) return;
         const provider = bridgeManifestMatch[1]!;
@@ -2586,19 +2839,19 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
         return sendJson(res, 201, { bridge });
       }
-      const bridgeTestMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/([^/]+)/test$`));
+      const bridgeTestMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/([^/]+)/test$`));
       if (bridgeTestMatch && method === 'POST') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.bridges'))) return;
         const result = await engine.bridges.testBridge(decodeURIComponent(bridgeTestMatch[1]!));
         return sendJson(res, 200, result);
       }
-      const bridgeChannelsMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/([^/]+)/channels$`));
+      const bridgeChannelsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/([^/]+)/channels$`));
       if (bridgeChannelsMatch && method === 'GET') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.bridges'))) return;
         const channels = await engine.bridges.listSlackChannels(decodeURIComponent(bridgeChannelsMatch[1]!));
         return sendJson(res, 200, { channels });
       }
-      const bridgePatchMatch = pathname.match(new RegExp(`^${orgPrefix}/bridges/([^/]+)$`));
+      const bridgePatchMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/([^/]+)$`));
       if (bridgePatchMatch && method === 'PATCH') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.bridges'))) return;
         const bid = decodeURIComponent(bridgePatchMatch[1]!);
@@ -2608,16 +2861,31 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           : typeof body.externalChannelAllowlist === 'string'
             ? body.externalChannelAllowlist.split(',').map((s) => s.trim()).filter(Boolean)
             : undefined;
+        const rawMode = typeof body.mode === 'string' ? body.mode.trim() : undefined;
+        const mode =
+          rawMode === 'socket_mode' ||
+          rawMode === 'events_api' ||
+          rawMode === 'bot_framework' ||
+          rawMode === 'webhook' ||
+          rawMode === 'smtp_imap'
+            ? rawMode
+            : undefined;
         const bridge = engine.bridges.updateBridge(bid, {
           enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
           botId: body.botId ? String(body.botId) : undefined,
           name: body.name ? String(body.name) : undefined,
+          mode,
           targetChannelId: body.targetChannelId !== undefined ? String(body.targetChannelId) : undefined,
           externalSenderPolicy:
             body.externalSenderPolicy === 'guardrail_p50' || body.externalSenderPolicy === 'deny'
               ? body.externalSenderPolicy
               : undefined,
           externalChannelAllowlist: allowlist,
+          appId: body.appId !== undefined ? String(body.appId) : undefined,
+          tenantId: body.tenantId !== undefined ? String(body.tenantId) : undefined,
+          botToken: typeof body.botToken === 'string' && body.botToken.trim() ? body.botToken.trim() : undefined,
+          signingSecret: typeof body.signingSecret === 'string' && body.signingSecret.trim() ? body.signingSecret.trim() : undefined,
+          appToken: typeof body.appToken === 'string' && body.appToken.trim() ? body.appToken.trim() : undefined,
         });
         return sendJson(res, 200, { bridge });
       }
@@ -2681,7 +2949,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         if (!provider || !model) {
           return sendJson(res, 400, { error: 'validation_error', detail: 'provider and model are required.' });
         }
-        const endpoint = engine.configureModelEndpoint({
+        const endpoint = await engine.configureModelEndpointAsync({
           id: body.id ? String(body.id) : undefined,
           label: String(body.label ?? `${provider} (${model})`),
           provider,
@@ -2695,14 +2963,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         return sendJson(res, 201, { endpoint });
       }
-      const modelDefaultMatch = pathname.match(new RegExp(`^${orgPrefix}/models/([^/]+)/default$`));
+      const modelDefaultMatch = pathname.match(new RegExp(`^${orgPrefixRe}/models/([^/]+)/default$`));
       if (modelDefaultMatch && method === 'POST') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.models'))) return;
         const eid = decodeURIComponent(modelDefaultMatch[1]!);
         engine.setDefaultModelEndpoint(eid);
         return sendJson(res, 200, { defaultEndpointId: eid });
       }
-      const modelDeleteMatch = pathname.match(new RegExp(`^${orgPrefix}/models/([^/]+)$`));
+      const modelDeleteMatch = pathname.match(new RegExp(`^${orgPrefixRe}/models/([^/]+)$`));
       if (modelDeleteMatch && method === 'DELETE') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.models'))) return;
         const removed = engine.removeModelEndpoint(decodeURIComponent(modelDeleteMatch[1]!));
@@ -2722,13 +2990,17 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
       if (pathname === `${orgPrefix}/push/subscribe` && method === 'POST') {
         const body = await readJson(req);
-        if (!pushSubscriptions.has(sessionUser.id) && pushSubscriptions.size >= MAX_PUSH_SUBSCRIPTIONS) {
+        const keys = (body.keys && typeof body.keys === 'object' ? body.keys : {}) as Record<string, unknown>;
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        if (endpoint) {
+          assertSafeMcpUrl(endpoint, { allowHttpLoopback: false });
+        }
+        const subKey = `${sessionUser.id}:${endpoint || 'ephemeral'}`;
+        if (!pushSubscriptions.has(subKey) && pushSubscriptions.size >= MAX_PUSH_SUBSCRIPTIONS) {
           const oldest = pushSubscriptions.keys().next().value;
           if (oldest !== undefined) pushSubscriptions.delete(oldest);
         }
-        pushSubscriptions.set(sessionUser.id, body);
-        const keys = (body.keys && typeof body.keys === 'object' ? body.keys : {}) as Record<string, unknown>;
-        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        pushSubscriptions.set(subKey, { ...body, userId: sessionUser.id });
         const p256dh = typeof keys.p256dh === 'string' ? keys.p256dh.trim() : '';
         const auth = typeof keys.auth === 'string' ? keys.auth.trim() : '';
         if (endpoint && p256dh && auth) {
@@ -2750,8 +3022,20 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       if (pathname === `${orgPrefix}/push/subscribe` && method === 'DELETE') {
         const body = await readJson(req);
         const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
-        const removed = endpoint ? engine.deletePushSubscription(endpoint) : false;
-        pushSubscriptions.delete(sessionUser.id);
+        const removed = endpoint ? engine.deletePushSubscription(endpoint, isAdmin ? undefined : sessionUser.id) : false;
+        if (endpoint) {
+          if (isAdmin) {
+            for (const key of [...pushSubscriptions.keys()]) {
+              if (key.endsWith(`:${endpoint}`)) pushSubscriptions.delete(key);
+            }
+          } else {
+            pushSubscriptions.delete(`${sessionUser.id}:${endpoint}`);
+          }
+        } else {
+          for (const key of [...pushSubscriptions.keys()]) {
+            if (key.startsWith(`${sessionUser.id}:`)) pushSubscriptions.delete(key);
+          }
+        }
         return sendJson(res, 200, { unsubscribed: true, removed });
       }
 
@@ -2785,14 +3069,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           clientId: body.clientId ? String(body.clientId).trim() : undefined,
           clientSecretOrCert: body.clientSecretOrCert ? String(body.clientSecretOrCert).trim() : undefined,
           idpCertificatePem: body.idpCertificatePem ? String(body.idpCertificatePem).trim() : undefined,
+          samlSsoUrl: body.samlSsoUrl ? String(body.samlSsoUrl).trim() : undefined,
           samlAudience: body.samlAudience ? String(body.samlAudience).trim() : undefined,
           samlAcsUrl: body.samlAcsUrl ? String(body.samlAcsUrl).trim() : undefined,
           authorize: idpAuthorizeHook,
         });
         engine.persistIdentityState();
-        return sendJson(res, 201, { provider });
+        const { encryptedSecret: _redactedSecret, ...safeProvider } = provider;
+        return sendJson(res, 201, { provider: safeProvider });
       }
-      const idpSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/idp/([^/]+)$`));
+      const idpSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/idp/([^/]+)$`));
       if (idpSingleMatch && method === 'PATCH') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.idp'))) return;
         const providerId = decodeURIComponent(idpSingleMatch[1]!);
@@ -2814,12 +3100,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           clientId: body.clientId !== undefined ? String(body.clientId).trim() : undefined,
           clientSecretOrCert: body.clientSecretOrCert !== undefined ? String(body.clientSecretOrCert).trim() : undefined,
           idpCertificatePem: body.idpCertificatePem !== undefined ? String(body.idpCertificatePem).trim() : undefined,
+          samlSsoUrl: body.samlSsoUrl !== undefined ? String(body.samlSsoUrl).trim() : undefined,
           samlAudience: body.samlAudience !== undefined ? String(body.samlAudience).trim() : undefined,
           samlAcsUrl: body.samlAcsUrl !== undefined ? String(body.samlAcsUrl).trim() : undefined,
           authorize: idpAuthorizeHook,
         });
         engine.persistIdentityState();
-        return sendJson(res, 200, { provider });
+        const { encryptedSecret: _redactedSecret, ...safeProvider } = provider;
+        return sendJson(res, 200, { provider: safeProvider });
       }
       if (idpSingleMatch && method === 'DELETE') {
         if (!(await requireAdmin(res, sessionUser, 'cp.admin.idp'))) return;
@@ -2964,14 +3252,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         return sendJson(res, 200, { archives }, req);
       }
-      const archFileMatch = pathname.match(new RegExp(`^${orgPrefix}/workspaces/archives/([^/]+)/file$`));
+      const archFileMatch = pathname.match(new RegExp(`^${orgPrefixRe}/workspaces/archives/([^/]+)/file$`));
       if (archFileMatch && method === 'GET') {
         const archiveId = decodeURIComponent(archFileMatch[1]!);
         const relPath = url.searchParams.get('path') ?? '';
         const file = engine.readArchivedWorkspaceFile(archiveId, relPath, sessionUser.id);
         return sendJson(res, 200, file, req);
       }
-      const archRestoreMatch = pathname.match(new RegExp(`^${orgPrefix}/workspaces/archives/([^/]+)/restore$`));
+      const archRestoreMatch = pathname.match(new RegExp(`^${orgPrefixRe}/workspaces/archives/([^/]+)/restore$`));
       if (archRestoreMatch && method === 'POST') {
         if (!canWriteWorkspace) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot restore workspace archives.' });
@@ -2983,7 +3271,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         return sendJson(res, 200, restored);
       }
-      const archDeleteMatch = pathname.match(new RegExp(`^${orgPrefix}/workspaces/archives/([^/]+)$`));
+      const archDeleteMatch = pathname.match(new RegExp(`^${orgPrefixRe}/workspaces/archives/([^/]+)$`));
       if (archDeleteMatch && method === 'DELETE') {
         if (!isSecurityAdmin && !isAdmin) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Deleting workspace archives requires Admin or Security Admin role.' });
@@ -3013,7 +3301,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { report });
       }
 
-      const chVisMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/visibility$`));
+      const chVisMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)/visibility$`));
       if (chVisMatch && method === 'GET') {
         const chId = decodeURIComponent(chVisMatch[1]!);
         const report = engine.getChannelVisibilityReport(chId, sessionUser.id);
@@ -3028,7 +3316,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { report });
       }
 
-      const botVisMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/visibility$`));
+      const botVisMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/visibility$`));
       if (botVisMatch && method === 'PATCH') {
         const botId = decodeURIComponent(botVisMatch[1]!);
         const body = await readJson(req);
@@ -3038,7 +3326,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { bot });
       }
 
-      const botSubLimitsMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/subagent-limits$`));
+      const botSubLimitsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/subagent-limits$`));
       if (botSubLimitsMatch && method === 'PATCH') {
         const botId = decodeURIComponent(botSubLimitsMatch[1]!);
         const body = await readJson(req);
@@ -3047,14 +3335,16 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       if (pathname === `${orgPrefix}/tasks` && method === 'GET') {
-        const memberChIds = new Set(engine.store.listChannelsForUser(engine.orgId, sessionUser.id).map((c) => c.id));
-        const wt = engine.getWatchtowerSnapshot(sessionUser.id);
-        for (const item of wt.workingForOthers) {
-          if (item.canOpenThread) memberChIds.add(item.channelId);
-        }
-        const tasks = engine.store
-          .listTasks(engine.orgId, 200)
-          .filter((t) => t.createdByUserId === sessionUser.id || memberChIds.has(t.channelId));
+        const channelCanRead = new Map<string, boolean>();
+        const tasks = engine.store.listTasks(engine.orgId, 200).filter((t) => {
+          if (t.createdByUserId === sessionUser.id) return true;
+          const cached = channelCanRead.get(t.channelId);
+          if (cached !== undefined) return cached;
+          const ch = engine.store.getChannel(t.channelId, engine.orgId);
+          const allowed = Boolean(ch && engine.evaluateChannelAccess(sessionUser, ch).canRead);
+          channelCanRead.set(t.channelId, allowed);
+          return allowed;
+        });
         return sendJson(res, 200, { tasks }, req);
       }
       if (pathname === `${orgPrefix}/tasks` && method === 'POST') {
@@ -3088,7 +3378,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 201, created);
       }
 
-      const taskApproveMatch = pathname.match(new RegExp(`^${orgPrefix}/tasks/([^/]+)/approve-plan$`));
+      const taskApproveMatch = pathname.match(new RegExp(`^${orgPrefixRe}/tasks/([^/]+)/approve-plan$`));
       if (taskApproveMatch && method === 'POST') {
         const taskId = decodeURIComponent(taskApproveMatch[1]!);
         const body = await readJson(req);
@@ -3099,28 +3389,28 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, result);
       }
 
-      const taskStopMatch = pathname.match(new RegExp(`^${orgPrefix}/tasks/([^/]+)/stop$`));
+      const taskStopMatch = pathname.match(new RegExp(`^${orgPrefixRe}/tasks/([^/]+)/stop$`));
       if (taskStopMatch && method === 'POST') {
         const taskId = decodeURIComponent(taskStopMatch[1]!);
         const result = await engine.stopTask(taskId, sessionUser.id);
         return sendJson(res, 200, result);
       }
 
-      const subagentStopMatch = pathname.match(new RegExp(`^${orgPrefix}/subagents/([^/]+)/stop$`));
+      const subagentStopMatch = pathname.match(new RegExp(`^${orgPrefixRe}/subagents/([^/]+)/stop$`));
       if (subagentStopMatch && method === 'POST') {
         const subagentRunId = decodeURIComponent(subagentStopMatch[1]!);
         const result = await engine.stopSubagent(subagentRunId, sessionUser.id);
         return sendJson(res, 200, result);
       }
 
-      const runStopMatch = pathname.match(new RegExp(`^${orgPrefix}/runs/([^/]+)/stop$`));
+      const runStopMatch = pathname.match(new RegExp(`^${orgPrefixRe}/runs/([^/]+)/stop$`));
       if (runStopMatch && method === 'POST') {
         const runId = decodeURIComponent(runStopMatch[1]!);
         const result = await engine.stopRun(runId, sessionUser.id);
         return sendJson(res, 200, result);
       }
 
-      const decisionResolveMatch = pathname.match(new RegExp(`^${orgPrefix}/decisions/([^/]+)/resolve$`));
+      const decisionResolveMatch = pathname.match(new RegExp(`^${orgPrefixRe}/decisions/([^/]+)/resolve$`));
       if (decisionResolveMatch && method === 'POST') {
         const decisionId = decodeURIComponent(decisionResolveMatch[1]!);
         const body = await readJson(req);
@@ -3156,7 +3446,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         return sendJson(res, 201, { channel });
       }
-      const channelSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)$`));
+      const channelSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)$`));
       if (channelSingleMatch && method === 'PATCH') {
         const chId = decodeURIComponent(channelSingleMatch[1]!);
         const body = await readJson(req);
@@ -3180,7 +3470,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Channel Messages (strictly membership & 4-level visibility gated + cursor pagination)
-      const msgMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/messages$`));
+      const msgMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)/messages$`));
       if (msgMatch && method === 'GET') {
         const chId = decodeURIComponent(msgMatch[1]!);
         const ch = engine.store.getChannel(chId, engine.orgId);
@@ -3230,7 +3520,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Persisted AG-UI Run Events Replay (membership & visibility gated)
-      const chEventsMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/events$`));
+      const chEventsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)/events$`));
       if (chEventsMatch && method === 'GET') {
         const chId = decodeURIComponent(chEventsMatch[1]!);
         const ch = engine.store.getChannel(chId, engine.orgId);
@@ -3252,7 +3542,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // AG-UI Protocol SSE Streaming Endpoint (membership + visibility reply + write-role gated)
-      const aguiMatch = pathname.match(new RegExp(`^${orgPrefix}/channels/([^/]+)/agui$`));
+      const aguiMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)/agui$`));
       if (aguiMatch && method === 'POST') {
         if (!canWriteWorkspace) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot invoke coworkers.' });
@@ -3287,8 +3577,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           'X-Accel-Buffering': 'no',
         });
         let clientDisconnected = false;
+        const closeAguiStream = () => {
+          clientDisconnected = true;
+          activeSseCleanups.delete(closeAguiStream);
+          if (!res.writableEnded) res.end();
+        };
+        activeSseCleanups.add(closeAguiStream);
         req.on('close', () => {
           clientDisconnected = true;
+          activeSseCleanups.delete(closeAguiStream);
         });
         // Track runIds initiated during this HTTP request so concurrent runs in the same room don't interleave
         const ownedRunIds = new Set<string>();
@@ -3303,7 +3600,9 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
               if (ag.type === 'RUN_STARTED') ownedRunIds.add(rid);
               else if (ownedRunIds.size > 0 && !ownedRunIds.has(rid)) return;
             }
-            res.write(`data: ${JSON.stringify(ag)}\n\n`);
+            if (res.writableLength <= 512 * 1024) {
+              res.write(`data: ${JSON.stringify(ag)}\n\n`);
+            }
           }
         });
         try {
@@ -3326,13 +3625,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           }
         } finally {
           unsubscribe();
+          activeSseCleanups.delete(closeAguiStream);
           if (!res.writableEnded) res.end();
         }
         return;
       }
 
       // Resolve Approval (approverUserId strictly from sessionUser.id)
-      const apMatch = pathname.match(new RegExp(`^${orgPrefix}/approvals/([^/]+)$`));
+      const apMatch = pathname.match(new RegExp(`^${orgPrefixRe}/approvals/([^/]+)$`));
       if (apMatch && method === 'POST') {
         const body = await readJson(req);
         const result = await engine.resolveApproval({
@@ -3347,7 +3647,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Memory Review & Deletion (routed through Grantbound policy with sessionUser.id)
-      const memReviewMatch = pathname.match(new RegExp(`^${orgPrefix}/memories/([^/]+)/review$`));
+      const memReviewMatch = pathname.match(new RegExp(`^${orgPrefixRe}/memories/([^/]+)/review$`));
       if (memReviewMatch && method === 'POST') {
         const memId = decodeURIComponent(memReviewMatch[1]!);
         const mem = engine.store.getMemory(memId, engine.orgId);
@@ -3360,7 +3660,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         );
         return sendJson(res, 200, { memory });
       }
-      const memDeleteMatch = pathname.match(new RegExp(`^${orgPrefix}/memories/([^/]+)$`));
+      const memDeleteMatch = pathname.match(new RegExp(`^${orgPrefixRe}/memories/([^/]+)$`));
       if (memDeleteMatch && method === 'DELETE') {
         const memId = decodeURIComponent(memDeleteMatch[1]!);
         const deleted = engine.deleteMemory(memId, sessionUser.id);
@@ -3369,7 +3669,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Native Grantbound Receipt Reversal (`gb.reverse()`)
-      const receiptReverseMatch = pathname.match(new RegExp(`^${orgPrefix}/receipts/([^/]+)/reverse$`));
+      const receiptReverseMatch = pathname.match(new RegExp(`^${orgPrefixRe}/receipts/([^/]+)/reverse$`));
       if (receiptReverseMatch && method === 'POST') {
         if (!canWriteWorkspace) {
           return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot reverse receipts.' });
@@ -3388,8 +3688,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { archived });
       }
 
-      // SIEM & Compliance Audit Exports (Streaming, Zero Truncation, Filter-Aware, Self-Audited)
-      const auditExportMatch = pathname.match(new RegExp(`^${orgPrefix}/audit/export\\.(csv|ocsf|cef|json)$`));
+      // SIEM & Compliance Audit Exports (Streaming, Zero Truncation, Filter-Aware, Backpressure-Safe, Self-Audited)
+      const auditExportMatch = pathname.match(new RegExp(`^${orgPrefixRe}/audit/export\\.(csv|ocsf|cef|json)$`));
       if (auditExportMatch && method === 'GET') {
         if (!(await requireAdmin(res, sessionUser, 'cp.audit.export'))) return;
         const format = auditExportMatch[1] as 'csv' | 'ocsf' | 'cef' | 'json';
@@ -3430,35 +3730,53 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           'Cache-Control': 'no-store',
         });
 
+        const writeChunkWithBackpressure = async (chunk: string): Promise<boolean> => {
+          if (res.destroyed || res.writableEnded) return false;
+          if (!res.write(chunk)) {
+            await new Promise<void>((resolveDrain) => {
+              const onDone = () => {
+                res.off('drain', onDone);
+                res.off('close', onDone);
+                resolveDrain();
+              };
+              res.once('drain', onDone);
+              res.once('close', onDone);
+            });
+          }
+          return !res.destroyed && !res.writableEnded;
+        };
+
         let exportedCount = 0;
         if (format === 'csv') {
-          res.write(`${AUDIT_CSV_HEADER}\n`);
-          exportedCount = engine.store.streamAuditEvents(engine.orgId, exportFilters, (batch) => {
-            res.write(`${batch.map((ev) => formatAuditCsvRow(ev)).join('\n')}\n`);
-          });
+          await writeChunkWithBackpressure(`${AUDIT_CSV_HEADER}\n`);
+          exportedCount = await engine.store.streamAuditEventsAsync(engine.orgId, exportFilters, async (batch) =>
+            writeChunkWithBackpressure(`${batch.map((ev) => formatAuditCsvRow(ev)).join('\n')}\n`),
+          );
         } else if (format === 'ocsf') {
-          exportedCount = engine.store.streamAuditEvents(engine.orgId, exportFilters, (batch) => {
-            res.write(`${batch.map((ev) => JSON.stringify(toOcsfEvent(ev))).join('\n')}\n`);
-          });
+          exportedCount = await engine.store.streamAuditEventsAsync(engine.orgId, exportFilters, async (batch) =>
+            writeChunkWithBackpressure(`${batch.map((ev) => JSON.stringify(toOcsfEvent(ev))).join('\n')}\n`),
+          );
         } else if (format === 'cef') {
-          exportedCount = engine.store.streamAuditEvents(engine.orgId, exportFilters, (batch) => {
-            res.write(`${batch.map((ev) => toCefLine(ev)).join('\n')}\n`);
-          });
+          exportedCount = await engine.store.streamAuditEventsAsync(engine.orgId, exportFilters, async (batch) =>
+            writeChunkWithBackpressure(`${batch.map((ev) => toCefLine(ev)).join('\n')}\n`),
+          );
         } else {
           const chainSummary = engine.store.getAuditChainSummary(engine.orgId);
-          res.write(
+          await writeChunkWithBackpressure(
             `{"orgId":${JSON.stringify(engine.orgId)},"exportedAt":${JSON.stringify(new Date().toISOString())},"auditChain":${JSON.stringify(chainSummary)},"events":[`,
           );
           let first = true;
-          exportedCount = engine.store.streamAuditEvents(engine.orgId, exportFilters, (batch) => {
+          exportedCount = await engine.store.streamAuditEventsAsync(engine.orgId, exportFilters, async (batch) => {
+            const pieces: string[] = [];
             for (const ev of batch) {
-              res.write(`${first ? '' : ','}${JSON.stringify(ev)}`);
+              pieces.push(`${first ? '' : ','}${JSON.stringify(ev)}`);
               first = false;
             }
+            return writeChunkWithBackpressure(pieces.join(''));
           });
-          res.write(']}');
+          await writeChunkWithBackpressure(']}');
         }
-        res.end();
+        if (!res.writableEnded) res.end();
 
         // Record immutable compliance audit trail entry for the export itself
         engine.store.appendAuditEvent({
@@ -3516,7 +3834,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Render Artifact as zero-exfil sandboxed HTML (for same-origin <iframe sandbox="allow-scripts">)
-      const artRenderMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/render$`));
+      const artRenderMatch = pathname.match(new RegExp(`^${orgPrefixRe}/artifacts/([^/]+)/render$`));
       if (artRenderMatch && method === 'GET') {
         const artId = decodeURIComponent(artRenderMatch[1]!);
         const detail = engine.getArtifactForUser(artId, sessionUser.id);
@@ -3540,7 +3858,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Export Artifact in air-gapped downloadable format
-      const artExportMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/export$`));
+      const artExportMatch = pathname.match(new RegExp(`^${orgPrefixRe}/artifacts/([^/]+)/export$`));
       if (artExportMatch && method === 'GET') {
         const artId = decodeURIComponent(artExportMatch[1]!);
         const rawFmt = (url.searchParams.get('format') ?? 'md').toLowerCase();
@@ -3559,7 +3877,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Artifact Versions
-      const artVersionsMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/versions$`));
+      const artVersionsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/artifacts/([^/]+)/versions$`));
       if (artVersionsMatch && method === 'GET') {
         const artId = decodeURIComponent(artVersionsMatch[1]!);
         const detail = engine.getArtifactForUser(artId, sessionUser.id);
@@ -3567,7 +3885,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Artifact Comments
-      const artCommentsMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)/comments$`));
+      const artCommentsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/artifacts/([^/]+)/comments$`));
       if (artCommentsMatch && method === 'POST') {
         const artId = decodeURIComponent(artCommentsMatch[1]!);
         const body = await readJson(req);
@@ -3576,7 +3894,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Artifact Get / Patch
-      const artSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/artifacts/([^/]+)$`));
+      const artSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/artifacts/([^/]+)$`));
       if (artSingleMatch && method === 'GET') {
         const artId = decodeURIComponent(artSingleMatch[1]!);
         const detail = engine.getArtifactForUser(artId, sessionUser.id);
@@ -3598,7 +3916,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Computer 2.0 Interactive Input (strictly gated by single-holder Takeover Lock)
-      const compInputMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/computer/input$`));
+      const compInputMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/computer/input$`));
       if (compInputMatch && method === 'POST') {
         const botId = decodeURIComponent(compInputMatch[1]!);
         const body = await readJson(req);
@@ -3623,7 +3941,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Computer 2.0 Live Sandbox Files List & Read
-      const compFilesMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/computer/files$`));
+      const compFilesMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/computer/files$`));
       if (compFilesMatch && method === 'GET') {
         const botId = decodeURIComponent(compFilesMatch[1]!);
         const scopeKey = url.searchParams.get('scopeKey') || `user_${sessionUser.id}`;
@@ -3632,7 +3950,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { botId, scopeKey, dir, files }, req);
       }
 
-      const compFileMatch = pathname.match(new RegExp(`^${orgPrefix}/bots/([^/]+)/computer/file$`));
+      const compFileMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bots/([^/]+)/computer/file$`));
       if (compFileMatch && method === 'GET') {
         const botId = decodeURIComponent(compFileMatch[1]!);
         const scopeKey = url.searchParams.get('scopeKey') || `user_${sessionUser.id}`;
@@ -3645,7 +3963,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       }
 
       // Resolve Proactive Computer Takeover Request
-      const takeoverResolveMatch = pathname.match(new RegExp(`^${orgPrefix}/takeovers/([^/]+)/resolve$`));
+      const takeoverResolveMatch = pathname.match(new RegExp(`^${orgPrefixRe}/takeovers/([^/]+)/resolve$`));
       if (takeoverResolveMatch && method === 'POST') {
         const takeoverId = decodeURIComponent(takeoverResolveMatch[1]!);
         const body = await readJson(req);
@@ -3676,18 +3994,18 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           scope: body.scope === 'org' || body.scope === 'bot' ? body.scope : 'personal',
           botId: body.botId ? String(body.botId) : undefined,
           ownerUserId: sessionUser.id,
-          proposedByBot: body.proposedByBot === true,
+          proposedByBot: Boolean(body.proposedByBot),
         });
         return sendJson(res, 201, { skill }, req);
       }
 
-      const skillApproveMatch = pathname.match(new RegExp(`^${orgPrefix}/skills/([^/]+)/approve$`));
+      const skillApproveMatch = pathname.match(new RegExp(`^${orgPrefixRe}/skills/([^/]+)/approve$`));
       if (skillApproveMatch && method === 'POST') {
         const skill = engine.approveSkill(decodeURIComponent(skillApproveMatch[1]!), sessionUser.id);
         return sendJson(res, 200, { skill }, req);
       }
 
-      const skillSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/skills/([^/]+)$`));
+      const skillSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/skills/([^/]+)$`));
       if (skillSingleMatch && method === 'PATCH') {
         const body = await readJson(req);
         const skill = engine.updateSkill(decodeURIComponent(skillSingleMatch[1]!), sessionUser.id, {
@@ -3729,7 +4047,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 201, { login }, req);
       }
 
-      const loginFillMatch = pathname.match(new RegExp(`^${orgPrefix}/browser-logins/([^/]+)/fill$`));
+      const loginFillMatch = pathname.match(new RegExp(`^${orgPrefixRe}/browser-logins/([^/]+)/fill$`));
       if (loginFillMatch && method === 'POST') {
         const body = await readJson(req);
         const botId = String(body.botId ?? '').trim();
@@ -3769,7 +4087,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      const status =
+      const isForbidden =
         msg.includes('DENIED') ||
         msg.includes('UNAUTHORIZED') ||
         msg.includes('NOT_AUTHORIZED') ||
@@ -3782,13 +4100,50 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         msg.includes('TAKEOVER_REQUIRED') ||
         msg.includes('SANDBOX_PATH_ESCAPE') ||
         msg.includes('BOT_NOT_ACCESSIBLE') ||
-        msg.includes('SSRF_BLOCKED') ||
-        msg.includes('ADMIN_ONLY')
-          ? 403
-          : 400;
-      sendProblem(res, status, 'REQUEST_ERROR', msg);
+        msg.includes('BOT_NOT_IN_CHANNEL') ||
+        msg.includes('SSRF_') ||
+        msg.includes('ADMIN_ONLY') ||
+        msg.includes('ADMIN_REQUIRED') ||
+        msg.includes('BOT_OWNER_REQUIRED') ||
+        msg.includes('HTTPS_REQUIRED') ||
+        msg.includes('SSO_ONLY_ACCOUNT');
+      if (isForbidden) {
+        sendProblem(res, 403, 'REQUEST_ERROR', msg);
+        return;
+      }
+      const isSystemError =
+        err instanceof TypeError ||
+        err instanceof RangeError ||
+        err instanceof ReferenceError ||
+        /^(?:SQLITE_|ERR_|ENOENT|EACCES|EPERM|ECONN|ETIMEDOUT|ENOTFOUND|EBUSY|EPIPE)/.test(msg);
+      const isClientDomainError =
+        !isSystemError &&
+        (err instanceof SyntaxError || /^[A-Z][A-Z0-9_]{2,}(?::|$)/.test(msg));
+      if (isClientDomainError) {
+        sendProblem(res, 400, 'REQUEST_ERROR', msg);
+        return;
+      }
+      sendProblem(res, 500, 'INTERNAL_ERROR', 'An unexpected internal error occurred.');
     }
   });
+
+  server.on('close', closeSseClients);
+  (server as Server & { closeSseClients?: () => void }).closeSseClients = closeSseClients;
+  return server;
+}
+
+function appendVaryHeader(res: ServerResponse, token: string): void {
+  const existing = res.getHeader('Vary');
+  const existingList = Array.isArray(existing)
+    ? existing.join(',').split(',')
+    : typeof existing === 'string'
+      ? existing.split(',')
+      : [];
+  const normalized = existingList.map((s) => s.trim()).filter(Boolean);
+  if (!normalized.some((v) => v.toLowerCase() === token.toLowerCase())) {
+    normalized.push(token);
+  }
+  res.setHeader('Vary', normalized.join(', '));
 }
 
 function extractBearer(req: IncomingMessage): string {
@@ -3796,17 +4151,30 @@ function extractBearer(req: IncomingMessage): string {
   return auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 }
 
+function safeEqualUtf8(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown, req?: IncomingMessage): void {
   const raw = JSON.stringify(body);
   const acceptEncoding = String(req?.headers['accept-encoding'] ?? '');
   if (raw.length >= 4096 && /\bgzip\b/i.test(acceptEncoding)) {
-    const gz = gzipSync(Buffer.from(raw, 'utf8'), { level: 5 });
-    res.writeHead(status, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Encoding': 'gzip',
-      Vary: 'Accept-Encoding',
+    gzip(Buffer.from(raw, 'utf8'), { level: 5 }, (err, gz) => {
+      if (res.writableEnded) return;
+      if (err || !gz) {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(raw);
+        return;
+      }
+      appendVaryHeader(res, 'Accept-Encoding');
+      res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip',
+      });
+      res.end(gz);
     });
-    res.end(gz);
     return;
   }
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });

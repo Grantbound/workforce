@@ -17,8 +17,10 @@ import type {
   ChannelMessage,
   ChannelPermissions,
   ComputerTakeoverRequest,
+  CredentialKind,
   ExternalSenderPolicy,
   HumanDecision,
+  InitiatorKind,
   MemoryItem,
   MemoryScope,
   MemoryStatus,
@@ -107,6 +109,16 @@ export interface WorkforceBackupSnapshot {
   vaultSecrets?: SecretRecord[];
   messagingBridges?: MessagingBridgeConfig[];
   kvState?: Record<string, unknown>;
+  tasks?: WorkforceTask[];
+  subagentRuns?: SubagentRunRecord[];
+  humanDecisions?: HumanDecision[];
+  userWatchtowerPrefs?: Array<{ userId: string; globalVisibility: WatchtowerVisibility }>;
+  artifacts?: WorkforceArtifact[];
+  artifactVersions?: ArtifactVersion[];
+  artifactComments?: ArtifactComment[];
+  computerTakeoverRequests?: ComputerTakeoverRequest[];
+  skills?: WorkforceSkill[];
+  browserLogins?: BrowserLoginEntry[];
 }
 
 /**
@@ -164,19 +176,38 @@ export class WorkforceStore {
     return cached;
   }
 
+  private txDepth = 0;
+
   transaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+    const depth = this.txDepth;
+    if (depth === 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+    } else {
+      this.db.exec(`SAVEPOINT wf_sp_${depth}`);
+    }
+    this.txDepth = depth + 1;
     try {
       const result = fn();
-      this.db.exec('COMMIT');
+      if (depth === 0) {
+        this.db.exec('COMMIT');
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT wf_sp_${depth}`);
+      }
       return result;
     } catch (err) {
       try {
-        this.db.exec('ROLLBACK');
+        if (depth === 0) {
+          this.db.exec('ROLLBACK');
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT wf_sp_${depth}`);
+          this.db.exec(`RELEASE SAVEPOINT wf_sp_${depth}`);
+        }
       } catch {
         // ignore rollback error if not in tx
       }
       throw err;
+    } finally {
+      this.txDepth = depth;
     }
   }
 
@@ -766,6 +797,30 @@ export class WorkforceStore {
         this.ensureColumn('ws_routines', 'thread_routing', "TEXT NOT NULL DEFAULT 'same_thread'");
       });
 
+      // Ensure auxiliary tables, approval provenance columns, and composite indexes exist on every boot
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS ws_push_subscriptions (
+          id TEXT PRIMARY KEY,
+          org_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          endpoint TEXT NOT NULL UNIQUE,
+          p256dh TEXT NOT NULL,
+          auth TEXT NOT NULL,
+          user_agent TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ws_push_subs_org_user ON ws_push_subscriptions (org_id, user_id);
+        CREATE INDEX IF NOT EXISTS idx_ws_artifacts_org_kind ON ws_artifacts (org_id, kind, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ws_messages_org_chan_created ON ws_messages (org_id, channel_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_ws_approvals_org_status_created ON ws_pending_approvals (org_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_ws_audit_org_seq ON ws_audit_events (org_id, seq);
+        CREATE INDEX IF NOT EXISTS idx_ws_bot_shares_org_bot ON ws_bot_shares (org_id, bot_id);
+        CREATE INDEX IF NOT EXISTS idx_ws_tasks_org_chan_updated ON ws_tasks (org_id, channel_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ws_memories_org_bot_scope ON ws_memories (org_id, bot_id, scope);
+      `);
+      this.ensureColumn('ws_pending_approvals', 'initiator_kind', "TEXT NOT NULL DEFAULT 'person'");
+      this.ensureColumn('ws_pending_approvals', 'credential_kind', "TEXT NOT NULL DEFAULT 'local_session'");
+
       this.db.exec('PRAGMA user_version = 7');
     });
   }
@@ -795,7 +850,16 @@ export class WorkforceStore {
     }
   }
 
+  checkpointWal(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Ignore checkpoint errors for :memory: databases or read-only handles
+    }
+  }
+
   close(): void {
+    this.checkpointWal();
     this.stmtCache.clear();
     this.db.close();
   }
@@ -957,14 +1021,15 @@ export class WorkforceStore {
   }
 
   listGroups(orgId: string): WorkforceGroup[] {
-    const rows = this.db
-      .prepare('SELECT * FROM ws_groups WHERE org_id = ? ORDER BY name ASC')
-      .all(orgId) as Record<string, unknown>[];
+    const rows = this.stmt('SELECT * FROM ws_groups WHERE org_id = ? ORDER BY name ASC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
     return rows.map((r) => this.mapGroup(r));
   }
 
   deleteGroup(orgId: string, groupId: string): boolean {
-    const info = this.db.prepare('DELETE FROM ws_groups WHERE org_id = ? AND (id = ? OR slug = ?)').run(orgId, groupId, groupId);
+    const info = this.stmt('DELETE FROM ws_groups WHERE org_id = ? AND (id = ? OR slug = ?)').run(orgId, groupId, groupId);
     return Number(info.changes) > 0;
   }
 
@@ -998,14 +1063,12 @@ export class WorkforceStore {
 
   // --- Bots ---
   saveBot(bot: BotProfile): void {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO ws_bots
-         (id, org_id, name, slug, kind, owner_user_id, role_prompt, model_endpoint_id, egress_policy, egress_allowlist_json,
-          allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, default_watchtower_visibility, subagent_limits_json, runtime_kind, remote_agui_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_bots
+       (id, org_id, name, slug, kind, owner_user_id, role_prompt, model_endpoint_id, egress_policy, egress_allowlist_json,
+        allowed_capabilities_json, daily_budget_usd, daily_budget_tokens, frozen, default_watchtower_visibility, subagent_limits_json, runtime_kind, remote_agui_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
         bot.id,
         bot.orgId,
         bot.name,
@@ -1143,17 +1206,17 @@ export class WorkforceStore {
   }
 
   deleteBotShare(orgId: string, shareId: string): boolean {
-    const info = this.db.prepare('DELETE FROM ws_bot_shares WHERE org_id = ? AND id = ?').run(orgId, shareId);
+    const info = this.stmt('DELETE FROM ws_bot_shares WHERE org_id = ? AND id = ?').run(orgId, shareId);
     return Number(info.changes) > 0;
   }
 
   listBotShares(orgId: string, botId?: string): BotShare[] {
     const rows = botId
-      ? (this.db.prepare('SELECT * FROM ws_bot_shares WHERE org_id = ? AND bot_id = ?').all(orgId, botId) as Record<
+      ? (this.stmt('SELECT * FROM ws_bot_shares WHERE org_id = ? AND bot_id = ?').all(orgId, botId) as Record<
           string,
           unknown
         >[])
-      : (this.db.prepare('SELECT * FROM ws_bot_shares WHERE org_id = ?').all(orgId) as Record<string, unknown>[]);
+      : (this.stmt('SELECT * FROM ws_bot_shares WHERE org_id = ?').all(orgId) as Record<string, unknown>[]);
     return rows.map((r) => ({
       id: String(r.id),
       orgId: String(r.org_id),
@@ -1214,13 +1277,11 @@ export class WorkforceStore {
 
   // --- Channels & Messages ---
   saveChannel(channel: Channel): void {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO ws_channels
-         (id, org_id, name, description, kind, created_by_user_id, member_user_ids_json, bot_ids_json, permissions_json, task_id, parent_bot_id, watchtower_visibility, archived, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_channels
+       (id, org_id, name, description, kind, created_by_user_id, member_user_ids_json, bot_ids_json, permissions_json, task_id, parent_bot_id, watchtower_visibility, archived, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
         channel.id,
         channel.orgId,
         channel.name,
@@ -1362,9 +1423,9 @@ export class WorkforceStore {
   savePendingApproval(ap: PendingApproval): void {
     this.stmt(
       `INSERT OR REPLACE INTO ws_pending_approvals
-       (request_id, org_id, channel_id, run_id, bot_id, actor_user_id, approver_group, capability,
+       (request_id, org_id, channel_id, run_id, bot_id, actor_user_id, initiator_kind, credential_kind, approver_group, capability,
         input_json, input_hash, action_token, reason, guardrail_triggered, status, resolved_by_user_id, resolved_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       ap.requestId,
       ap.orgId,
@@ -1372,6 +1433,8 @@ export class WorkforceStore {
       ap.runId,
       ap.botId,
       ap.actorUserId,
+      ap.initiatorKind ?? 'person',
+      ap.credentialKind ?? 'local_session',
       ap.approverGroup ?? null,
       ap.capability,
       JSON.stringify(ap.input),
@@ -1420,6 +1483,8 @@ export class WorkforceStore {
       runId: String(r.run_id),
       botId: String(r.bot_id),
       actorUserId: String(r.actor_user_id),
+      initiatorKind: (r.initiator_kind ? String(r.initiator_kind) : 'person') as InitiatorKind,
+      credentialKind: (r.credential_kind ? String(r.credential_kind) : 'local_session') as CredentialKind,
       approverGroup: r.approver_group ? String(r.approver_group) : undefined,
       capability: String(r.capability),
       input: JSON.parse(String(r.input_json)) as Record<string, unknown>,
@@ -1734,6 +1799,11 @@ export class WorkforceStore {
     }));
   }
 
+  countSiemDlq(orgId: string): number {
+    const row = this.stmt('SELECT COUNT(*) AS cnt FROM ws_siem_dlq WHERE org_id = ?').get(orgId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   deleteSiemDlq(orgId: string, id: string): void {
     this.stmt('DELETE FROM ws_siem_dlq WHERE org_id = ? AND id = ?').run(orgId, id);
   }
@@ -1866,8 +1936,7 @@ export class WorkforceStore {
   appendAuditEvent(
     ev: Omit<AuditEvent, 'seq' | 'id' | 'prevHash' | 'eventHash' | 'createdAt'> & { id?: string; createdAt?: string },
   ): AuditEvent {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    const created = this.transaction(() => {
       const last = this.stmt('SELECT event_hash FROM ws_audit_events WHERE org_id = ? ORDER BY seq DESC LIMIT 1').get(
         ev.orgId,
       ) as { event_hash?: string } | undefined;
@@ -1915,7 +1984,6 @@ export class WorkforceStore {
         eventHash,
         createdAt,
       );
-      this.db.exec('COMMIT');
 
       const seq = Number(info.lastInsertRowid);
       const cached = this.auditChainCache.get(ev.orgId);
@@ -1931,7 +1999,7 @@ export class WorkforceStore {
         this.auditChainCache.delete(ev.orgId);
       }
 
-      const created: AuditEvent = {
+      return {
         seq,
         id,
         orgId: ev.orgId,
@@ -1949,17 +2017,14 @@ export class WorkforceStore {
         prevHash,
         eventHash,
         createdAt,
-      };
-      try {
-        this.onAuditEvent?.(created);
-      } catch {
-        // Non-blocking SIEM forwarder hook must never break audit ledger commit
-      }
-      return created;
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
+      } satisfies AuditEvent;
+    });
+    try {
+      this.onAuditEvent?.(created);
+    } catch {
+      // Non-blocking SIEM forwarder hook must never break audit ledger commit
     }
+    return created;
   }
 
   private mapAuditRow(r: Record<string, unknown>): AuditEvent {
@@ -2141,6 +2206,35 @@ export class WorkforceStore {
     }
     if (batch.length > 0) {
       onBatch(batch);
+    }
+    return total;
+  }
+
+  async streamAuditEventsAsync(
+    orgId: string,
+    filters: Parameters<WorkforceStore['streamAuditEvents']>[1],
+    onBatch: (batch: AuditEvent[]) => Promise<boolean | void> | boolean | void,
+    batchSize = 500,
+  ): Promise<number> {
+    const { where, params } = this.buildAuditFilterSql(orgId, filters);
+    const orderDir = filters.order === 'desc' ? 'DESC' : 'ASC';
+    const limitClause =
+      filters.limit && Number.isFinite(filters.limit) && filters.limit > 0 ? ' LIMIT ?' : '';
+    if (limitClause) params.push(Math.floor(filters.limit!));
+    const statement = this.db.prepare(`SELECT * FROM ws_audit_events WHERE ${where} ORDER BY seq ${orderDir}${limitClause}`);
+    let batch: AuditEvent[] = [];
+    let total = 0;
+    for (const raw of statement.iterate(...params)) {
+      batch.push(this.mapAuditRow(raw as Record<string, unknown>));
+      total += 1;
+      if (batch.length >= batchSize) {
+        const cont = await onBatch(batch);
+        batch = [];
+        if (cont === false) return total;
+      }
+    }
+    if (batch.length > 0) {
+      await onBatch(batch);
     }
     return total;
   }
@@ -2376,6 +2470,70 @@ export class WorkforceStore {
       >[]
     ).map((r) => this.mapCheckpoint(r));
 
+    const userWatchtowerPrefs = (
+      this.stmt('SELECT user_id, global_visibility FROM ws_user_watchtower_prefs WHERE org_id = ?').all(orgId) as Array<{
+        user_id: string;
+        global_visibility: string;
+      }>
+    )
+      .filter(
+        (r) =>
+          r.global_visibility === 'none' ||
+          r.global_visibility === 'metadata' ||
+          r.global_visibility === 'read' ||
+          r.global_visibility === 'read_reply',
+      )
+      .map((r) => ({
+        userId: String(r.user_id),
+        globalVisibility: String(r.global_visibility) as WatchtowerVisibility,
+      }));
+
+    const artifacts = (
+      this.stmt('SELECT * FROM ws_artifacts WHERE org_id = ? ORDER BY updated_at DESC').all(orgId) as Record<
+        string,
+        unknown
+      >[]
+    ).map((r) => this.mapArtifact(r));
+    const artifactVersions: ArtifactVersion[] = [];
+    const artifactComments: ArtifactComment[] = [];
+    for (const art of artifacts) {
+      artifactVersions.push(...this.listArtifactVersions(art.id));
+      artifactComments.push(...this.listArtifactComments(art.id));
+    }
+
+    const allTaskRows = this.stmt('SELECT * FROM ws_tasks WHERE org_id = ? ORDER BY updated_at DESC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    const allTasks: WorkforceTask[] = [];
+    if (allTaskRows.length > 0) {
+      const stepsByTask = new Map<string, WorkforceTaskStep[]>();
+      const taskIds = allTaskRows.map((r) => String(r.id));
+      for (let i = 0; i < taskIds.length; i += 400) {
+        const chunk = taskIds.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const stepRows = this.db
+          .prepare(`SELECT * FROM ws_task_steps WHERE task_id IN (${placeholders}) ORDER BY order_index ASC`)
+          .all(...chunk) as Record<string, unknown>[];
+        for (const sr of stepRows) {
+          const step = this.mapTaskStep(sr);
+          const list = stepsByTask.get(step.taskId);
+          if (list) list.push(step);
+          else stepsByTask.set(step.taskId, [step]);
+        }
+      }
+      for (const r of allTaskRows) {
+        allTasks.push(this.mapTask(r, stepsByTask.get(String(r.id)) ?? []));
+      }
+    }
+
+    const allSubagentRuns = (
+      this.stmt('SELECT * FROM ws_subagent_runs WHERE org_id = ? ORDER BY started_at DESC').all(orgId) as Record<
+        string,
+        unknown
+      >[]
+    ).map((r) => this.mapSubagentRun(r));
+
     return {
       orgId,
       exportedAt: new Date().toISOString(),
@@ -2411,30 +2569,73 @@ export class WorkforceStore {
       vaultSecrets: this.listVaultSecrets(orgId),
       messagingBridges: this.listMessagingBridges(orgId),
       kvState: this.listKvState(orgId),
+      tasks: allTasks,
+      subagentRuns: allSubagentRuns,
+      humanDecisions: this.listHumanDecisions(orgId),
+      userWatchtowerPrefs,
+      artifacts,
+      artifactVersions,
+      artifactComments,
+      computerTakeoverRequests: this.listComputerTakeoverRequests(orgId),
+      skills: this.listSkills(orgId),
+      browserLogins: this.listBrowserLogins(orgId),
     };
   }
 
   importSnapshot(snap: WorkforceBackupSnapshot): void {
+    const assertSameOrg = (recordOrgId: string | undefined, kind: string): void => {
+      if (recordOrgId !== snap.orgId) {
+        throw new Error(
+          `BACKUP_ORG_MISMATCH: Snapshot ${kind} record orgId "${String(recordOrgId)}" does not match snapshot orgId "${snap.orgId}".`,
+        );
+      }
+    };
     this.transaction(() => {
       for (const u of snap.users) {
+        assertSameOrg(u.orgId, 'user');
         this.upsertUser(u);
         const hash = snap.userPasswordHashes?.[u.id];
         if (hash) this.setUserPasswordHash(u.id, hash);
       }
-      for (const g of snap.groups ?? []) this.saveGroup(g);
-      for (const b of snap.bots) this.saveBot(b);
-      for (const s of snap.shares) this.saveBotShare(s);
-      for (const c of snap.channels) this.saveChannel(c);
-      for (const gr of snap.channelGuardrails ?? []) this.setChannelGuardrail(gr);
+      for (const g of snap.groups ?? []) {
+        assertSameOrg(g.orgId, 'group');
+        this.saveGroup(g);
+      }
+      for (const b of snap.bots) {
+        assertSameOrg(b.orgId, 'bot');
+        this.saveBot(b);
+      }
+      for (const s of snap.shares) {
+        assertSameOrg(s.orgId, 'bot_share');
+        this.saveBotShare(s);
+      }
+      for (const c of snap.channels) {
+        assertSameOrg(c.orgId, 'channel');
+        this.saveChannel(c);
+      }
+      for (const gr of snap.channelGuardrails ?? []) {
+        assertSameOrg(gr.orgId, 'channel_guardrail');
+        this.setChannelGuardrail(gr);
+      }
       for (const m of snap.messages) {
+        assertSameOrg(m.orgId, 'message');
         this.stmt(
           `INSERT OR IGNORE INTO ws_messages (id, org_id, channel_id, author_id, author_type, author_name, content, run_id, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(m.id, m.orgId, m.channelId, m.authorId, m.authorType, m.authorName, m.content, m.runId ?? null, m.createdAt);
       }
-      for (const ap of snap.pendingApprovals ?? []) this.savePendingApproval(ap);
-      for (const mem of snap.memories) this.saveMemory(mem);
-      for (const cp of snap.checkpoints ?? []) this.saveCheckpoint(cp);
+      for (const ap of snap.pendingApprovals ?? []) {
+        assertSameOrg(ap.orgId, 'pending_approval');
+        this.savePendingApproval(ap);
+      }
+      for (const mem of snap.memories) {
+        assertSameOrg(mem.orgId, 'memory');
+        this.saveMemory(mem);
+      }
+      for (const cp of snap.checkpoints ?? []) {
+        assertSameOrg(cp.orgId, 'checkpoint');
+        this.saveCheckpoint(cp);
+      }
       if (snap.auditEvents && snap.auditEvents.length > 0) {
         // Restore complete hash-chained audit ledger atomically so chain integrity verifies intact
         this.stmt('DELETE FROM ws_audit_events WHERE org_id = ?').run(snap.orgId);
@@ -2446,6 +2647,7 @@ export class WorkforceStore {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const ev of ordered) {
+          assertSameOrg(ev.orgId, 'audit_event');
           ins.run(
             ev.id,
             ev.orgId,
@@ -2467,8 +2669,12 @@ export class WorkforceStore {
         }
         this.auditChainCache.delete(snap.orgId);
       }
-      for (const r of snap.routines ?? []) this.saveRoutine(r);
+      for (const r of snap.routines ?? []) {
+        assertSameOrg(r.orgId, 'routine');
+        this.saveRoutine(r);
+      }
       for (const ep of snap.modelEndpoints ?? []) {
+        assertSameOrg(ep.orgId, 'model_endpoint');
         this.stmt(
           `INSERT OR REPLACE INTO ws_model_endpoints (
             id, org_id, label, provider, model, base_url, secret_name,
@@ -2489,12 +2695,71 @@ export class WorkforceStore {
           ep.createdAt,
         );
       }
-      for (const sec of snap.vaultSecrets ?? []) this.saveVaultSecret(sec);
-      for (const br of snap.messagingBridges ?? []) this.saveMessagingBridge(br);
+      for (const sec of snap.vaultSecrets ?? []) {
+        assertSameOrg(sec.orgId, 'vault_secret');
+        this.saveVaultSecret(sec);
+      }
+      for (const br of snap.messagingBridges ?? []) {
+        assertSameOrg(br.orgId, 'messaging_bridge');
+        this.saveMessagingBridge(br);
+      }
       if (snap.kvState) {
         for (const [namespace, val] of Object.entries(snap.kvState)) {
           this.saveKvState(snap.orgId, namespace, val);
         }
+      }
+      for (const task of snap.tasks ?? []) {
+        assertSameOrg(task.orgId, 'task');
+        this.saveTask(task);
+      }
+      for (const sa of snap.subagentRuns ?? []) {
+        assertSameOrg(sa.orgId, 'subagent_run');
+        this.saveSubagentRun(sa);
+      }
+      for (const hd of snap.humanDecisions ?? []) {
+        assertSameOrg(hd.orgId, 'human_decision');
+        this.saveHumanDecision(hd);
+      }
+      for (const pref of snap.userWatchtowerPrefs ?? []) {
+        this.setUserWatchtowerVisibility(snap.orgId, pref.userId, pref.globalVisibility);
+      }
+      const importedArtifactIds = new Set<string>();
+      for (const art of snap.artifacts ?? []) {
+        assertSameOrg(art.orgId, 'artifact');
+        importedArtifactIds.add(art.id);
+        this.saveArtifact(art);
+      }
+      for (const ver of snap.artifactVersions ?? []) {
+        if (!importedArtifactIds.has(ver.artifactId) && !this.getArtifact(ver.artifactId, snap.orgId)) {
+          throw new Error(
+            `BACKUP_ORG_MISMATCH: Snapshot artifact_version references unknown or cross-org artifact "${ver.artifactId}".`,
+          );
+        }
+        this.stmt(
+          `INSERT OR REPLACE INTO ws_artifact_versions
+           (id, artifact_id, version, content, change_note, created_by_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(ver.id, ver.artifactId, ver.version, ver.content, ver.changeNote ?? null, ver.createdById, ver.createdAt);
+      }
+      for (const cm of snap.artifactComments ?? []) {
+        assertSameOrg(cm.orgId, 'artifact_comment');
+        this.stmt(
+          `INSERT OR REPLACE INTO ws_artifact_comments
+           (id, artifact_id, org_id, author_user_id, author_name, content, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(cm.id, cm.artifactId, cm.orgId, cm.authorUserId, cm.authorName, cm.content, cm.createdAt);
+      }
+      for (const req of snap.computerTakeoverRequests ?? []) {
+        assertSameOrg(req.orgId, 'computer_takeover_request');
+        this.saveComputerTakeoverRequest(req);
+      }
+      for (const skill of snap.skills ?? []) {
+        assertSameOrg(skill.orgId, 'skill');
+        this.saveSkill(skill);
+      }
+      for (const bl of snap.browserLogins ?? []) {
+        assertSameOrg(bl.orgId, 'browser_login');
+        this.saveBrowserLogin(bl);
       }
     });
   }
@@ -2754,22 +3019,6 @@ export class WorkforceStore {
     };
   }
 
-  private ensurePushTable(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS ws_push_subscriptions (
-        id TEXT PRIMARY KEY,
-        org_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        endpoint TEXT NOT NULL UNIQUE,
-        p256dh TEXT NOT NULL,
-        auth TEXT NOT NULL,
-        user_agent TEXT,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_ws_push_subs_org_user ON ws_push_subscriptions (org_id, user_id);
-    `);
-  }
-
   savePushSubscription(sub: {
     id: string;
     orgId: string;
@@ -2780,20 +3029,17 @@ export class WorkforceStore {
     userAgent?: string;
     createdAt?: string;
   }): void {
-    this.ensurePushTable();
     const createdAt = sub.createdAt ?? new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO ws_push_subscriptions (id, org_id, user_id, endpoint, p256dh, auth, user_agent, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(endpoint) DO UPDATE SET
-           org_id = excluded.org_id,
-           user_id = excluded.user_id,
-           p256dh = excluded.p256dh,
-           auth = excluded.auth,
-           user_agent = excluded.user_agent`,
-      )
-      .run(sub.id, sub.orgId, sub.userId, sub.endpoint, sub.p256dh, sub.auth, sub.userAgent ?? null, createdAt);
+    this.stmt(
+      `INSERT INTO ws_push_subscriptions (id, org_id, user_id, endpoint, p256dh, auth, user_agent, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET
+         org_id = excluded.org_id,
+         user_id = excluded.user_id,
+         p256dh = excluded.p256dh,
+         auth = excluded.auth,
+         user_agent = excluded.user_agent`,
+    ).run(sub.id, sub.orgId, sub.userId, sub.endpoint, sub.p256dh, sub.auth, sub.userAgent ?? null, createdAt);
   }
 
   listPushSubscriptions(
@@ -2809,10 +3055,9 @@ export class WorkforceStore {
     userAgent?: string;
     createdAt: string;
   }> {
-    this.ensurePushTable();
-    const rows = this.db
-      .prepare('SELECT * FROM ws_push_subscriptions WHERE org_id = ? ORDER BY created_at DESC')
-      .all(orgId) as Record<string, unknown>[];
+    const rows = this.stmt('SELECT * FROM ws_push_subscriptions WHERE org_id = ? ORDER BY created_at DESC').all(
+      orgId,
+    ) as Record<string, unknown>[];
     const allow = userIds && userIds.length > 0 ? new Set(userIds) : undefined;
     return rows
       .filter((r) => !allow || allow.has(String(r.user_id)))
@@ -2828,11 +3073,19 @@ export class WorkforceStore {
       }));
   }
 
-  deletePushSubscription(endpoint: string, orgId?: string): boolean {
-    this.ensurePushTable();
-    const res = orgId
-      ? this.db.prepare('DELETE FROM ws_push_subscriptions WHERE endpoint = ? AND org_id = ?').run(endpoint, orgId)
-      : this.db.prepare('DELETE FROM ws_push_subscriptions WHERE endpoint = ?').run(endpoint);
+  deletePushSubscription(endpoint: string, orgId?: string, userId?: string): boolean {
+    const res =
+      orgId && userId
+        ? this.stmt('DELETE FROM ws_push_subscriptions WHERE endpoint = ? AND org_id = ? AND user_id = ?').run(
+            endpoint,
+            orgId,
+            userId,
+          )
+        : orgId
+          ? this.stmt('DELETE FROM ws_push_subscriptions WHERE endpoint = ? AND org_id = ?').run(endpoint, orgId)
+          : userId
+            ? this.stmt('DELETE FROM ws_push_subscriptions WHERE endpoint = ? AND user_id = ?').run(endpoint, userId)
+            : this.stmt('DELETE FROM ws_push_subscriptions WHERE endpoint = ?').run(endpoint);
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -2891,12 +3144,8 @@ export class WorkforceStore {
     });
   }
 
-  private listTaskSteps(taskId: string): WorkforceTaskStep[] {
-    const rows = this.stmt('SELECT * FROM ws_task_steps WHERE task_id = ? ORDER BY order_index ASC').all(taskId) as Record<
-      string,
-      unknown
-    >[];
-    return rows.map((r) => ({
+  private mapTaskStep(r: Record<string, unknown>): WorkforceTaskStep {
+    return {
       id: String(r.id),
       taskId: String(r.task_id),
       orderIndex: Number(r.order_index),
@@ -2910,10 +3159,18 @@ export class WorkforceStore {
       summary: r.summary ? String(r.summary) : undefined,
       startedAt: r.started_at ? String(r.started_at) : undefined,
       completedAt: r.completed_at ? String(r.completed_at) : undefined,
-    }));
+    };
   }
 
-  private mapTask(r: Record<string, unknown>): WorkforceTask {
+  private listTaskSteps(taskId: string): WorkforceTaskStep[] {
+    const rows = this.stmt('SELECT * FROM ws_task_steps WHERE task_id = ? ORDER BY order_index ASC').all(taskId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapTaskStep(r));
+  }
+
+  private mapTask(r: Record<string, unknown>, preloadedSteps?: WorkforceTaskStep[]): WorkforceTask {
     const id = String(r.id);
     return {
       id,
@@ -2929,7 +3186,7 @@ export class WorkforceStore {
       planApprovedAt: r.plan_approved_at ? String(r.plan_approved_at) : undefined,
       guardrailTriggered: Number(r.guardrail_triggered ?? 0) === 1,
       estimatedUsd: Number(r.estimated_usd ?? 0),
-      steps: this.listTaskSteps(id),
+      steps: preloadedSteps ?? this.listTaskSteps(id),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
       completedAt: r.completed_at ? String(r.completed_at) : undefined,
@@ -2962,7 +3219,20 @@ export class WorkforceStore {
       orgId,
       Math.max(1, Math.min(500, limit)),
     ) as Record<string, unknown>[];
-    return rows.map((r) => this.mapTask(r));
+    if (rows.length === 0) return [];
+    const taskIds = rows.map((r) => String(r.id));
+    const placeholders = taskIds.map(() => '?').join(', ');
+    const stepRows = this.db
+      .prepare(`SELECT * FROM ws_task_steps WHERE task_id IN (${placeholders}) ORDER BY order_index ASC`)
+      .all(...taskIds) as Record<string, unknown>[];
+    const stepsByTask = new Map<string, WorkforceTaskStep[]>();
+    for (const sr of stepRows) {
+      const step = this.mapTaskStep(sr);
+      const list = stepsByTask.get(step.taskId);
+      if (list) list.push(step);
+      else stepsByTask.set(step.taskId, [step]);
+    }
+    return rows.map((r) => this.mapTask(r, stepsByTask.get(String(r.id)) ?? []));
   }
 
   saveSubagentRun(run: SubagentRunRecord): void {
@@ -3245,25 +3515,20 @@ export class WorkforceStore {
 
   listArtifacts(orgId: string, filter?: { channelId?: string; kind?: string; limit?: number }): WorkforceArtifact[] {
     const limit = Math.max(1, Math.min(500, filter?.limit ?? 200));
-    let rows: Record<string, unknown>[];
+    const clauses = ['org_id = ?'];
+    const params: Array<string | number> = [orgId];
     if (filter?.channelId) {
-      rows = this.stmt('SELECT * FROM ws_artifacts WHERE org_id = ? AND channel_id = ? ORDER BY updated_at DESC LIMIT ?').all(
-        orgId,
-        filter.channelId,
-        limit,
-      ) as Record<string, unknown>[];
-    } else if (filter?.kind) {
-      rows = this.stmt('SELECT * FROM ws_artifacts WHERE org_id = ? AND kind = ? ORDER BY updated_at DESC LIMIT ?').all(
-        orgId,
-        filter.kind,
-        limit,
-      ) as Record<string, unknown>[];
-    } else {
-      rows = this.stmt('SELECT * FROM ws_artifacts WHERE org_id = ? ORDER BY updated_at DESC LIMIT ?').all(
-        orgId,
-        limit,
-      ) as Record<string, unknown>[];
+      clauses.push('channel_id = ?');
+      params.push(filter.channelId);
     }
+    if (filter?.kind) {
+      clauses.push('kind = ?');
+      params.push(filter.kind);
+    }
+    params.push(limit);
+    const rows = this.stmt(
+      `SELECT * FROM ws_artifacts WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
+    ).all(...params) as Record<string, unknown>[];
     return rows.map((r) => this.mapArtifact(r));
   }
 

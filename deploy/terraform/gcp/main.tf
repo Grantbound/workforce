@@ -10,6 +10,10 @@ terraform {
       source  = "hashicorp/google"
       version = "~> 6.0"
     }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = "~> 6.0"
+    }
   }
 }
 
@@ -65,6 +69,11 @@ variable "access_policy_id" {
 }
 
 provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+
+provider "google-beta" {
   project = var.project_id
   region  = var.region
 }
@@ -128,6 +137,27 @@ resource "google_compute_global_forwarding_rule" "psc_google_apis" {
   load_balancing_scheme = ""
 }
 
+resource "google_dns_managed_zone" "psc_googleapis" {
+  name        = "grantbound-psc-googleapis"
+  dns_name    = "googleapis.com."
+  description = "Route Google APIs over Private Service Connect inside Grantbound private VPC"
+  visibility  = "private"
+
+  private_visibility_config {
+    networks {
+      network_url = google_compute_network.grantbound.id
+    }
+  }
+}
+
+resource "google_dns_record_set" "psc_googleapis_wildcard" {
+  name         = "*.googleapis.com."
+  type         = "A"
+  ttl          = 300
+  managed_zone = google_dns_managed_zone.psc_googleapis.name
+  rrdatas      = [google_compute_global_address.psc_google_apis.address]
+}
+
 resource "google_compute_router" "grantbound" {
   name    = "grantbound-workforce-router"
   region  = var.region
@@ -167,10 +197,22 @@ resource "google_kms_crypto_key_iam_member" "gcs_cmek" {
   member        = "serviceAccount:service-${data.google_project.current.number}@gs-project-accounts.iam.gserviceaccount.com"
 }
 
+resource "google_kms_crypto_key_iam_member" "gke_etcd_cmek" {
+  crypto_key_id = google_kms_crypto_key.cmek.id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:service-${data.google_project.current.number}@container-engine-robot.iam.gserviceaccount.com"
+}
+
+resource "google_project_service_identity" "cloudsql" {
+  provider = google-beta
+  project  = var.project_id
+  service  = "sqladmin.googleapis.com"
+}
+
 resource "google_kms_crypto_key_iam_member" "sql_cmek" {
   crypto_key_id = google_kms_crypto_key.cmek.id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
-  member        = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-cloud-sql.iam.gserviceaccount.com"
+  member        = "serviceAccount:${google_project_service_identity.cloudsql.email}"
 }
 
 # ---------------------------------------------------------------------------
@@ -243,6 +285,29 @@ resource "google_sql_user" "grantbound" {
 # ---------------------------------------------------------------------------
 # Private GKE Cluster (Dataplane V2 + Workload Identity + gVisor Sandbox Pool)
 # ---------------------------------------------------------------------------
+resource "google_service_account" "gke_nodes" {
+  account_id   = "grantbound-gke-nodes"
+  display_name = "Grantbound Workforce GKE Least-Privilege Node SA"
+}
+
+resource "google_project_iam_member" "gke_nodes_log_writer" {
+  project = var.project_id
+  role    = "roles/logging.logWriter"
+  member  = "serviceAccount:${google_service_account.gke_nodes.email}"
+}
+
+resource "google_project_iam_member" "gke_nodes_metric_writer" {
+  project = var.project_id
+  role    = "roles/monitoring.metricWriter"
+  member  = "serviceAccount:${google_service_account.gke_nodes.email}"
+}
+
+resource "google_project_iam_member" "gke_nodes_ar_reader" {
+  project = var.project_id
+  role    = "roles/artifactregistry.reader"
+  member  = "serviceAccount:${google_service_account.gke_nodes.email}"
+}
+
 resource "google_container_cluster" "grantbound" {
   name                     = "grantbound-workforce-gke"
   location                 = var.region
@@ -258,6 +323,11 @@ resource "google_container_cluster" "grantbound" {
 
   workload_identity_config {
     workload_pool = "${var.project_id}.svc.id.goog"
+  }
+
+  database_encryption {
+    state    = "ENCRYPTED"
+    key_name = google_kms_crypto_key.cmek.id
   }
 
   datapath_provider = "ADVANCED_DATAPATH" # Dataplane V2 (Cilium NetworkPolicy enforcement)
@@ -277,6 +347,8 @@ resource "google_container_cluster" "grantbound" {
       }
     }
   }
+
+  depends_on = [google_kms_crypto_key_iam_member.gke_etcd_cmek]
 }
 
 resource "google_container_node_pool" "control_plane" {
@@ -286,7 +358,9 @@ resource "google_container_node_pool" "control_plane" {
   node_count = 1
 
   node_config {
-    machine_type = "n2-standard-4"
+    machine_type    = "n2-standard-4"
+    service_account = google_service_account.gke_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
     labels = {
       "grantbound.workforce/plane" = "control-plane"
     }
@@ -307,9 +381,16 @@ resource "google_container_node_pool" "sandbox_gvisor" {
   node_count = 2
 
   node_config {
-    machine_type = "n2-standard-4"
+    machine_type    = "n2-standard-4"
+    service_account = google_service_account.gke_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
     labels = {
       "grantbound.workforce/plane" = "sandbox"
+    }
+    taint {
+      key    = "grantbound.workforce/plane"
+      value  = "sandbox"
+      effect = "NO_SCHEDULE"
     }
     sandbox_config {
       sandbox_type = "gvisor"
@@ -370,9 +451,15 @@ resource "google_access_context_manager_service_perimeter" "grantbound" {
     resources = ["projects/${data.google_project.current.number}"]
     restricted_services = [
       "aiplatform.googleapis.com",
+      "artifactregistry.googleapis.com",
       "cloudkms.googleapis.com",
+      "container.googleapis.com",
+      "iamcredentials.googleapis.com",
+      "logging.googleapis.com",
+      "monitoring.googleapis.com",
       "sqladmin.googleapis.com",
       "storage.googleapis.com",
+      "sts.googleapis.com",
     ]
     vpc_accessible_services {
       enable_restriction = true

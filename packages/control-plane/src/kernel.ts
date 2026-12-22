@@ -86,6 +86,7 @@ export interface TaskCapabilityHandlers {
     stepId: string;
     status: 'pending' | 'running' | 'needs_review' | 'completed' | 'failed' | 'stopped';
     summary?: string;
+    expectedChannelId?: string;
   }) => Record<string, unknown>;
   runSubagents: (input: {
     parentRunId: string;
@@ -126,6 +127,7 @@ export interface ArtifactCapabilityHandlers {
     changeNote?: string;
     title?: string;
     summary?: string;
+    expectedChannelId?: string;
   }) => Record<string, unknown>;
   exportArtifact: (input: {
     artifactId: string;
@@ -190,11 +192,13 @@ export interface SetupCapabilityHandlers {
     name: string;
     baseUrl: string;
     authMode?: 'user_oauth_obo' | 'shared_service_account' | 'mtls';
+    actorUserId?: string;
   }) => Record<string, unknown>;
   addUser: (input: {
     displayName: string;
     email: string;
     role?: 'owner' | 'admin' | 'security_admin' | 'auditor' | 'team_admin' | 'member' | 'viewer';
+    actorUserId?: string;
   }) => Record<string, unknown>;
 }
 
@@ -396,6 +400,8 @@ const GUARDRAIL_ESCALATED_CAPS = new Set([
   'bot_handoff',
   'subagent_run',
   'propose_memory',
+  'artifact_create',
+  'artifact_update',
   'skill_propose',
   'vault_browser_fill',
   'workforce_admin_routine',
@@ -618,6 +624,7 @@ export class GrantboundKernel {
   private readonly ecosystemHandlers?: EcosystemCapabilityHandlers;
   private readonly allowSimulated: boolean;
   private readonly tracer?: WorkforceTracer;
+  private readonly pendingDataReads = new Map<string, () => Promise<unknown[]> | unknown[]>();
 
   constructor(options: KernelOptions) {
     this.sandbox = options.sandbox;
@@ -655,6 +662,14 @@ export class GrantboundKernel {
       persistPolicies: false,
     });
     this.registerCoreCapabilities();
+  }
+
+  checkpointWal(): void {
+    try {
+      this.sqliteHandle.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Ignore on :memory: databases or read-only handles
+    }
   }
 
   close(): void {
@@ -1381,7 +1396,7 @@ export class GrantboundKernel {
           };
           return this.setupHandlers.createRoutine({
             ...args,
-            channelId: args.channelId ?? String(ctx.channelId ?? ''),
+            channelId: args.channelId ?? String(ctx.channel ?? ctx.channelId ?? ''),
           });
         },
       }),
@@ -1408,7 +1423,7 @@ export class GrantboundKernel {
         confirmation: 'explicit',
         idempotency: 'none',
         reversibility: 'reversible',
-        handler: async (input) => {
+        handler: async (input, ctx) => {
           if (!this.setupHandlers) throw new Error('SETUP_HANDLERS_UNAVAILABLE');
           const args = input as {
             id: string;
@@ -1416,7 +1431,10 @@ export class GrantboundKernel {
             baseUrl: string;
             authMode?: 'user_oauth_obo' | 'shared_service_account' | 'mtls';
           };
-          return this.setupHandlers.registerMcp(args);
+          return this.setupHandlers.registerMcp({
+            ...args,
+            actorUserId: String(ctx.actorUserId ?? ''),
+          });
         },
       }),
       defineCapability({
@@ -1441,10 +1459,13 @@ export class GrantboundKernel {
         confirmation: 'explicit',
         idempotency: 'none',
         reversibility: 'reversible',
-        handler: async (input) => {
+        handler: async (input, ctx) => {
           if (!this.setupHandlers) throw new Error('SETUP_HANDLERS_UNAVAILABLE');
           const args = input as { displayName: string; email: string; role?: 'member' | 'admin' };
-          return this.setupHandlers.addUser(args);
+          return this.setupHandlers.addUser({
+            ...args,
+            actorUserId: String(ctx.actorUserId ?? ''),
+          });
         },
       }),
       defineCapability({
@@ -1722,7 +1743,7 @@ export class GrantboundKernel {
         confirmation: 'none',
         idempotency: 'supported',
         reversibility: 'reversible',
-        handler: async (input) => {
+        handler: async (input, ctx) => {
           if (!this.taskHandlers) throw new Error('TASK_HANDLERS_UNAVAILABLE');
           const args = input as {
             taskId: string;
@@ -1730,7 +1751,10 @@ export class GrantboundKernel {
             status: 'pending' | 'running' | 'needs_review' | 'completed' | 'failed' | 'stopped';
             summary?: string;
           };
-          return this.taskHandlers.updateTaskStep(args);
+          return this.taskHandlers.updateTaskStep({
+            ...args,
+            expectedChannelId: String(ctx.channel ?? '') || undefined,
+          });
         },
       }),
       defineCapability({
@@ -1886,6 +1910,7 @@ export class GrantboundKernel {
             changeNote: args.changeNote ? String(args.changeNote) : undefined,
             title: args.title ? String(args.title) : undefined,
             summary: args.summary ? String(args.summary) : undefined,
+            expectedChannelId: String(ctx.channel ?? '') || undefined,
           });
         },
       }),
@@ -2971,7 +2996,7 @@ export class GrantboundKernel {
       from: params.fromSubject,
       to: params.toSubject,
       capability: params.capability,
-      operations: ['execute'],
+      operations: ['discover', 'execute'],
       purpose: params.purpose,
       expiresInMs: params.ttlMs ?? 5 * 60_000,
       maxDepth: 0,
@@ -3007,27 +3032,43 @@ export class GrantboundKernel {
     fetchData: () => Promise<T[]> | T[];
   }): Promise<T[]> {
     const id = params.resourceId.startsWith('data.') ? params.resourceId : `data.${params.resourceId}`;
-    const dataResource: Resource = {
-      id,
-      type: 'data',
-      version: '1.0',
-      schema: { type: 'object' },
-      sensitivity: 'confidential',
-      description: `Governed Workforce data resource ${id}`,
-      read: async () => params.fetchData(),
-    };
-    this.gb.register(dataResource);
-    const result = await this.gb.read({
-      subject: this.userSubject(params.actor),
-      resource: id,
-      purpose: params.purpose,
-      context: {
-        orgId: params.actor.orgId,
-        sameOrg: true,
-        channelMemberOrAdmin: params.channelMemberOrAdmin,
-      },
-    });
-    return result.items as T[];
+    const baseId = id.split(':')[0] || 'data.governed';
+    if (!this.gb.getResource(baseId)) {
+      const dataResource: Resource = {
+        id: baseId,
+        type: 'data',
+        version: '1.0',
+        schema: { type: 'object' },
+        sensitivity: 'confidential',
+        description: `Governed Workforce data resource ${baseId}`,
+        read: async (req) => {
+          const readId = typeof req.query?._readId === 'string' ? req.query._readId : '';
+          const loader = readId ? this.pendingDataReads.get(readId) : undefined;
+          if (!loader) return [];
+          return loader();
+        },
+      };
+      this.gb.register(dataResource);
+    }
+    const readId = `read_${randomBytes(12).toString('hex')}`;
+    this.pendingDataReads.set(readId, () => params.fetchData());
+    try {
+      const result = await this.gb.read({
+        subject: this.userSubject(params.actor),
+        resource: baseId,
+        query: { _readId: readId },
+        purpose: params.purpose,
+        context: {
+          orgId: params.actor.orgId,
+          sameOrg: true,
+          channelMemberOrAdmin: params.channelMemberOrAdmin,
+          logicalResourceId: id,
+        },
+      });
+      return result.items as T[];
+    } finally {
+      this.pendingDataReads.delete(readId);
+    }
   }
 
   async reverseReceipt(params: {

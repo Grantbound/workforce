@@ -159,11 +159,15 @@ function decodeXmlEntities(raw: string): string {
       default:
         if (entity.startsWith('#x')) {
           const cp = parseInt(entity.slice(2), 16);
-          return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+          return Number.isInteger(cp) && cp >= 0x01 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+            ? String.fromCodePoint(cp)
+            : m;
         }
         if (entity.startsWith('#')) {
           const cp = parseInt(entity.slice(1), 10);
-          return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+          return Number.isInteger(cp) && cp >= 0x01 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+            ? String.fromCodePoint(cp)
+            : m;
         }
         return m;
     }
@@ -328,6 +332,9 @@ function parseXmlDocument(xmlInput: string): XmlElementNode {
     }
 
     if (!selfClosing) {
+      if (stack.length >= 128) {
+        throw new Error('SAML_XML_TOO_DEEP: XML nesting depth exceeds maximum allowed limit.');
+      }
       stack.push(node);
     }
     i = pos;
@@ -877,17 +884,28 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
   const sigResult = assertionSigResult ?? responseSigResult!;
   const signedElement: 'Response' | 'Assertion' = assertionSigResult ? 'Assertion' : 'Response';
 
-  // Destination & InResponseTo checks
-  if (options.expectedDestination && responseEl) {
-    const dest = getAttr(responseEl, 'Destination');
-    if (dest !== options.expectedDestination) {
-      throw new Error(`SAML_DESTINATION_MISMATCH: Expected Destination "${options.expectedDestination}", got "${dest ?? ''}".`);
-    }
-  }
-
   const subjectEl = firstDirectChild(assertionEl, 'Subject');
   const subjectConfEl = subjectEl ? firstDirectChild(subjectEl, 'SubjectConfirmation') : undefined;
   const subjectConfDataEl = subjectConfEl ? firstDirectChild(subjectConfEl, 'SubjectConfirmationData') : undefined;
+
+  // Destination & Recipient checks (bind Recipient inside signed Assertion when Response is unsigned)
+  if (options.expectedDestination) {
+    if (responseEl) {
+      const dest = getAttr(responseEl, 'Destination');
+      if (dest !== options.expectedDestination) {
+        throw new Error(`SAML_DESTINATION_MISMATCH: Expected Destination "${options.expectedDestination}", got "${dest ?? ''}".`);
+      }
+    }
+    const recipient = subjectConfDataEl ? getAttr(subjectConfDataEl, 'Recipient') : undefined;
+    if (recipient && recipient !== options.expectedDestination) {
+      throw new Error(`SAML_DESTINATION_MISMATCH: Expected SubjectConfirmationData/@Recipient "${options.expectedDestination}", got "${recipient}".`);
+    }
+    if (signedElement === 'Assertion' && !responseSigResult && !recipient) {
+      throw new Error(
+        `SAML_DESTINATION_MISMATCH: Assertion-signed response must include SubjectConfirmationData/@Recipient matching "${options.expectedDestination}".`,
+      );
+    }
+  }
 
   const respIrt = responseEl ? getAttr(responseEl, 'InResponseTo') : undefined;
   const subjIrt = subjectConfDataEl ? getAttr(subjectConfDataEl, 'InResponseTo') : undefined;
@@ -899,6 +917,11 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
   if (options.expectedInResponseTo) {
     if (!respIrt && !subjIrt) {
       throw new Error('SAML_IN_RESPONSE_TO_MISMATCH: InResponseTo attribute is missing.');
+    }
+    if (signedElement === 'Assertion' && !responseSigResult && !subjIrt) {
+      throw new Error(
+        'SAML_IN_RESPONSE_TO_MISMATCH: Assertion-signed response must include SubjectConfirmationData/@InResponseTo inside the signed Assertion.',
+      );
     }
     if (respIrt && respIrt !== options.expectedInResponseTo) {
       throw new Error(

@@ -19,6 +19,10 @@ spec:
         grantbound.workforce/plane: sandbox
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- if .Values.sandbox.dedicatedDeployment.k8sRuntimeClassName }}
       runtimeClassName: {{ .Values.sandbox.dedicatedDeployment.k8sRuntimeClassName | quote }}
       {{- end }}
@@ -26,6 +30,11 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      tolerations:
+        - key: "grantbound.workforce/plane"
+          operator: "Equal"
+          value: "sandbox"
+          effect: "NoSchedule"
       containers:
         - name: sandbox
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -43,15 +52,40 @@ spec:
                 - ALL
             seccompProfile:
               type: RuntimeDefault
+          {{- $sbRes := .Values.sandbox.dedicatedDeployment.resources | default dict }}
+          {{- $sbReq := $sbRes.requests | default dict }}
+          {{- $sbLim := $sbRes.limits | default dict }}
+          resources:
+            requests:
+              cpu: {{ $sbReq.cpu | default "250m" }}
+              memory: {{ $sbReq.memory | default "512Mi" }}
+            limits:
+              cpu: {{ $sbLim.cpu | default "2000m" }}
+              memory: {{ $sbLim.memory | default "2Gi" }}
           env:
             - name: HOST
               value: "0.0.0.0"
             - name: PORT
               value: "4100"
+            - name: GRANTBOUND_DATA_DIR
+              value: "/data"
             - name: GRANTBOUND_SANDBOX_RUNTIME_CLASS
               value: {{ .Values.sandbox.runtimeClassName | quote }}
             - name: GRANTBOUND_ALLOW_SIMULATED
               value: {{ ternary "true" "false" (.Values.sandbox.allowSimulated | default false) | quote }}
+          readinessProbe:
+            tcpSocket:
+              port: sandbox-rpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: sandbox-rpc
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
           volumeMounts:
             - name: sandbox-tmp
               mountPath: /tmp
@@ -59,9 +93,11 @@ spec:
               mountPath: /data
       volumes:
         - name: sandbox-tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.tmpSizeLimit | default "512Mi" }}
         - name: sandbox-work
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 2Gi
 ---
 apiVersion: v1
 kind: Service

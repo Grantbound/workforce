@@ -193,6 +193,7 @@ export interface SiemDlqStore {
     dueBeforeIso?: string,
     limit?: number,
   ): Array<{ id: string; orgId: string; payload: unknown; attempts: number; lastError?: string; nextRetryAt: string; createdAt: string }>;
+  countSiemDlq?(orgId: string): number;
   deleteSiemDlq(orgId: string, id: string): void;
 }
 
@@ -225,7 +226,9 @@ export class SiemPushForwarder {
   getStats(): { queued: number; delivered: number; failed: number; dlqSize: number } {
     const dlqSize =
       this.config.dlqStore && this.config.orgId
-        ? this.config.dlqStore.listSiemDlq(this.config.orgId, undefined, 1000).length
+        ? typeof this.config.dlqStore.countSiemDlq === 'function'
+          ? this.config.dlqStore.countSiemDlq(this.config.orgId)
+          : this.config.dlqStore.listSiemDlq(this.config.orgId, undefined, 1000).length
         : 0;
     return {
       queued: this.queue.length,
@@ -268,7 +271,11 @@ export class SiemPushForwarder {
   }
 
   private async postBatch(batch: AuditEvent[]): Promise<void> {
-    await assertSafeOutboundUrl(this.config.url, { allowHttpLoopback: true, allowPrivateVpc: true });
+    await assertSafeOutboundUrl(this.config.url, {
+      allowHttpLoopback: true,
+      allowPrivateVpc: true,
+      allowHttpPrivateVpc: true,
+    });
     const isCef = this.config.format === 'cef';
     const body = isCef ? exportAuditCef(batch) : exportAuditOcsfNdjson(batch);
     const headers: Record<string, string> = {
@@ -323,7 +330,7 @@ export class SiemPushForwarder {
     const maxRetries = this.config.maxRetries ?? 10;
     for (const item of due) {
       const batch = Array.isArray(item.payload) ? (item.payload as AuditEvent[]) : [];
-      if (batch.length === 0) {
+      if (batch.length === 0 || item.attempts > maxRetries) {
         this.config.dlqStore.deleteSiemDlq(orgId, item.id);
         continue;
       }
@@ -338,6 +345,9 @@ export class SiemPushForwarder {
         const nextAttempts = item.attempts + 1;
         if (nextAttempts <= maxRetries) {
           this.persistToDlq(batch, nextAttempts, err instanceof Error ? err.message : String(err), item.id);
+        } else {
+          // Prune permanently exhausted entries so they cannot head-of-line block newer DLQ batches
+          this.config.dlqStore.deleteSiemDlq(orgId, item.id);
         }
       }
     }

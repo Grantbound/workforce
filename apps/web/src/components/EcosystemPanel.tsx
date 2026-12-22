@@ -200,10 +200,12 @@ export function EcosystemPanel(props: EcosystemPanelProps) {
                               onClick={async () => {
                                 setBusy(true);
                                 try {
-                                  const { ok } = await workforceApi.approveSkill(s.id);
+                                  const { ok, data } = await workforceApi.approveSkill(s.id);
                                   if (ok) {
                                     onNotify(`Approved /${s.slug}.`);
                                     await onRefresh();
+                                  } else {
+                                    onNotify(`Could not approve /${s.slug}: ${data.detail ?? data.error ?? 'Permission denied'}`);
                                   }
                                 } finally {
                                   setBusy(false);
@@ -221,9 +223,13 @@ export function EcosystemPanel(props: EcosystemPanelProps) {
                               onClick={async () => {
                                 setBusy(true);
                                 try {
-                                  await workforceApi.deleteSkill(s.id);
-                                  onNotify(`Deleted skill /${s.slug}.`);
-                                  await onRefresh();
+                                  const { ok, data } = await workforceApi.deleteSkill(s.id);
+                                  if (ok) {
+                                    onNotify(`Deleted skill /${s.slug}.`);
+                                    await onRefresh();
+                                  } else {
+                                    onNotify(`Could not delete /${s.slug}: ${data.detail ?? data.error ?? 'Permission denied'}`);
+                                  }
                                 } finally {
                                   setBusy(false);
                                 }
@@ -346,9 +352,13 @@ export function EcosystemPanel(props: EcosystemPanelProps) {
                           onClick={async () => {
                             setBusy(true);
                             try {
-                              await workforceApi.deleteBrowserLogin(entry.id);
-                              onNotify(`Deleted vaulted login "${entry.label}".`);
-                              await onRefresh();
+                              const { ok, data } = await workforceApi.deleteBrowserLogin(entry.id);
+                              if (ok) {
+                                onNotify(`Deleted vaulted login "${entry.label}".`);
+                                await onRefresh();
+                              } else {
+                                onNotify(`Could not delete login: ${data.detail ?? data.error ?? 'Permission denied'}`);
+                              }
                             } finally {
                               setBusy(false);
                             }

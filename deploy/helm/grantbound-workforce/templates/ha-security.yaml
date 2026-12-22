@@ -11,7 +11,7 @@ metadata:
   {{- end }}
 automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default false }}
 {{- end }}
-{{- if or .Values.pdb.enabled (gt (int .Values.replicaCount) 1) }}
+{{- if or .Values.pdb.enabled .Values.autoscaling.enabled (gt (int .Values.replicaCount) 1) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

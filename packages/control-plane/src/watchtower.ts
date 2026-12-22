@@ -73,6 +73,12 @@ export function formatPrimaryRoleLabel(roles: readonly string[]): string {
   return 'Member';
 }
 
+export interface WatchtowerQueryCache {
+  groups?: import('./types.js').WorkforceGroup[];
+  sharesByBotId?: Map<string, import('./types.js').BotShare[]>;
+  userVisibility?: Map<string, WatchtowerVisibility>;
+}
+
 /**
  * Resolves the effective Watchtower visibility for a channel:
  *  - Team channels ('group_multi_bot') default to 'read_reply' among channel members unless explicitly overridden.
@@ -83,6 +89,7 @@ export function resolveEffectiveChannelVisibility(
   orgId: string,
   channel: Channel,
   bot?: BotProfile,
+  cache?: WatchtowerQueryCache,
 ): { level: WatchtowerVisibility; inheritedFromGlobal: boolean } {
   if (channel.watchtowerVisibility && VALID_VISIBILITY_LEVELS.has(channel.watchtowerVisibility)) {
     return { level: channel.watchtowerVisibility, inheritedFromGlobal: false };
@@ -93,7 +100,11 @@ export function resolveEffectiveChannelVisibility(
   if (bot?.defaultWatchtowerVisibility && VALID_VISIBILITY_LEVELS.has(bot.defaultWatchtowerVisibility)) {
     return { level: bot.defaultWatchtowerVisibility, inheritedFromGlobal: false };
   }
-  const creatorGlobal = store.getUserWatchtowerVisibility(orgId, channel.createdByUserId);
+  let creatorGlobal = cache?.userVisibility?.get(channel.createdByUserId);
+  if (!creatorGlobal) {
+    creatorGlobal = store.getUserWatchtowerVisibility(orgId, channel.createdByUserId);
+    cache?.userVisibility?.set(channel.createdByUserId, creatorGlobal);
+  }
   return { level: creatorGlobal, inheritedFromGlobal: true };
 }
 
@@ -108,6 +119,7 @@ export function isOversightPrincipalForChannel(
   user: WorkforceUser,
   channel: Channel,
   bot?: BotProfile,
+  cache?: WatchtowerQueryCache,
 ): { eligible: boolean; reason: string } {
   if (!user.active) return { eligible: false, reason: 'INACTIVE' };
   if (bot && bot.ownerUserId === user.id) {
@@ -119,8 +131,15 @@ export function isOversightPrincipalForChannel(
   if (kernel.isSecurityAdmin(user)) {
     return { eligible: true, reason: 'Security Admin' };
   }
-  const groups = store.listGroups(orgId);
-  const shares = bot ? store.listBotShares(orgId, bot.id) : [];
+  const groups = cache?.groups ?? store.listGroups(orgId);
+  let shares: import('./types.js').BotShare[] = [];
+  if (bot) {
+    if (cache?.sharesByBotId) {
+      shares = cache.sharesByBotId.get(bot.id) ?? [];
+    } else {
+      shares = store.listBotShares(orgId, bot.id);
+    }
+  }
   for (const grp of groups) {
     if (!grp.adminUserIds.includes(user.id)) continue;
     const sharesBotWithGroup = shares.some((s) => s.targetType === 'group' && s.targetId === grp.slug);
@@ -143,15 +162,16 @@ export function evaluateChannelVisibilityAccess(params: {
   user: WorkforceUser;
   channel: Channel;
   bot?: BotProfile;
+  cache?: WatchtowerQueryCache;
 }): {
   canRead: boolean;
   canReply: boolean;
   access: 'member' | 'read' | 'read_reply' | 'none';
   effectiveVisibility: WatchtowerVisibility;
 } {
-  const { store, kernel, orgId, user, channel, bot } = params;
+  const { store, kernel, orgId, user, channel, bot, cache } = params;
   const resolvedBot = bot ?? (channel.botIds[0] ? store.getBot(channel.botIds[0], orgId) : undefined);
-  const { level } = resolveEffectiveChannelVisibility(store, orgId, channel, resolvedBot);
+  const { level } = resolveEffectiveChannelVisibility(store, orgId, channel, resolvedBot, cache);
   const hasWriteRole = kernel.canWriteWorkspace(user);
 
   if (channel.memberUserIds.includes(user.id)) {
@@ -164,7 +184,7 @@ export function evaluateChannelVisibilityAccess(params: {
   }
 
   // Non-member access ONLY applies when the thread owner explicitly opted into 'read' or 'read_reply'
-  const oversight = isOversightPrincipalForChannel(store, kernel, orgId, user, channel, resolvedBot);
+  const oversight = isOversightPrincipalForChannel(store, kernel, orgId, user, channel, resolvedBot, cache);
   if (!oversight.eligible) {
     return { canRead: false, canReply: false, access: 'none', effectiveVisibility: level };
   }
@@ -200,6 +220,16 @@ export function buildExampleVisibilityPreview(params: {
   return `"${botName} · Working for ${actorName} — ${topic}" — Can open the thread, read full messages and subagent activity, and reply directly in the conversation.`;
 }
 
+function buildSharesByBotId(store: WorkforceStore, orgId: string): Map<string, import('./types.js').BotShare[]> {
+  const map = new Map<string, import('./types.js').BotShare[]>();
+  for (const share of store.listBotShares(orgId)) {
+    const list = map.get(share.botId);
+    if (list) list.push(share);
+    else map.set(share.botId, [share]);
+  }
+  return map;
+}
+
 /**
  * Builds a complete, transparent VisibilityReport naming every real person in the workspace
  * who has (or would have) access at the current setting, plus a live "Example — What they see" preview.
@@ -213,18 +243,28 @@ export function buildVisibilityReport(params: {
 }): VisibilityReport {
   const { store, kernel, orgId, actor, channel } = params;
   const allUsers = store.listUsers(orgId).filter((u) => u.active);
+  const usersById = new Map(allUsers.map((u) => [u.id, u]));
   const allBots = store.listBots(orgId);
   const allGroups = store.listGroups(orgId);
+  const cache: WatchtowerQueryCache = {
+    groups: allGroups,
+    sharesByBotId: buildSharesByBotId(store, orgId),
+    userVisibility: new Map(),
+  };
+
+  const canSeeAllEmails =
+    kernel.isOrgAdmin(actor) || kernel.isSecurityAdmin(actor) || actor.roles.includes('auditor');
+  const visibleEmail = (u: WorkforceUser): string => (canSeeAllEmails || u.id === actor.id ? u.email : '');
 
   if (channel) {
-    const primaryBot = channel.botIds[0] ? store.getBot(channel.botIds[0], orgId) : undefined;
-    const { level, inheritedFromGlobal } = resolveEffectiveChannelVisibility(store, orgId, channel, primaryBot);
+    const primaryBot = channel.botIds[0] ? allBots.find((b) => b.id === channel.botIds[0]) : undefined;
+    const { level, inheritedFromGlobal } = resolveEffectiveChannelVisibility(store, orgId, channel, primaryBot, cache);
     const people: VisibilityPrincipalEntry[] = [];
     const seen = new Set<string>();
 
     // 1. Direct members of this channel
     for (const uid of channel.memberUserIds) {
-      const u = allUsers.find((x) => x.id === uid);
+      const u = usersById.get(uid);
       if (!u || seen.has(u.id)) continue;
       seen.add(u.id);
       const isCreator = u.id === channel.createdByUserId;
@@ -232,7 +272,7 @@ export function buildVisibilityReport(params: {
       people.push({
         userId: u.id,
         displayName: u.displayName,
-        email: u.email,
+        email: visibleEmail(u),
         roleLabel: formatPrimaryRoleLabel(u.roles),
         reason: isCreator
           ? channel.kind === 'group_multi_bot'
@@ -247,9 +287,10 @@ export function buildVisibilityReport(params: {
     }
 
     // 2. Oversight principals (bot owner, workspace admins, security admins, relevant team admins)
+    const isChannelOwner = channel.createdByUserId === actor.id;
     for (const u of allUsers) {
       if (seen.has(u.id)) continue;
-      const oversight = isOversightPrincipalForChannel(store, kernel, orgId, u, channel, primaryBot);
+      const oversight = isOversightPrincipalForChannel(store, kernel, orgId, u, channel, primaryBot, cache);
       if (oversight.eligible) {
         seen.add(u.id);
         const canSeeMessages = level === 'read' || level === 'read_reply';
@@ -258,7 +299,7 @@ export function buildVisibilityReport(params: {
         people.push({
           userId: u.id,
           displayName: u.displayName,
-          email: u.email,
+          email: isChannelOwner ? u.email : visibleEmail(u),
           roleLabel: formatPrimaryRoleLabel(u.roles),
           reason: oversight.reason,
           access: level,
@@ -271,7 +312,7 @@ export function buildVisibilityReport(params: {
         people.push({
           userId: u.id,
           displayName: u.displayName,
-          email: u.email,
+          email: visibleEmail(u),
           roleLabel: 'Auditor',
           reason: 'Compliance audit trail only (never sees chat messages)',
           access: 'audit_log_only',
@@ -342,7 +383,7 @@ export function buildVisibilityReport(params: {
       people.push({
         userId: u.id,
         displayName: u.displayName,
-        email: u.email,
+        email: visibleEmail(u),
         roleLabel: formatPrimaryRoleLabel(u.roles),
         reason: Array.from(new Set(reasons)).join(' · '),
         access: globalLevel,
@@ -355,7 +396,7 @@ export function buildVisibilityReport(params: {
       people.push({
         userId: u.id,
         displayName: u.displayName,
-        email: u.email,
+        email: visibleEmail(u),
         roleLabel: 'Auditor',
         reason: 'Compliance audit log only (no chat content)',
         access: 'audit_log_only',
@@ -403,23 +444,51 @@ export function buildWatchtowerSnapshot(params: {
   const allChannels = store.listAllChannels(orgId);
   const channelsById = new Map(allChannels.map((c) => [c.id, c]));
   const isSecurityAdmin = kernel.isSecurityAdmin(actor);
+  const actorCanWrite = kernel.canWriteWorkspace(actor);
+
+  const cache: WatchtowerQueryCache = {
+    groups: store.listGroups(orgId),
+    sharesByBotId: buildSharesByBotId(store, orgId),
+    userVisibility: new Map(),
+  };
+  const guardrailCache = new Map<string, boolean>();
+  const isChannelGuardrailArmed = (channelId: string): boolean => {
+    let armed = guardrailCache.get(channelId);
+    if (armed === undefined) {
+      armed = Boolean(store.getChannelGuardrail(channelId, orgId)?.armed);
+      guardrailCache.set(channelId, armed);
+    }
+    return armed;
+  };
 
   const memberChannelIds = new Set(allChannels.filter((c) => c.memberUserIds.includes(actor.id)).map((c) => c.id));
   const allTasks = store.listTasks(orgId, 200);
+  const tasksByChannel = new Map<string, typeof allTasks>();
+  for (const t of allTasks) {
+    const list = tasksByChannel.get(t.channelId);
+    if (list) list.push(t);
+    else tasksByChannel.set(t.channelId, [t]);
+  }
   const allSubagents = store.listSubagentRuns(orgId, { limit: 300 });
   const subagentsByTask = new Map<string, typeof allSubagents>();
+  const subagentsByChannel = new Map<string, typeof allSubagents>();
   for (const sa of allSubagents) {
-    if (!sa.taskId) continue;
-    const list = subagentsByTask.get(sa.taskId) ?? [];
-    list.push(sa);
-    subagentsByTask.set(sa.taskId, list);
+    if (sa.taskId) {
+      const list = subagentsByTask.get(sa.taskId);
+      if (list) list.push(sa);
+      else subagentsByTask.set(sa.taskId, [sa]);
+    }
+    const chList = subagentsByChannel.get(sa.channelId);
+    if (chList) chList.push(sa);
+    else subagentsByChannel.set(sa.channelId, [sa]);
   }
 
   // 1. Needs You: pending approvals + pending structured decisions + tasks awaiting plan approval
   const needsYou: WatchtowerNeedsYouItem[] = [];
 
-  const pendingApprovals = store.listPendingApprovals(orgId).filter((ap) => {
-    if (ap.status !== 'pending') return false;
+  const allPendingApprovals = store.listPendingApprovals(orgId, 'pending');
+  const pendingApprovalChannels = new Set(allPendingApprovals.map((ap) => ap.channelId));
+  const pendingApprovals = allPendingApprovals.filter((ap) => {
     if (isSecurityAdmin) return true;
     return ap.actorUserId === actor.id || memberChannelIds.has(ap.channelId);
   });
@@ -458,7 +527,7 @@ export function buildWatchtowerSnapshot(params: {
       botSlug: bot?.slug ?? 'coworker',
       title: dec.title,
       summary: dec.question,
-      guardrailTriggered: Boolean(store.getChannelGuardrail(dec.channelId, orgId)?.armed),
+      guardrailTriggered: isChannelGuardrailArmed(dec.channelId),
       createdAt: dec.createdAt,
       decision: dec,
     });
@@ -501,7 +570,7 @@ export function buildWatchtowerSnapshot(params: {
       botSlug: bot?.slug ?? 'coworker',
       title: `Computer needs you: ${bot?.name ?? 'Coworker'}`,
       summary: tk.url ? `${tk.reason} (${tk.url})` : tk.reason,
-      guardrailTriggered: Boolean(store.getChannelGuardrail(tk.channelId, orgId)?.armed),
+      guardrailTriggered: isChannelGuardrailArmed(tk.channelId),
       createdAt: tk.createdAt,
       takeover: tk,
     });
@@ -512,13 +581,17 @@ export function buildWatchtowerSnapshot(params: {
   // 2. Running Now: active runs + running tasks in actor's own channels
   const runningNow: WatchtowerRunningItem[] = [];
   const seenRunChannels = new Set<string>();
+  const activeRunByChannel = new Map<string, ActiveRunState>();
+  for (const run of activeRuns) {
+    if (!activeRunByChannel.has(run.channelId)) activeRunByChannel.set(run.channelId, run);
+  }
 
   for (const run of activeRuns) {
     if (!memberChannelIds.has(run.channelId) && run.actorUserId !== actor.id) continue;
     seenRunChannels.add(run.channelId);
     const ch = channelsById.get(run.channelId);
-    const linkedTask = allTasks.find((t) => t.channelId === run.channelId && t.status === 'running');
-    const sas = linkedTask ? (subagentsByTask.get(linkedTask.id) ?? []) : store.listSubagentRuns(orgId, { channelId: run.channelId, limit: 20 });
+    const linkedTask = tasksByChannel.get(run.channelId)?.find((t) => t.status === 'running');
+    const sas = linkedTask ? (subagentsByTask.get(linkedTask.id) ?? []) : (subagentsByChannel.get(run.channelId) ?? []);
     const reqUser = usersById.get(run.actorUserId);
     runningNow.push({
       kind: 'run',
@@ -536,9 +609,9 @@ export function buildWatchtowerSnapshot(params: {
       currentStep: run.currentStep,
       subagentsActive: sas.filter((s) => s.status === 'running' || s.status === 'revising').length,
       subagentsTotal: sas.length,
-      guardrailTriggered: Boolean(store.getChannelGuardrail(run.channelId, orgId)?.armed),
+      guardrailTriggered: isChannelGuardrailArmed(run.channelId),
       startedAt: run.startedAt,
-      canStop: kernel.canWriteWorkspace(actor) && (run.actorUserId === actor.id || isSecurityAdmin),
+      canStop: actorCanWrite && (run.actorUserId === actor.id || isSecurityAdmin),
     });
   }
 
@@ -568,13 +641,20 @@ export function buildWatchtowerSnapshot(params: {
       subagentsTotal: sas.length,
       guardrailTriggered: task.guardrailTriggered,
       startedAt: task.updatedAt,
-      canStop: kernel.canWriteWorkspace(actor) && (task.createdByUserId === actor.id || isSecurityAdmin),
+      canStop: actorCanWrite && (task.createdByUserId === actor.id || isSecurityAdmin),
     });
   }
 
   // 3. Working for Others: strictly projected through 4-level Visibility!
   const workingForOthers: WatchtowerOtherWorkItem[] = [];
   const auditEvents = store.listAuditEvents(orgId, 200);
+  const auditsByChannel = new Map<string, typeof auditEvents>();
+  for (const ev of auditEvents) {
+    if (!ev.channelId) continue;
+    const list = auditsByChannel.get(ev.channelId);
+    if (list) list.push(ev);
+    else auditsByChannel.set(ev.channelId, [ev]);
+  }
 
   for (const ch of allChannels) {
     // Only OTHER users' direct/task channels where actor is NOT already a member
@@ -586,19 +666,19 @@ export function buildWatchtowerSnapshot(params: {
     if (!primaryBot) continue;
 
     // Must be an oversight principal (bot owner, admin, security_admin, or relevant team admin)
-    const oversight = isOversightPrincipalForChannel(store, kernel, orgId, actor, ch, primaryBot);
+    const oversight = isOversightPrincipalForChannel(store, kernel, orgId, actor, ch, primaryBot, cache);
     if (!oversight.eligible) continue;
 
-    const { level } = resolveEffectiveChannelVisibility(store, orgId, ch, primaryBot);
+    const { level } = resolveEffectiveChannelVisibility(store, orgId, ch, primaryBot, cache);
     // CRITICAL PRIVACY INVARIANT: 'none' MUST NEVER appear in anyone else's Watchtower
     if (level === 'none') continue;
 
     const requester = usersById.get(ch.createdByUserId);
-    const chActiveRun = activeRuns.find((r) => r.channelId === ch.id);
-    const chTask = allTasks.find((t) => t.channelId === ch.id);
-    const chPendingAp = store.listPendingApprovals(orgId).some((a) => a.channelId === ch.id && a.status === 'pending');
-    const chGuard = Boolean(store.getChannelGuardrail(ch.id, orgId)?.armed);
-    const chAudits = auditEvents.filter((e) => e.channelId === ch.id);
+    const chActiveRun = activeRunByChannel.get(ch.id);
+    const chTask = tasksByChannel.get(ch.id)?.[0];
+    const chPendingAp = pendingApprovalChannels.has(ch.id);
+    const chGuard = isChannelGuardrailArmed(ch.id);
+    const chAudits = auditsByChannel.get(ch.id) ?? [];
     const capsUsed = Array.from(new Set(chAudits.map((e) => e.capability))).slice(0, 6);
 
     const status: WatchtowerOtherWorkItem['status'] = chActiveRun
@@ -615,7 +695,7 @@ export function buildWatchtowerSnapshot(params: {
     let canReply = false;
     if (level === 'read' || level === 'read_reply') {
       canOpenThread = true;
-      canReply = level === 'read_reply' && kernel.canWriteWorkspace(actor);
+      canReply = level === 'read_reply' && actorCanWrite;
       const recentMsgs = store.listMessages(ch.id, 1);
       const lastMsg = recentMsgs[recentMsgs.length - 1];
       summary = chTask?.title
@@ -652,11 +732,16 @@ export function buildWatchtowerSnapshot(params: {
 
   workingForOthers.sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt));
 
+  let globalVisibility = cache.userVisibility?.get(actor.id);
+  if (!globalVisibility) {
+    globalVisibility = store.getUserWatchtowerVisibility(orgId, actor.id);
+  }
+
   return {
     needsYou,
     runningNow,
     workingForOthers,
-    globalVisibility: store.getUserWatchtowerVisibility(orgId, actor.id),
+    globalVisibility,
     counts: {
       needsYou: needsYou.length,
       runningNow: runningNow.length,

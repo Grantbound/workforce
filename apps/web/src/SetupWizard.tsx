@@ -101,8 +101,9 @@ const PROVIDER_DEFAULTS: Record<ProviderPreset, { label: string; model: string; 
 export function ModelProviderForm(props: {
   draft: ProviderDraft;
   onChange: (next: ProviderDraft) => void;
+  setupToken?: string;
 }) {
-  const { draft, onChange } = props;
+  const { draft, onChange, setupToken } = props;
   const [detecting, setDetecting] = useState(false);
   const [detected, setDetected] = useState<LocalDetection | null>(null);
   const [testing, setTesting] = useState(false);
@@ -126,7 +127,9 @@ export function ModelProviderForm(props: {
   async function detectLocal() {
     setDetecting(true);
     try {
-      const res = await fetch(orgApiPath('/models/detect-local'));
+      const headers: Record<string, string> = {};
+      if (setupToken?.trim()) headers['X-Grantbound-Setup-Token'] = setupToken.trim();
+      const res = await fetch(orgApiPath('/models/detect-local'), { headers });
       if (res.ok) {
         const data = (await res.json()) as LocalDetection;
         setDetected(data);
@@ -151,9 +154,11 @@ export function ModelProviderForm(props: {
     setTesting(true);
     setTestResult(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (setupToken?.trim()) headers['X-Grantbound-Setup-Token'] = setupToken.trim();
       const res = await fetch(orgApiPath('/models/test'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           provider: draft.provider,
           model: draft.model.trim(),
@@ -320,8 +325,10 @@ export function ModelProviderForm(props: {
 }
 
 export function SetupWizard(props: {
+  setupTokenRequired?: boolean;
   onComplete: (result: { userId: string; channelId?: string; message: string }) => Promise<void>;
 }) {
+  const { setupTokenRequired = false } = props;
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -333,6 +340,7 @@ export function SetupWizard(props: {
   // Step 1: Admin Account
   const [adminName, setAdminName] = useState('');
   const [adminEmail, setAdminEmail] = useState('');
+  const [setupToken, setSetupToken] = useState('');
 
   // Step 2: Model Provider
   const [skipModel, setSkipModel] = useState(false);
@@ -361,9 +369,11 @@ export function SetupWizard(props: {
       // 1. Create initial Owner/Admin user (sets HttpOnly session cookie automatically for first user)
       let user = createdUser;
       if (!user) {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (setupToken.trim()) headers['X-Grantbound-Setup-Token'] = setupToken.trim();
         const uRes = await fetch(orgApiPath('/users'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             displayName: adminName.trim(),
             email: adminEmail.trim(),
@@ -495,6 +505,10 @@ export function SetupWizard(props: {
                 setError('Password must be at least 8 characters.');
                 return;
               }
+              if (setupTokenRequired && !setupToken.trim()) {
+                setError('A bootstrap Setup Token (GRANTBOUND_SETUP_TOKEN) is required by this deployment.');
+                return;
+              }
               setError(null);
               setStep(2);
             }}
@@ -533,6 +547,20 @@ export function SetupWizard(props: {
                 onChange={(e) => setAdminPassword(e.target.value)}
               />
             </label>
+            {setupTokenRequired && (
+              <label className="field-label">
+                Bootstrap Setup Token (required)
+                <input
+                  className="field-input"
+                  type="password"
+                  required
+                  autoComplete="off"
+                  placeholder="Enter GRANTBOUND_SETUP_TOKEN from your deployment"
+                  value={setupToken}
+                  onChange={(e) => setSetupToken(e.target.value)}
+                />
+              </label>
+            )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
               <button type="submit" className="btn btn-primary">
                 Next: Choose AI Model →
@@ -544,7 +572,7 @@ export function SetupWizard(props: {
         {/* STEP 2: AI MODEL */}
         {step === 2 && (
           <div>
-            <ModelProviderForm draft={providerDraft} onChange={setProviderDraft} />
+            <ModelProviderForm draft={providerDraft} onChange={setProviderDraft} setupToken={setupToken} />
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 16, gap: 8, flexWrap: 'wrap' }}>
               <button type="button" className="btn btn-secondary" onClick={() => setStep(1)}>
                 ← Back

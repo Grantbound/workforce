@@ -101,10 +101,14 @@ export function usePwa(): PwaState {
         })
         .catch(() => {});
 
-      const hadController = Boolean(navigator.serviceWorker.controller);
+      let hasController = Boolean(navigator.serviceWorker.controller);
       let refreshing = false;
       onControllerChange = () => {
-        if (hadController && !refreshing) {
+        if (!hasController) {
+          hasController = true;
+          return;
+        }
+        if (!refreshing) {
           refreshing = true;
           window.location.reload();
         }

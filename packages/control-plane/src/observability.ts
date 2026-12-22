@@ -17,14 +17,48 @@ export interface OtelSpanRecord {
  */
 export class WorkforceTracer {
   private readonly spans: OtelSpanRecord[] = [];
+  private readonly pendingExport: OtelSpanRecord[] = [];
+  private flushTimer?: ReturnType<typeof setTimeout>;
   private readonly otlpEndpoint?: string;
   private readonly serviceName: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly batchSize = 32;
+  private readonly maxPendingSpans = 512;
 
   constructor(options?: { otlpEndpoint?: string; serviceName?: string; fetchImpl?: typeof fetch }) {
-    this.otlpEndpoint = options?.otlpEndpoint ?? process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    const rawEndpoint = (options?.otlpEndpoint ?? process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? '').trim();
+    this.otlpEndpoint = rawEndpoint || undefined;
     this.serviceName = options?.serviceName ?? 'grantbound-workforce-control-plane';
     this.fetchImpl = options?.fetchImpl ?? fetch;
+  }
+
+  private scheduleOtlpFlush(): void {
+    if (!this.otlpEndpoint) return;
+    if (this.pendingExport.length >= this.batchSize) {
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = undefined;
+      }
+      void this.flushOtlp();
+      return;
+    }
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = undefined;
+        void this.flushOtlp();
+      }, 2_000);
+      this.flushTimer.unref?.();
+    }
+  }
+
+  async flushOtlp(): Promise<boolean> {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (!this.otlpEndpoint || this.pendingExport.length === 0) return false;
+    const batch = this.pendingExport.splice(0, this.batchSize);
+    return this.exportOtlp(batch);
   }
 
   startSpan(
@@ -57,7 +91,11 @@ export class WorkforceTracer {
         this.spans.push(record);
         if (this.spans.length > 500) this.spans.shift();
         if (this.otlpEndpoint) {
-          void this.exportOtlp([record]);
+          this.pendingExport.push(record);
+          if (this.pendingExport.length > this.maxPendingSpans) {
+            this.pendingExport.splice(0, this.pendingExport.length - this.maxPendingSpans);
+          }
+          this.scheduleOtlpFlush();
         }
         return record;
       },
@@ -74,7 +112,11 @@ export class WorkforceTracer {
       const target = this.otlpEndpoint.endsWith('/v1/traces')
         ? this.otlpEndpoint
         : `${this.otlpEndpoint.replace(/\/+$/, '')}/v1/traces`;
-      await assertSafeOutboundUrl(target, { allowHttpLoopback: true, allowPrivateVpc: true });
+      await assertSafeOutboundUrl(target, {
+        allowHttpLoopback: true,
+        allowPrivateVpc: true,
+        allowHttpPrivateVpc: true,
+      });
       const body = JSON.stringify({
         resourceSpans: [
           {

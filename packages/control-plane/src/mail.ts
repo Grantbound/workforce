@@ -39,8 +39,11 @@ function dotStuffBody(body: string): string {
   return body.replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..');
 }
 
+const MAX_MAIL_BUFFER_BYTES = 8 * 1024 * 1024; // 8 MiB
+
 function createLineReader(socket: Socket | TLSSocket, timeoutMs: number) {
   let buffer = '';
+  let bufferedBytes = 0;
   const waiters: Array<{ resolve: (line: string) => void; reject: (err: Error) => void }> = [];
   const lines: string[] = [];
   let closedErr: Error | null = null;
@@ -59,7 +62,14 @@ function createLineReader(socket: Socket | TLSSocket, timeoutMs: number) {
     while (waiters.length > 0) waiters.shift()?.reject(closedErr);
   });
   socket.on('data', (chunk: Buffer | string) => {
-    buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    const strChunk = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    bufferedBytes += Buffer.byteLength(strChunk, 'utf8');
+    if (bufferedBytes > MAX_MAIL_BUFFER_BYTES) {
+      const err = new Error('MAIL_RESPONSE_TOO_LARGE');
+      socket.destroy(err);
+      return;
+    }
+    buffer += strChunk;
     let idx = buffer.indexOf('\n');
     while (idx !== -1) {
       const line = buffer.slice(0, idx).replace(/\r$/, '');
@@ -170,7 +180,10 @@ export async function sendMailViaSmtp(
     if (greeting.code !== 220) throw new Error(`SMTP_GREETING_ERROR_${greeting.code}`);
 
     let ehlo = await sendCmd('EHLO grantbound.local', [250]);
-    if (!config.secure && config.startTls && ehlo.lines.some((l) => /STARTTLS/i.test(l))) {
+    if (!config.secure && config.startTls) {
+      if (!ehlo.lines.some((l) => /STARTTLS/i.test(l))) {
+        throw new Error('SMTP_STARTTLS_UNSUPPORTED: STARTTLS was required but not advertised by the SMTP server.');
+      }
       await sendCmd('STARTTLS', [220]);
       socket.removeAllListeners('data');
       socket.removeAllListeners('timeout');
@@ -266,10 +279,11 @@ export async function fetchMailViaImap(
 
   try {
     await reader.nextLine(); // greeting
-    const escapedUser = config.user.replace(/["\\]/g, '\\$&');
-    const escapedPass = config.pass.replace(/["\\]/g, '\\$&');
+    const escapedUser = sanitizeHeaderValue(config.user).replace(/["\\]/g, '\\$&');
+    const escapedPass = sanitizeHeaderValue(config.pass).replace(/["\\]/g, '\\$&');
+    const safeMailbox = sanitizeHeaderValue(config.mailbox || 'INBOX').replace(/["\\]/g, '');
     await runCommand(`LOGIN "${escapedUser}" "${escapedPass}"`);
-    await runCommand(`SELECT "${(config.mailbox || 'INBOX').replace(/["\\]/g, '')}"`);
+    await runCommand(`SELECT "${safeMailbox}"`);
 
     const seqNum = /^\d+$/.test(messageId) ? messageId : '1';
     const fetched = await runCommand(`FETCH ${seqNum} (BODY[HEADER.FIELDS (FROM SUBJECT DATE)] BODY[TEXT])`);
