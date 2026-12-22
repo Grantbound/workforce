@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS ws_bots (
   frozen BOOLEAN NOT NULL DEFAULT FALSE,
   default_watchtower_visibility TEXT,
   subagent_limits_json JSONB,
+  runtime_kind TEXT NOT NULL DEFAULT 'native',
+  remote_agui_json JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_bots_org ON ws_bots (org_id);
@@ -249,6 +251,11 @@ CREATE TABLE IF NOT EXISTS ws_routines (
   last_status TEXT,
   last_error TEXT,
   run_count INTEGER NOT NULL DEFAULT 0,
+  mode TEXT NOT NULL DEFAULT 'act',
+  until_criteria TEXT,
+  goal_completed_at TIMESTAMPTZ,
+  only_if_json JSONB,
+  thread_routing TEXT NOT NULL DEFAULT 'same_thread',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -749,6 +756,93 @@ CREATE TABLE IF NOT EXISTS gb_confirmations (
 );
 `;
 
+export interface WorkforcePostgresMigration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+export const WORKFORCE_POSTGRES_MIGRATIONS: readonly WorkforcePostgresMigration[] = [
+  {
+    version: 1,
+    name: '001_core_tables_and_indexes',
+    sql: 'SELECT 1;',
+  },
+  {
+    version: 2,
+    name: '002_auth_channel_bot_audit_columns',
+    sql: /* sql */ `
+ALTER TABLE ws_users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE ws_bots ADD COLUMN IF NOT EXISTS egress_allowlist_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE ws_audit_events ADD COLUMN IF NOT EXISTS checkpoint_id TEXT;
+ALTER TABLE ws_channels ADD COLUMN IF NOT EXISTS description TEXT;
+ALTER TABLE ws_channels ADD COLUMN IF NOT EXISTS permissions_json JSONB;
+`,
+  },
+  {
+    version: 3,
+    name: '003_routine_cron_and_status_columns',
+    sql: /* sql */ `
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS cron_expression TEXT;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS timezone TEXT;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS last_status TEXT;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS run_count INTEGER NOT NULL DEFAULT 0;
+`,
+  },
+  {
+    version: 4,
+    name: '004_wave4_durable_runtime_and_archives',
+    sql: /* sql */ `
+CREATE INDEX IF NOT EXISTS idx_ws_run_checkpoints_run ON ws_run_checkpoints (org_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_ws_run_events_channel_seq ON ws_run_events (org_id, channel_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_ws_run_events_run ON ws_run_events (org_id, run_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_ws_siem_dlq_retry ON ws_siem_dlq (org_id, next_retry_at ASC);
+CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_archived ON ws_workspace_archives (org_id, archived_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_bot ON ws_workspace_archives (org_id, bot_id);
+`,
+  },
+  {
+    version: 5,
+    name: '005_wave5_tasks_subagents_watchtower',
+    sql: /* sql */ `
+ALTER TABLE ws_bots ADD COLUMN IF NOT EXISTS default_watchtower_visibility TEXT;
+ALTER TABLE ws_bots ADD COLUMN IF NOT EXISTS subagent_limits_json JSONB;
+ALTER TABLE ws_channels ADD COLUMN IF NOT EXISTS task_id TEXT;
+ALTER TABLE ws_channels ADD COLUMN IF NOT EXISTS parent_bot_id TEXT;
+ALTER TABLE ws_channels ADD COLUMN IF NOT EXISTS watchtower_visibility TEXT;
+ALTER TABLE ws_channels ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
+`,
+  },
+  {
+    version: 6,
+    name: '006_wave6_artifacts_and_computer_takeover',
+    sql: /* sql */ `
+CREATE INDEX IF NOT EXISTS idx_ws_artifacts_org_updated ON ws_artifacts (org_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_artifacts_channel ON ws_artifacts (org_id, channel_id);
+CREATE INDEX IF NOT EXISTS idx_ws_takeovers_org_status ON ws_computer_takeover_requests (org_id, status, created_at DESC);
+`,
+  },
+  {
+    version: 7,
+    name: '007_wave7_agui_skills_routines_browser_vault',
+    sql: /* sql */ `
+ALTER TABLE ws_bots ADD COLUMN IF NOT EXISTS runtime_kind TEXT NOT NULL DEFAULT 'native';
+ALTER TABLE ws_bots ADD COLUMN IF NOT EXISTS remote_agui_json JSONB;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'act';
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS until_criteria TEXT;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS goal_completed_at TIMESTAMPTZ;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS only_if_json JSONB;
+ALTER TABLE ws_routines ADD COLUMN IF NOT EXISTS thread_routing TEXT NOT NULL DEFAULT 'same_thread';
+CREATE INDEX IF NOT EXISTS idx_ws_skills_org_status ON ws_skills (org_id, status, slug);
+CREATE INDEX IF NOT EXISTS idx_ws_browser_logins_org_host ON ws_browser_logins (org_id, hostname);
+`,
+  },
+];
+
+export const WORKFORCE_POSTGRES_SCHEMA_VERSION =
+  WORKFORCE_POSTGRES_MIGRATIONS[WORKFORCE_POSTGRES_MIGRATIONS.length - 1]!.version;
+
 export interface PgPoolLike {
   query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
   end(): Promise<void>;
@@ -811,6 +905,43 @@ export class PostgresWorkforceStore {
   async migrate(): Promise<void> {
     await this.pool.query(WORKFORCE_POSTGRES_SCHEMA);
     await this.pool.query(WORKFORCE_POSTGRES_EXTENDED_SCHEMA);
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS ws_schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    const existing = await this.pool.query<{ version: number }>(
+      'SELECT version FROM ws_schema_migrations ORDER BY version ASC',
+    );
+    const applied = new Set<number>(existing.rows.map((r) => Number(r.version)));
+    for (const migration of WORKFORCE_POSTGRES_MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      await this.pool.query(migration.sql);
+      await this.pool.query(
+        'INSERT INTO ws_schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+        [migration.version, migration.name],
+      );
+    }
+  }
+
+  async getSchemaVersion(): Promise<number> {
+    const res = await this.pool.query<{ version: number }>(
+      'SELECT COALESCE(MAX(version), 0) AS version FROM ws_schema_migrations',
+    );
+    return Number(res.rows[0]?.version ?? 0);
+  }
+
+  async listAppliedMigrations(): Promise<Array<{ version: number; name: string; appliedAt: string }>> {
+    const res = await this.pool.query<{ version: number; name: string; applied_at: string }>(
+      'SELECT version, name, applied_at::text AS applied_at FROM ws_schema_migrations ORDER BY version ASC',
+    );
+    return res.rows.map((r) => ({
+      version: Number(r.version),
+      name: String(r.name),
+      appliedAt: String(r.applied_at),
+    }));
   }
 
   async getKv(key: string): Promise<string | undefined> {

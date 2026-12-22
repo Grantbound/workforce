@@ -181,7 +181,30 @@ export class WorkforceStore {
   }
 
   private migrate(): void {
-    this.db.exec(`
+    this.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS ws_schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+      `);
+      const appliedRows = this.db
+        .prepare('SELECT version FROM ws_schema_migrations')
+        .all() as Array<{ version: number }>;
+      const applied = new Set<number>(appliedRows.map((r) => Number(r.version)));
+      const recordMigration = (version: number, name: string, run: () => void): void => {
+        run();
+        if (!applied.has(version)) {
+          this.db
+            .prepare('INSERT OR IGNORE INTO ws_schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+            .run(version, name, new Date().toISOString());
+          applied.add(version);
+        }
+      };
+
+      recordMigration(1, '001_core_tables_and_indexes', () => {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS ws_users (
         id TEXT PRIMARY KEY,
         org_id TEXT NOT NULL,
@@ -413,6 +436,54 @@ export class WorkforceStore {
         PRIMARY KEY (org_id, namespace)
       );
 
+      CREATE INDEX IF NOT EXISTS idx_ws_users_org_email ON ws_users (org_id, lower(email));
+      CREATE INDEX IF NOT EXISTS idx_ws_groups_org_slug ON ws_groups (org_id, slug);
+      CREATE INDEX IF NOT EXISTS idx_ws_bots_org_owner ON ws_bots (org_id, owner_user_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_bot_shares_org_bot ON ws_bot_shares (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_channels_org_created ON ws_channels (org_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_ws_messages_channel_created ON ws_messages (channel_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_messages_org ON ws_messages (org_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_ws_approvals_org_status ON ws_pending_approvals (org_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_approvals_channel ON ws_pending_approvals (org_id, channel_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_approvals_bot ON ws_pending_approvals (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_memories_org_scope ON ws_memories (org_id, scope, status);
+      CREATE INDEX IF NOT EXISTS idx_ws_memories_bot ON ws_memories (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_checkpoints_org_created ON ws_checkpoints (org_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_seq ON ws_audit_events (org_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_actor ON ws_audit_events (org_id, actor_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_bot ON ws_audit_events (org_id, bot_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_channel ON ws_audit_events (org_id, channel_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_decision ON ws_audit_events (org_id, decision, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_created ON ws_audit_events (org_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_cap ON ws_audit_events (org_id, capability, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_sessions_user ON ws_sessions (org_id, user_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_sessions_user_only ON ws_sessions (user_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_sessions_expires ON ws_sessions (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_ws_routines_org_bot ON ws_routines (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_routines_org_owner ON ws_routines (org_id, owner_user_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_bridges_org_bot ON ws_messaging_bridges (org_id, bot_id);
+      CREATE INDEX IF NOT EXISTS idx_ws_models_org ON ws_model_endpoints (org_id, is_default DESC);
+        `);
+      });
+
+      recordMigration(2, '002_auth_channel_bot_audit_columns', () => {
+        this.ensureColumn('ws_users', 'password_hash', 'TEXT');
+        this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
+        this.ensureColumn('ws_audit_events', 'checkpoint_id', 'TEXT');
+        this.ensureColumn('ws_channels', 'description', 'TEXT');
+        this.ensureColumn('ws_channels', 'permissions_json', "TEXT NOT NULL DEFAULT '{}'");
+      });
+
+      recordMigration(3, '003_routine_cron_and_status_columns', () => {
+        this.ensureColumn('ws_routines', 'cron_expression', 'TEXT');
+        this.ensureColumn('ws_routines', 'timezone', 'TEXT');
+        this.ensureColumn('ws_routines', 'last_status', 'TEXT');
+        this.ensureColumn('ws_routines', 'last_error', 'TEXT');
+        this.ensureColumn('ws_routines', 'run_count', 'INTEGER NOT NULL DEFAULT 0');
+      });
+
+      recordMigration(4, '004_wave4_durable_runtime_and_archives', () => {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS ws_run_checkpoints (
         request_id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -469,42 +540,17 @@ export class WorkforceStore {
         restored_at TEXT
       );
 
-      -- Secondary indexes for high-performance multi-user & audit queries
-      CREATE INDEX IF NOT EXISTS idx_ws_users_org_email ON ws_users (org_id, lower(email));
-      CREATE INDEX IF NOT EXISTS idx_ws_groups_org_slug ON ws_groups (org_id, slug);
-      CREATE INDEX IF NOT EXISTS idx_ws_bots_org_owner ON ws_bots (org_id, owner_user_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_bot_shares_org_bot ON ws_bot_shares (org_id, bot_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_channels_org_created ON ws_channels (org_id, created_at);
-      CREATE INDEX IF NOT EXISTS idx_ws_messages_channel_created ON ws_messages (channel_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_messages_org ON ws_messages (org_id, created_at);
-      CREATE INDEX IF NOT EXISTS idx_ws_approvals_org_status ON ws_pending_approvals (org_id, status, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_approvals_channel ON ws_pending_approvals (org_id, channel_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_approvals_bot ON ws_pending_approvals (org_id, bot_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_memories_org_scope ON ws_memories (org_id, scope, status);
-      CREATE INDEX IF NOT EXISTS idx_ws_memories_bot ON ws_memories (org_id, bot_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_checkpoints_org_created ON ws_checkpoints (org_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_ws_run_checkpoints_run ON ws_run_checkpoints (org_id, run_id);
       CREATE INDEX IF NOT EXISTS idx_ws_run_events_channel_seq ON ws_run_events (org_id, channel_id, seq ASC);
       CREATE INDEX IF NOT EXISTS idx_ws_run_events_run ON ws_run_events (org_id, run_id, seq ASC);
       CREATE INDEX IF NOT EXISTS idx_ws_siem_dlq_retry ON ws_siem_dlq (org_id, next_retry_at ASC);
       CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_archived ON ws_workspace_archives (org_id, archived_at DESC);
       CREATE INDEX IF NOT EXISTS idx_ws_workspace_archives_org_bot ON ws_workspace_archives (org_id, bot_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_seq ON ws_audit_events (org_id, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_actor ON ws_audit_events (org_id, actor_id, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_bot ON ws_audit_events (org_id, bot_id, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_channel ON ws_audit_events (org_id, channel_id, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_decision ON ws_audit_events (org_id, decision, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_created ON ws_audit_events (org_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_audit_org_cap ON ws_audit_events (org_id, capability, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_ws_sessions_user ON ws_sessions (org_id, user_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_sessions_user_only ON ws_sessions (user_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_sessions_expires ON ws_sessions (expires_at);
-      CREATE INDEX IF NOT EXISTS idx_ws_routines_org_bot ON ws_routines (org_id, bot_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_routines_org_owner ON ws_routines (org_id, owner_user_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_bridges_org_bot ON ws_messaging_bridges (org_id, bot_id);
-      CREATE INDEX IF NOT EXISTS idx_ws_models_org ON ws_model_endpoints (org_id, is_default DESC);
+        `);
+      });
 
-      -- Wave 5: Tasks, Steps, Subagents, Human Decisions & Visibility Preferences
+      recordMigration(5, '005_wave5_tasks_subagents_watchtower', () => {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS ws_tasks (
         id TEXT PRIMARY KEY,
         org_id TEXT NOT NULL,
@@ -604,8 +650,17 @@ export class WorkforceStore {
         updated_at TEXT NOT NULL,
         PRIMARY KEY (org_id, user_id)
       );
+        `);
+        this.ensureColumn('ws_bots', 'default_watchtower_visibility', 'TEXT');
+        this.ensureColumn('ws_bots', 'subagent_limits_json', 'TEXT');
+        this.ensureColumn('ws_channels', 'task_id', 'TEXT');
+        this.ensureColumn('ws_channels', 'parent_bot_id', 'TEXT');
+        this.ensureColumn('ws_channels', 'watchtower_visibility', 'TEXT');
+        this.ensureColumn('ws_channels', 'archived', 'INTEGER NOT NULL DEFAULT 0');
+      });
 
-      -- Wave 6: First-Class Artifacts, Versions, Comments & Proactive Computer Takeover Requests
+      recordMigration(6, '006_wave6_artifacts_and_computer_takeover', () => {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS ws_artifacts (
         id TEXT PRIMARY KEY,
         org_id TEXT NOT NULL,
@@ -663,8 +718,11 @@ export class WorkforceStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ws_takeovers_org_status ON ws_computer_takeover_requests (org_id, status, created_at DESC);
+        `);
+      });
 
-      -- Wave 7: Skills Registry & Zero-Exposure Browser Login Vault
+      recordMigration(7, '007_wave7_agui_skills_routines_browser_vault', () => {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS ws_skills (
         id TEXT PRIMARY KEY,
         org_id TEXT NOT NULL,
@@ -698,30 +756,36 @@ export class WorkforceStore {
         last_used_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ws_browser_logins_org_host ON ws_browser_logins (org_id, hostname);
-    `);
-    this.ensureColumn('ws_users', 'password_hash', 'TEXT');
-    this.ensureColumn('ws_bots', 'egress_allowlist_json', "TEXT NOT NULL DEFAULT '[]'");
-    this.ensureColumn('ws_bots', 'default_watchtower_visibility', 'TEXT');
-    this.ensureColumn('ws_bots', 'subagent_limits_json', 'TEXT');
-    this.ensureColumn('ws_bots', 'runtime_kind', "TEXT NOT NULL DEFAULT 'native'");
-    this.ensureColumn('ws_bots', 'remote_agui_json', 'TEXT');
-    this.ensureColumn('ws_audit_events', 'checkpoint_id', 'TEXT');
-    this.ensureColumn('ws_channels', 'description', 'TEXT');
-    this.ensureColumn('ws_channels', 'permissions_json', "TEXT NOT NULL DEFAULT '{}'");
-    this.ensureColumn('ws_channels', 'task_id', 'TEXT');
-    this.ensureColumn('ws_channels', 'parent_bot_id', 'TEXT');
-    this.ensureColumn('ws_channels', 'watchtower_visibility', 'TEXT');
-    this.ensureColumn('ws_channels', 'archived', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('ws_routines', 'cron_expression', 'TEXT');
-    this.ensureColumn('ws_routines', 'timezone', 'TEXT');
-    this.ensureColumn('ws_routines', 'last_status', 'TEXT');
-    this.ensureColumn('ws_routines', 'last_error', 'TEXT');
-    this.ensureColumn('ws_routines', 'run_count', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('ws_routines', 'mode', "TEXT NOT NULL DEFAULT 'act'");
-    this.ensureColumn('ws_routines', 'until_criteria', 'TEXT');
-    this.ensureColumn('ws_routines', 'goal_completed_at', 'TEXT');
-    this.ensureColumn('ws_routines', 'only_if_json', 'TEXT');
-    this.ensureColumn('ws_routines', 'thread_routing', "TEXT NOT NULL DEFAULT 'same_thread'");
+        `);
+        this.ensureColumn('ws_bots', 'runtime_kind', "TEXT NOT NULL DEFAULT 'native'");
+        this.ensureColumn('ws_bots', 'remote_agui_json', 'TEXT');
+        this.ensureColumn('ws_routines', 'mode', "TEXT NOT NULL DEFAULT 'act'");
+        this.ensureColumn('ws_routines', 'until_criteria', 'TEXT');
+        this.ensureColumn('ws_routines', 'goal_completed_at', 'TEXT');
+        this.ensureColumn('ws_routines', 'only_if_json', 'TEXT');
+        this.ensureColumn('ws_routines', 'thread_routing', "TEXT NOT NULL DEFAULT 'same_thread'");
+      });
+
+      this.db.exec('PRAGMA user_version = 7');
+    });
+  }
+
+  getSchemaVersion(): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(version), 0) AS version FROM ws_schema_migrations')
+      .get() as { version?: number } | undefined;
+    return Number(row?.version ?? 0);
+  }
+
+  listAppliedMigrations(): Array<{ version: number; name: string; appliedAt: string }> {
+    const rows = this.db
+      .prepare('SELECT version, name, applied_at FROM ws_schema_migrations ORDER BY version ASC')
+      .all() as Array<{ version: number; name: string; applied_at: string }>;
+    return rows.map((r) => ({
+      version: Number(r.version),
+      name: String(r.name),
+      appliedAt: String(r.applied_at),
+    }));
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {

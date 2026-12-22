@@ -578,6 +578,48 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'migrate') {
+    mkdirSync(dataDir, { recursive: true });
+    const { migrateGrantboundSqliteSchemaSync } = await import('./kernel.js');
+    const { WorkforceStore } = await import('./store.js');
+    const gbDbPath = join(dataDir, 'grantbound.db');
+    const wsDbPath = join(dataDir, 'workforce.db');
+    const gbMigration = migrateGrantboundSqliteSchemaSync(gbDbPath);
+    const store = new WorkforceStore(wsDbPath);
+    const sqliteVersion = store.getSchemaVersion();
+    const sqliteMigrations = store.listAppliedMigrations();
+    store.close();
+
+    let postgresResult: { schemaVersion: number; appliedMigrations: Array<{ version: number; name: string; appliedAt: string }> } | undefined;
+    if (process.env.DATABASE_URL) {
+      const { PostgresWorkforceStore } = await import('./postgres-adapter.js');
+      const pg = await PostgresWorkforceStore.connect(process.env.DATABASE_URL);
+      try {
+        await pg.migrate();
+        postgresResult = {
+          schemaVersion: await pg.getSchemaVersion(),
+          appliedMigrations: await pg.listAppliedMigrations(),
+        };
+      } finally {
+        await pg.close();
+      }
+    }
+
+    printJson({
+      ok: true,
+      dataDir,
+      sqlite: {
+        workforceDb: wsDbPath,
+        grantboundDb: gbDbPath,
+        schemaVersion: sqliteVersion,
+        appliedMigrations: sqliteMigrations,
+        hasLegacyDuplicateReceiptSeq: gbMigration.hasLegacyDuplicateReceiptSeq,
+      },
+      ...(postgresResult ? { postgres: postgresResult } : {}),
+    });
+    return;
+  }
+
   let pgStore: Awaited<ReturnType<typeof import('./postgres-adapter.js').PostgresWorkforceStore.connect>> | undefined;
   let pgRealtimeBus: Awaited<ReturnType<NonNullable<typeof pgStore>['createNotifyRealtimeBus']>> | undefined;
   if (process.env.DATABASE_URL && cmd === 'serve') {

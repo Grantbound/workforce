@@ -141,6 +141,8 @@ export interface ModelTurnRequest {
   preferredTier?: ModelTier;
   /** Optional per-turn max output tokens override (takes precedence over endpoint.maxTokens). */
   maxTokens?: number;
+  /** Optional reasoning/thinking effort hint ('low' | 'medium' | 'high') forwarded to OpenAI-compatible endpoints. */
+  reasoningEffort?: string;
   toolCallsInRun?: number;
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
@@ -425,6 +427,7 @@ export class ModelRouter {
     timeoutMs: number,
     onTextDelta?: (delta: string) => void,
     maxTokens?: number,
+    reasoningEffort?: string,
   ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
     if (endpoint.provider === 'local-sim') {
       return this.runLocalSim(messages, tools);
@@ -444,7 +447,7 @@ export class ModelRouter {
     if (endpoint.provider === 'vertex') {
       return callVertexGenerateContent(endpoint, messages, tools, combinedSignal, onTextDelta);
     }
-    return this.callOpenAiCompat(endpoint, messages, tools, combinedSignal, onTextDelta);
+    return this.callOpenAiCompat(endpoint, messages, tools, combinedSignal, onTextDelta, reasoningEffort);
   }
 
   async complete(req: ModelTurnRequest): Promise<ModelTurnResponse> {
@@ -516,6 +519,7 @@ export class ModelRouter {
             timeoutMs,
             trackedOnTextDelta,
             req.maxTokens,
+            req.reasoningEffort,
           );
           endpointSucceeded = true;
           break;
@@ -563,6 +567,7 @@ export class ModelRouter {
     tools: RouterToolSpec[],
     signal?: AbortSignal,
     onTextDelta?: (delta: string) => void,
+    reasoningEffort?: string,
   ): Promise<{ text: string; toolCalls: RouterToolCall[]; inputTokens: number; outputTokens: number; streamed?: boolean }> {
     let base = (endpoint.baseUrl ?? (endpoint.provider === 'ollama' ? 'http://127.0.0.1:11434/v1' : 'https://api.openai.com/v1')).replace(/\/$/, '');
     const isAzureFoundry = base.includes('.openai.azure.com') || base.includes('.services.ai.azure.com');
@@ -617,10 +622,16 @@ export class ModelRouter {
     });
 
     const wantStream = Boolean(onTextDelta);
+    const normalizedEffort = reasoningEffort?.trim().toLowerCase();
+    const wireEffort =
+      normalizedEffort && !['default', 'auto', 'automatic', 'none', 'off'].includes(normalizedEffort)
+        ? normalizedEffort
+        : undefined;
     const body: Record<string, unknown> = {
       model: endpoint.model,
       messages: serializedMessages,
       ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
+      ...(wireEffort && endpoint.provider === 'openai-compat' ? { reasoning_effort: wireEffort } : {}),
     };
     if (tools.length > 0) {
       body['tools'] = tools.map((t) => ({

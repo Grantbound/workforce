@@ -65,6 +65,7 @@ export interface ModelRouterBridgeOptions {
   preferredTier?: ModelTier;
   timeoutMs?: number;
   maxTokens?: number;
+  reasoningEffort?: string;
   initialToolCallsExecuted?: number;
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
@@ -190,6 +191,10 @@ export class ModelRouterLanguageModel implements LanguageModel {
     this.id = opts.preferredEndpointId ?? opts.modelRouter.getDefaultEndpointId() ?? 'workforce-router';
   }
 
+  withReasoningEffort(effort: string): LanguageModel {
+    return new ModelRouterLanguageModel({ ...this.opts, reasoningEffort: effort });
+  }
+
   private async invoke(
     messages: ChatMessage[],
     tools: ToolSpec[],
@@ -223,6 +228,7 @@ export class ModelRouterLanguageModel implements LanguageModel {
       toolCallsInRun,
       timeoutMs: this.opts.timeoutMs,
       ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+      ...(this.opts.reasoningEffort ? { reasoningEffort: this.opts.reasoningEffort } : {}),
       signal,
       onTextDelta,
     };

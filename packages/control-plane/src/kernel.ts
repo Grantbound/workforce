@@ -403,17 +403,29 @@ const GUARDRAIL_ESCALATED_CAPS = new Set([
   ...SETUP_CAPABILITY_IDS,
 ]);
 
+export interface GrantboundSqliteMigrationResult {
+  hasLegacyDuplicateReceiptSeq: boolean;
+}
+
+const GB_RECEIPTS_SEQ_UNIQUE_RE = /create\s+unique\s+index\s+if\s+not\s+exists\s+gb_receipts_seq_unique\b[^;]*;?/gi;
+
+function resolveGrantboundSqliteSchema(skipUniqueSeqIndex: boolean): string {
+  return skipUniqueSeqIndex
+    ? GRANTBOUND_SQLITE_SCHEMA.replace(GB_RECEIPTS_SEQ_UNIQUE_RE, '')
+    : GRANTBOUND_SQLITE_SCHEMA;
+}
+
 /**
- * Synchronously upgrades an existing 0.2.0/0.3.0/0.4.0 `@grantbound/core` SQLite database
- * in place to the v0.5.0 schema before `GrantboundKernel` registers capabilities.
- * Mirrors `@grantbound/core`'s `migrateSqliteGrantboundSchema` so existing `~/.grantbound-workforce`
- * data directories upgrade seamlessly with zero receipt loss or startup SQL errors.
+ * Synchronously upgrades an existing 0.2.0/0.3.0/0.4.0/pre-0.5.0 `@grantbound/core` SQLite database
+ * in place to the v0.5.0 schema (including `gb_receipts_seq_unique`) before `GrantboundKernel`
+ * registers capabilities. Mirrors `@grantbound/core`'s `migrateSqliteGrantboundSchema` so existing
+ * `~/.grantbound-workforce` data directories upgrade seamlessly with zero receipt loss or startup SQL errors.
  */
-export function migrateGrantboundSqliteSchemaSync(dbPath: string): void {
+export function migrateGrantboundSqliteSchemaSync(dbPath: string): GrantboundSqliteMigrationResult {
   const db = new DatabaseSync(dbPath);
+  let hasLegacyDuplicateReceiptSeq = false;
   try {
     db.exec('pragma busy_timeout = 5000;');
-    db.exec(GRANTBOUND_SQLITE_SCHEMA);
 
     const hasTable = (name: string): boolean => {
       const row = db
@@ -428,7 +440,7 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): void {
       return map;
     };
 
-    db.exec('BEGIN');
+    db.exec('BEGIN IMMEDIATE');
     try {
       db.exec(`
         create table if not exists gb_subjects (
@@ -548,15 +560,29 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): void {
           if (!cols.has('signature')) db.exec('alter table gb_receipts add column signature text');
         }
         db.exec(`
+          update gb_receipts set operation = 'execute' where operation is null or operation = '';
           create index if not exists gb_receipts_actor_time on gb_receipts(actor_id, created_at desc);
           create index if not exists gb_receipts_capability_time on gb_receipts(capability_id, created_at desc);
           create index if not exists gb_receipts_request on gb_receipts(request_id);
         `);
+        const dupRow = db
+          .prepare(
+            'select count(*) as dups from (select seq from gb_receipts where seq is not null group by seq having count(*) > 1)',
+          )
+          .get() as { dups?: number | bigint } | undefined;
+        if (Number(dupRow?.dups ?? 0) === 0) {
+          db.exec('create unique index if not exists gb_receipts_seq_unique on gb_receipts(seq) where seq is not null;');
+        } else {
+          hasLegacyDuplicateReceiptSeq = true;
+        }
       }
 
       if (hasTable('gb_prepared_actions')) {
         db.exec('create index if not exists gb_prepared_input_hash on gb_prepared_actions(input_hash)');
       }
+
+      // Apply any remaining v0.5.0 tables/indexes after legacy columns are in place.
+      db.exec(resolveGrantboundSqliteSchema(hasLegacyDuplicateReceiptSeq));
 
       db.exec('COMMIT');
     } catch (err) {
@@ -566,6 +592,7 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): void {
   } finally {
     db.close();
   }
+  return { hasLegacyDuplicateReceiptSeq };
 }
 
 /**
@@ -609,11 +636,17 @@ export class GrantboundKernel {
     const confirmationKey = options.confirmationKey ?? randomBytes(32).toString('hex');
     this.assertionSigningKey = options.assertionSigningKey ?? randomBytes(32).toString('hex');
 
-    if (options.grantboundDbPath !== ':memory:') {
-      migrateGrantboundSqliteSchemaSync(options.grantboundDbPath);
+    const migration =
+      options.grantboundDbPath !== ':memory:'
+        ? migrateGrantboundSqliteSchemaSync(options.grantboundDbPath)
+        : { hasLegacyDuplicateReceiptSeq: false };
+    if (migration.hasLegacyDuplicateReceiptSeq) {
+      console.warn(
+        '[grantbound-workforce] Legacy gb_receipts contains duplicate seq values from a prior version; preserving all rows and skipping gb_receipts_seq_unique index creation.',
+      );
     }
     this.sqliteHandle = openNodeSqlite(options.grantboundDbPath === ':memory:' ? undefined : options.grantboundDbPath);
-    this.sqliteHandle.exec(GRANTBOUND_SQLITE_SCHEMA);
+    this.sqliteHandle.exec(resolveGrantboundSqliteSchema(migration.hasLegacyDuplicateReceiptSeq));
     this.persistence = new SqliteGrantboundPersistence(this.sqliteHandle.client);
     this.gb = denyByDefault({
       persistence: this.persistence,
