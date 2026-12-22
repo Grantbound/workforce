@@ -646,11 +646,23 @@ function buildBedrockMessages(messages: RouterMessage[]): Array<Record<string, u
       }
       continue;
     }
+    const userBlocks: Array<Record<string, unknown>> = [];
+    if (m.content) userBlocks.push({ text: m.content });
+    for (const img of m.images ?? []) {
+      const fmt = img.mimeType === 'image/jpeg' ? 'jpeg' : img.mimeType === 'image/gif' ? 'gif' : img.mimeType === 'image/webp' ? 'webp' : 'png';
+      userBlocks.push({
+        image: {
+          format: fmt,
+          source: { bytes: img.base64 },
+        },
+      });
+    }
+    if (userBlocks.length === 0) userBlocks.push({ text: '' });
     const prev = out[out.length - 1];
     if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
-      (prev.content as Array<Record<string, unknown>>).push({ text: m.content });
+      (prev.content as Array<Record<string, unknown>>).push(...userBlocks);
     } else {
-      out.push({ role: 'user', content: [{ text: m.content }] });
+      out.push({ role: 'user', content: userBlocks });
     }
   }
   return out;
@@ -704,7 +716,18 @@ function buildGeminiContents(messages: RouterMessage[]): Array<Record<string, un
       }
       continue;
     }
-    out.push({ role: 'user', parts: [{ text: m.content }] });
+    const userParts: Array<Record<string, unknown>> = [];
+    if (m.content) userParts.push({ text: m.content });
+    for (const img of m.images ?? []) {
+      userParts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.base64,
+        },
+      });
+    }
+    if (userParts.length === 0) userParts.push({ text: '' });
+    out.push({ role: 'user', parts: userParts });
   }
   return out;
 }

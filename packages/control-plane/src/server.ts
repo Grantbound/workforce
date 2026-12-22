@@ -80,6 +80,7 @@ const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.css', '.json', '.webmanifes
 const STATIC_ASSET_EXTS = new Set(['.js', '.css', '.map', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ico', '.woff2', '.woff', '.json', '.webmanifest']);
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_ATTACHMENT_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB for base64-encoded 10 MiB attachments
 const MAX_PUSH_SUBSCRIPTIONS = 500;
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 15;
@@ -87,8 +88,9 @@ const MAX_RATE_BUCKETS = 5000;
 const MIN_PASSWORD_LENGTH = 8;
 
 class PayloadTooLargeError extends Error {
-  constructor() {
-    super('PAYLOAD_TOO_LARGE: Request body exceeds 1 MiB limit.');
+  constructor(limitBytes = MAX_BODY_BYTES) {
+    const limitMb = Math.max(1, Math.round(limitBytes / (1024 * 1024)));
+    super(`PAYLOAD_TOO_LARGE: Request body exceeds ${limitMb} MiB limit.`);
   }
 }
 
@@ -3469,6 +3471,70 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, { removed });
       }
 
+      // Channel File Attachments (membership, write-role, anti-IDOR, magic-byte safe inline)
+      const attSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)/attachments/([^/]+)$`));
+      if (attSingleMatch && method === 'GET') {
+        const chId = decodeURIComponent(attSingleMatch[1]!);
+        const attId = decodeURIComponent(attSingleMatch[2]!);
+        const forceDownload = url.searchParams.get('download') === '1' || url.searchParams.get('download') === 'true';
+        try {
+          const { attachment, data, isSafeInlineImage } = engine.getChannelAttachmentFile(chId, attId, sessionUser.id);
+          const safeFilename = attachment.name.replace(/["\\\r\n]/g, '_');
+          const disposition = isSafeInlineImage && !forceDownload ? 'inline' : 'attachment';
+          res.writeHead(200, {
+            'Content-Type': attachment.mimeType,
+            'Content-Length': String(data.length),
+            'Content-Disposition': `${disposition}; filename="${safeFilename}"`,
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+            'Cache-Control': 'private, no-store',
+          });
+          res.end(data);
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.startsWith('CHANNEL_ACCESS_DENIED') || msg.startsWith('USER_UNAUTHORIZED')) {
+            return sendJson(res, 403, { error: 'forbidden', detail: msg });
+          }
+          return sendProblem(res, 404, 'NOT_FOUND', msg);
+        }
+      }
+
+      const attListMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)/attachments$`));
+      if (attListMatch && method === 'POST') {
+        if (!canWriteWorkspace) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'Read-only roles cannot upload attachments.' });
+        }
+        const chId = decodeURIComponent(attListMatch[1]!);
+        const ch = engine.store.getChannel(chId, engine.orgId);
+        if (!ch) return sendProblem(res, 404, 'NOT_FOUND', `Channel not found: ${chId}`);
+        const visAccess = engine.evaluateChannelAccess(sessionUser, ch);
+        if (!visAccess.canRead) {
+          return sendJson(res, 403, { error: 'forbidden', detail: 'You do not have access to this channel.' });
+        }
+        if (!visAccess.canReply) {
+          return sendJson(res, 403, {
+            error: 'read_only_visibility',
+            detail: 'This conversation is shared as Read Only (cannot upload attachments).',
+          });
+        }
+        const body = await readJson(req, MAX_ATTACHMENT_BODY_BYTES);
+        try {
+          const attachment = engine.uploadChannelAttachment({
+            channelId: chId,
+            actorUserId: sessionUser.id,
+            name: String(body.name ?? 'attachment'),
+            mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+            dataBase64: String(body.dataBase64 ?? ''),
+          });
+          return sendJson(res, 201, { attachment });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = msg.startsWith('ATTACHMENT_TOO_LARGE') ? 413 : 400;
+          return sendJson(res, status, { error: 'attachment_upload_failed', detail: msg });
+        }
+      }
+
       // Channel Messages (strictly membership & 4-level visibility gated + cursor pagination)
       const msgMatch = pathname.match(new RegExp(`^${orgPrefixRe}/channels/([^/]+)/messages$`));
       if (msgMatch && method === 'GET') {
@@ -3507,10 +3573,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           });
         }
         const body = await readJson(req);
+        const attachmentIds = Array.isArray(body.attachmentIds)
+          ? body.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : undefined;
         const result = await engine.sendMessage({
           channelId: chId,
           actorUserId: sessionUser.id,
-          content: String(body.content),
+          content: typeof body.content === 'string' ? body.content : '',
+          attachmentIds,
           initiatorKind: 'person',
         });
         return sendJson(res, 201, {
@@ -3566,8 +3636,11 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           : [];
         const lastUserMsg = [...messagesArr].reverse().find((m) => m.role === 'user')?.content;
         const content = String(body.content ?? lastUserMsg ?? '').trim();
-        if (!content) {
-          return sendJson(res, 400, { error: 'validation_error', detail: 'content is required.' });
+        const attachmentIds = Array.isArray(body.attachmentIds)
+          ? body.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        if (!content && attachmentIds.length === 0) {
+          return sendJson(res, 400, { error: 'validation_error', detail: 'content or attachmentIds is required.' });
         }
 
         res.writeHead(200, {
@@ -3610,6 +3683,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
             channelId,
             actorUserId: sessionUser.id,
             content,
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
             initiatorKind: 'person',
           });
         } catch (err) {
@@ -4186,22 +4260,22 @@ function sendProblem(res: ServerResponse, status: number, title: string, detail:
   res.end(JSON.stringify({ status, title, detail }));
 }
 
-async function readRawBody(req: IncomingMessage): Promise<string> {
+async function readRawBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     totalBytes += buf.length;
-    if (totalBytes > MAX_BODY_BYTES) {
-      throw new PayloadTooLargeError();
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes);
     }
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const raw = (await readRawBody(req)).trim();
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req, maxBytes)).trim();
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
 

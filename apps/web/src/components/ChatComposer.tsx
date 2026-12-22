@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import type { WorkforceSkill } from '../types';
+import { formatBytes, workforceApi } from '../api';
+import type { MessageAttachment, QueuedChannelMessage, WorkforceSkill } from '../types';
 
 interface ComposerBot {
   id: string;
@@ -14,6 +15,18 @@ interface ComposerChannel {
   botIds: string[];
 }
 
+interface PendingAttachment {
+  localId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: MessageAttachment['kind'];
+  previewUrl?: string;
+  uploading: boolean;
+  uploaded?: MessageAttachment;
+  error?: string;
+}
+
 interface Props {
   activeChannel?: ComposerChannel;
   activeChatTitle: string;
@@ -21,12 +34,37 @@ interface Props {
   skills?: WorkforceSkill[];
   canWriteWorkspace: boolean;
   isChannelSending: boolean;
+  activeRunId?: string;
   orgFrozen?: boolean;
-  onSend: (text: string) => Promise<void>;
-  onAttachFile?: (file: { name: string; content: string }) => Promise<boolean | void>;
+  queuedMessages?: QueuedChannelMessage[];
+  onSend: (text: string, options?: { attachments?: MessageAttachment[] }) => Promise<void>;
+  onStopRun?: (runId: string) => Promise<void>;
+  onRemoveQueuedMessage?: (queueId: string) => void;
+  onSendQueuedNow?: (queueId: string) => Promise<void>;
 }
 
-const MAX_ATTACH_BYTES = 512 * 1024;
+const MAX_ATTACHMENTS_PER_MSG = 8;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+function inferAttachmentKind(mimeType: string, name: string): MessageAttachment['kind'] {
+  const lower = mimeType.toLowerCase();
+  if (lower.startsWith('image/') && !lower.includes('svg')) return 'image';
+  if (
+    lower.startsWith('text/') ||
+    /\.(md|markdown|mdx|txt|srt|vtt|csv|tsv|json|yaml|yml|toml|py|ts|tsx|js|jsx|go|rs|sh|sql|html|css|xml|log)$/i.test(
+      name,
+    )
+  ) {
+    return 'text';
+  }
+  return 'binary';
+}
+
+function revokeUrlSafe(url?: string) {
+  if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(url);
+  }
+}
 
 function ChatComposerInner(props: Props) {
   const {
@@ -36,16 +74,25 @@ function ChatComposerInner(props: Props) {
     skills = [],
     canWriteWorkspace,
     isChannelSending,
+    activeRunId,
     orgFrozen,
+    queuedMessages = [],
     onSend,
-    onAttachFile,
+    onStopRun,
+    onRemoveQueuedMessage,
+    onSendQueuedNow,
   } = props;
 
   const [draft, setDraft] = useState('');
   const [dragging, setDragging] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [queueBusyId, setQueueBusyId] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const pendingRef = useRef<PendingAttachment[]>(pendingAttachments);
+  pendingRef.current = pendingAttachments;
 
   const activeSkills = useMemo(() => skills.filter((s) => s.status === 'active'), [skills]);
   const slashQuery = draft.startsWith('/') && !draft.includes(' ') ? draft.slice(1).toLowerCase() : null;
@@ -60,48 +107,181 @@ function ChatComposerInner(props: Props) {
       .slice(0, 6);
   }, [activeSkills, slashQuery]);
 
+  // Clear pending attachments and errors when switching channels
   useEffect(() => {
     setAttachError(null);
+    for (const item of pendingRef.current) revokeUrlSafe(item.previewUrl);
+    setPendingAttachments([]);
   }, [activeChannel?.id]);
+
+  // Cleanup preview object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const item of pendingRef.current) revokeUrlSafe(item.previewUrl);
+    };
+  }, []);
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [draft]);
 
+  const hasUploading = pendingAttachments.some((a) => a.uploading);
+  const readyAttachments = pendingAttachments
+    .map((a) => a.uploaded)
+    .filter((a): a is MessageAttachment => Boolean(a));
+  const canSubmit =
+    Boolean(activeChannel) &&
+    canWriteWorkspace &&
+    !hasUploading &&
+    (Boolean(draft.trim()) || readyAttachments.length > 0);
+
   async function submit(overrideText?: string) {
+    if (!activeChannel || !canWriteWorkspace) return;
     const text = (overrideText ?? draft).trim();
-    if (!text || !activeChannel || isChannelSending || !canWriteWorkspace) return;
+    const attached = overrideText ? [] : readyAttachments;
+    if ((!text && attached.length === 0) || (!overrideText && hasUploading)) return;
+
+    const snapshot = overrideText ? [] : pendingAttachments;
     if (!overrideText) {
       setDraft('');
+      setPendingAttachments([]);
+      setAttachError(null);
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
     }
-    await onSend(text);
+    try {
+      await onSend(text, attached.length > 0 ? { attachments: attached } : undefined);
+      for (const item of snapshot) revokeUrlSafe(item.previewUrl);
+    } catch {
+      if (!overrideText) {
+        setDraft(text);
+        if (snapshot.length > 0) setPendingAttachments(snapshot);
+      }
+    }
   }
 
-  async function handleFileList(list: FileList | null) {
-    if (!list || list.length === 0 || !onAttachFile) return;
-    const f = list[0]!;
+  async function handleFileList(list: FileList | File[] | null) {
+    if (!list || !activeChannel) return;
+    const files = Array.from(list);
+    if (files.length === 0) return;
     setAttachError(null);
-    if (f.size > MAX_ATTACH_BYTES) {
-      setAttachError(`"${f.name}" exceeds the 512 KiB sandbox text upload limit.`);
+
+    const existing = pendingRef.current.length;
+    const available = Math.max(0, MAX_ATTACHMENTS_PER_MSG - existing);
+    if (available === 0) {
+      setAttachError(`You can attach up to ${MAX_ATTACHMENTS_PER_MSG} files per message.`);
       return;
     }
-    const content = await f.text();
-    if (content.includes('\u0000')) {
-      setAttachError(`"${f.name}" appears to be a binary file. Only text, CSV, JSON, Markdown, and code files are supported.`);
-      return;
+
+    const errors: string[] = [];
+    if (files.length > available) {
+      errors.push(
+        `Only the first ${available} file${available === 1 ? '' : 's'} were added (max ${MAX_ATTACHMENTS_PER_MSG} per message).`,
+      );
     }
-    const safeName = f.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'attachment.txt';
-    try {
-      const ok = await onAttachFile({ name: safeName, content });
-      if (ok === false) return;
-      setDraft((prev) => `${prev ? `${prev}\n` : ''}Attached file: \`uploads/${safeName}\` `);
-      textareaRef.current?.focus();
-    } catch (err) {
-      setAttachError(err instanceof Error ? err.message : 'File upload failed.');
+
+    const accepted: Array<{ file: File; entry: PendingAttachment }> = [];
+    for (const file of files.slice(0, available)) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        errors.push(`"${file.name}" exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} attachment limit.`);
+        continue;
+      }
+      if (file.size === 0) {
+        errors.push(`"${file.name}" is empty.`);
+        continue;
+      }
+      const mimeType = file.type || 'application/octet-stream';
+      const kind = inferAttachmentKind(mimeType, file.name);
+      const previewUrl =
+        kind === 'image' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(file)
+          : undefined;
+      const localId = `wfatt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      accepted.push({
+        file,
+        entry: {
+          localId,
+          name: file.name || 'attachment',
+          mimeType,
+          sizeBytes: file.size,
+          kind,
+          previewUrl,
+          uploading: true,
+        },
+      });
+    }
+
+    if (errors.length > 0) {
+      setAttachError(errors.join(' '));
+    }
+    if (accepted.length === 0) return;
+
+    const targetChannelId = activeChannel.id;
+    setPendingAttachments((prev) => [...prev, ...accepted.map((a) => a.entry)]);
+
+    await Promise.all(
+      accepted.map(async ({ file, entry }) => {
+        try {
+          const { ok, data } = await workforceApi.uploadChannelAttachment(targetChannelId, file);
+          if (!ok || !data.attachment) {
+            throw new Error(data.detail ?? data.error ?? 'Upload failed');
+          }
+          const uploaded = data.attachment;
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId
+                ? {
+                    ...item,
+                    uploading: false,
+                    uploaded,
+                    kind: uploaded.kind,
+                    mimeType: uploaded.mimeType,
+                    sizeBytes: uploaded.sizeBytes,
+                    error: undefined,
+                  }
+                : item,
+            ),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Upload failed';
+          setAttachError((prev) => (prev ? `${prev} ${entry.name}: ${msg}` : `${entry.name}: ${msg}`));
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId ? { ...item, uploading: false, error: msg } : item,
+            ),
+          );
+        }
+      }),
+    );
+  }
+
+  function removePendingAttachment(localId: string) {
+    setPendingAttachments((prev) => {
+      const target = prev.find((a) => a.localId === localId);
+      if (target?.previewUrl) revokeUrlSafe(target.previewUrl);
+      return prev.filter((a) => a.localId !== localId);
+    });
+  }
+
+  function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) files.push(f);
+    } else if (dt.items) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length > 0) {
+      if (!dt.getData('text/plain')) e.preventDefault();
+      void handleFileList(files);
     }
   }
 
@@ -118,15 +298,26 @@ function ChatComposerInner(props: Props) {
   return (
     <div
       className={`composer-wrap ${dragging ? 'w7-drop-active' : ''}`}
-      onDragOver={(e) => {
-        if (!onAttachFile) return;
-        e.preventDefault();
-        setDragging(true);
+      onDragEnter={(e) => {
+        if (activeChannel && e.dataTransfer.types.includes('Files')) {
+          dragDepthRef.current += 1;
+          setDragging(true);
+        }
       }}
-      onDragLeave={() => setDragging(false)}
+      onDragOver={(e) => {
+        if (activeChannel && e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+        }
+      }}
+      onDragLeave={() => {
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setDragging(false);
+      }}
       onDrop={(e) => {
-        if (!onAttachFile) return;
+        if (!activeChannel) return;
         e.preventDefault();
+        dragDepthRef.current = 0;
         setDragging(false);
         void handleFileList(e.dataTransfer.files);
       }}
@@ -137,8 +328,76 @@ function ChatComposerInner(props: Props) {
         </div>
       )}
       {attachError && (
-        <div className="readonly-banner warn" role="alert">
-          {attachError}
+        <div className="readonly-banner warn" role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <span>{attachError}</span>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAttachError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {queuedMessages.length > 0 && (
+        <div className="wf-queued-tray" role="region" aria-label="Queued messages">
+          <div className="wf-queued-head">
+            <span>Queued ({queuedMessages.length}) · sends automatically when the current response finishes</span>
+          </div>
+          <div className="wf-queued-list">
+            {queuedMessages.map((q, idx) => {
+              const busy = queueBusyId === q.id;
+              return (
+                <div key={q.id} className="wf-queued-item">
+                  <span className="wf-queued-num">{idx + 1}</span>
+                  <div className="wf-queued-body">
+                    <div className="wf-queued-text">
+                      {q.text ||
+                        (q.attachments?.length
+                          ? `(${q.attachments.length} attachment${q.attachments.length === 1 ? '' : 's'})`
+                          : '')}
+                    </div>
+                    {q.attachments && q.attachments.length > 0 && (
+                      <div className="wf-queued-meta">
+                        <span className="pill pill-slate">
+                          📎 {q.attachments.length} file{q.attachments.length === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="wf-queued-actions">
+                    {onSendQueuedNow && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={busy}
+                        title="Stop current response and send this message immediately"
+                        onClick={async () => {
+                          setQueueBusyId(q.id);
+                          try {
+                            await onSendQueuedNow(q.id);
+                          } finally {
+                            setQueueBusyId(null);
+                          }
+                        }}
+                      >
+                        Send now
+                      </button>
+                    )}
+                    {onRemoveQueuedMessage && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={busy}
+                        aria-label="Remove queued message"
+                        title="Remove from queue"
+                        onClick={() => onRemoveQueuedMessage(q.id)}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -166,13 +425,13 @@ function ChatComposerInner(props: Props) {
       <div className="quick-chips">
         {activeChannel?.name.toLowerCase().includes('setup architect') ? (
           <>
-            <button type="button" className="chip" disabled={isChannelSending} onClick={() => void submit('Create coworker named Deal Desk Bot')}>
+            <button type="button" className="chip" onClick={() => void submit('Create coworker named Deal Desk Bot')}>
               Create a coworker
             </button>
-            <button type="button" className="chip" disabled={isChannelSending} onClick={() => void submit('Create channel #ops-war-room')}>
+            <button type="button" className="chip" onClick={() => void submit('Create channel #ops-war-room')}>
               Create #ops-war-room
             </button>
-            <button type="button" className="chip" disabled={isChannelSending} onClick={() => void submit('Create routine for daily morning summary')}>
+            <button type="button" className="chip" onClick={() => void submit('Create routine for daily morning summary')}>
               Create daily summary
             </button>
           </>
@@ -192,19 +451,19 @@ function ChatComposerInner(props: Props) {
                 @{b.slug}
               </button>
             ))}
-            <button type="button" className="chip" disabled={isChannelSending} onClick={() => void submit('write note Channel status update')}>
+            <button type="button" className="chip" onClick={() => void submit('write note Channel status update')}>
               Save a note
             </button>
           </>
         ) : (
           <>
-            <button type="button" className="chip" disabled={isChannelSending} onClick={() => void submit('write note Q4 planning summary')}>
+            <button type="button" className="chip" onClick={() => void submit('write note Q4 planning summary')}>
               Save a note
             </button>
-            <button type="button" className="chip" disabled={isChannelSending} onClick={() => void submit('browse https://na142.salesforce.com/opportunity/941')}>
+            <button type="button" className="chip" onClick={() => void submit('browse https://na142.salesforce.com/opportunity/941')}>
               Open a web page
             </button>
-            <button type="button" className="chip" disabled={isChannelSending} onClick={() => void submit('run shell whoami')}>
+            <button type="button" className="chip" onClick={() => void submit('run shell whoami')}>
               Run a command
             </button>
           </>
@@ -223,29 +482,60 @@ function ChatComposerInner(props: Props) {
           </button>
         )}
       </div>
-      <div className="composer-row">
-        {onAttachFile && (
-          <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                void handleFileList(e.target.files);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={isChannelSending || !activeChannel}
-              onClick={() => fileInputRef.current?.click()}
-              title="Attach a file to this coworker's isolated sandbox"
+
+      {pendingAttachments.length > 0 && (
+        <div className="wf-composer-attachments" aria-label="Pending attachments">
+          {pendingAttachments.map((att) => (
+            <div
+              key={att.localId}
+              className={`wf-att-chip ${att.uploading ? 'is-uploading' : ''} ${att.error ? 'has-error' : ''}`}
+              title={att.error ? `${att.name}: ${att.error}` : `${att.name} (${formatBytes(att.sizeBytes)})`}
             >
-              Attach
-            </button>
-          </>
-        )}
+              {att.previewUrl ? (
+                <img className="wf-att-thumb" src={att.previewUrl} alt={att.name} />
+              ) : (
+                <span className="wf-att-icon" aria-hidden="true">📄</span>
+              )}
+              <div className="wf-att-info">
+                <span className="wf-att-name">{att.name}</span>
+                <span className="wf-att-meta">
+                  {att.uploading ? 'Uploading…' : att.error ? 'Failed' : formatBytes(att.sizeBytes)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="wf-att-remove"
+                aria-label={`Remove ${att.name}`}
+                onClick={() => removePendingAttachment(att.localId)}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="composer-row">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          style={{ display: 'none' }}
+          aria-label="Attach files"
+          onChange={(e) => {
+            void handleFileList(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={!activeChannel}
+          onClick={() => fileInputRef.current?.click()}
+          title={`Attach files, images, or documents (up to ${MAX_ATTACHMENTS_PER_MSG} files, ${formatBytes(MAX_ATTACHMENT_BYTES)} each)`}
+        >
+          📎 Attach
+        </button>
         <textarea
           ref={textareaRef}
           rows={1}
@@ -253,6 +543,7 @@ function ChatComposerInner(props: Props) {
           aria-label={activeChannel ? `Message ${activeChatTitle}` : 'Message coworker'}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
+          onPaste={handlePaste}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
@@ -260,18 +551,31 @@ function ChatComposerInner(props: Props) {
             }
           }}
           placeholder={
-            activeChannel?.kind === 'group_multi_bot'
-              ? `Message ${activeChannel.name} (use @coworker or /skill; Shift+Enter for newline)…`
-              : `Message ${activeChatTitle} (type / for skills; Shift+Enter for newline)…`
+            isChannelSending
+              ? `Queue a follow-up for ${activeChatTitle} while it is working…`
+              : activeChannel?.kind === 'group_multi_bot'
+                ? `Message ${activeChannel.name} (use @coworker or /skill; drop or paste files)…`
+                : `Message ${activeChatTitle} (type / for skills; drop or paste files)…`
           }
         />
+        {isChannelSending && activeRunId && !activeRunId.startsWith('pending_') && onStopRun && (
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={() => void onStopRun(activeRunId)}
+            title="Stop current response"
+          >
+            Stop
+          </button>
+        )}
         <button
           type="button"
           className="btn btn-primary"
-          disabled={isChannelSending || !activeChannel || !draft.trim()}
+          disabled={!canSubmit}
           onClick={() => void submit()}
+          title={isChannelSending ? 'Queue message to send next (Enter)' : 'Send message (Enter)'}
         >
-          {isChannelSending ? 'Working…' : 'Send'}
+          {isChannelSending ? 'Queue' : 'Send'}
         </button>
       </div>
     </div>

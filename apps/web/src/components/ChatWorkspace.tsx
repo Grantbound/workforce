@@ -1,4 +1,5 @@
 import { useState, type RefObject } from 'react';
+import { formatBytes, workforceApi } from '../api';
 import { cleanDirectChannelName } from '../friendly';
 import { MarkdownText } from '../MarkdownText';
 import type {
@@ -13,7 +14,9 @@ import type {
   HumanDecision,
   LiveAgUiRun,
   Message,
+  MessageAttachment,
   NavTab,
+  QueuedChannelMessage,
   SubagentRunRecord,
   User,
   WorkforceArtifact,
@@ -45,6 +48,7 @@ export interface ChatWorkspaceProps {
   browserLogins: BrowserLoginEntry[];
   activeComputer?: ComputerSnapshot;
   messages: Message[];
+  queuedMessages?: QueuedChannelMessage[];
   channelPendingApprovals: Approval[];
   botById: Map<string, Bot>;
   userById: Map<string, User>;
@@ -83,8 +87,9 @@ export interface ChatWorkspaceProps {
   onOpenAddModel: () => void;
   onOpenCreateChannel: () => void;
   onSelectTab: (tab: NavTab) => void;
-  onSendMessage: (text: string) => Promise<void>;
-  onAttachFile?: (file: { name: string; content: string }) => Promise<boolean | void>;
+  onSendMessage: (text: string, options?: { attachments?: MessageAttachment[] }) => Promise<void>;
+  onRemoveQueuedMessage?: (queueId: string) => void;
+  onSendQueuedNow?: (queueId: string) => Promise<void>;
   onResolveApproval: (ap: Approval, decision: 'approve' | 'deny') => void;
   onApproveTaskPlan: (taskId: string) => Promise<void>;
   onStopTask: (taskId: string) => Promise<void>;
@@ -116,6 +121,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     browserLogins,
     activeComputer,
     messages,
+    queuedMessages = [],
     channelPendingApprovals,
     botById,
     userById,
@@ -155,7 +161,8 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
     onOpenCreateChannel,
     onSelectTab,
     onSendMessage,
-    onAttachFile,
+    onRemoveQueuedMessage,
+    onSendQueuedNow,
     onResolveApproval,
     onApproveTaskPlan,
     onStopTask,
@@ -173,6 +180,8 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
   const [decisionInputs, setDecisionInputs] = useState<Record<string, string>>({});
   const [decisionBusyId, setDecisionBusyId] = useState<string | null>(null);
   const [takeoverBusyId, setTakeoverBusyId] = useState<string | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<MessageAttachment | null>(null);
+  const [previewMode, setPreviewMode] = useState<'rendered' | 'raw'>('rendered');
 
   const hasRightPane = showComputerPane || showSubagentsPane || showArtifactsPane;
   const leadBot = activeChannelTask ? botById.get(activeChannelTask.leadBotId) : activeDirectBot ?? activeChannelBots[0];
@@ -481,7 +490,59 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
                     </span>
                   </div>
                   <div className="msg-body">
-                    <MarkdownText content={m.content} />
+                    {m.attachments && m.attachments.length > 0 && activeChannel && (
+                      <div className="wf-msg-attachments">
+                        {m.attachments.map((att) =>
+                          att.kind === 'image' ? (
+                            <button
+                              key={att.id}
+                              type="button"
+                              className="wf-msg-att-thumb"
+                              title={`Preview ${att.name} (${formatBytes(att.sizeBytes)})`}
+                              onClick={() => {
+                                setPreviewAttachment(att);
+                                setPreviewMode('rendered');
+                              }}
+                            >
+                              <img
+                                src={workforceApi.channelAttachmentUrl(activeChannel.id, att.id)}
+                                alt={att.name}
+                                loading="lazy"
+                              />
+                              <span>{att.name}</span>
+                            </button>
+                          ) : att.kind === 'text' && att.textPreview !== undefined ? (
+                            <button
+                              key={att.id}
+                              type="button"
+                              className="wf-msg-att-chip"
+                              title={`Preview ${att.name} (${formatBytes(att.sizeBytes)})`}
+                              onClick={() => {
+                                setPreviewAttachment(att);
+                                setPreviewMode('rendered');
+                              }}
+                            >
+                              <span>📄</span>
+                              <span className="wf-msg-att-name">{att.name}</span>
+                              <span className="wf-msg-att-size">{formatBytes(att.sizeBytes)}</span>
+                            </button>
+                          ) : (
+                            <a
+                              key={att.id}
+                              className="wf-msg-att-chip"
+                              href={workforceApi.channelAttachmentUrl(activeChannel.id, att.id, { download: true })}
+                              download={att.name}
+                              title={`Download ${att.name} (${formatBytes(att.sizeBytes)})`}
+                            >
+                              <span>📎</span>
+                              <span className="wf-msg-att-name">{att.name}</span>
+                              <span className="wf-msg-att-size">{formatBytes(att.sizeBytes)}</span>
+                            </a>
+                          ),
+                        )}
+                      </div>
+                    )}
+                    {m.content && <MarkdownText content={m.content} />}
                     {m.authorizedView && <AuthorizedViewCard view={m.authorizedView} />}
                   </div>
                 </div>
@@ -719,11 +780,97 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
           skills={skills}
           canWriteWorkspace={canWriteWorkspace && !isChannelReadOnly}
           isChannelSending={isChannelSending}
+          activeRunId={activeChannelRun?.runId}
           orgFrozen={orgFrozen}
+          queuedMessages={queuedMessages}
           onSend={onSendMessage}
-          onAttachFile={onAttachFile}
+          onStopRun={onStopRun}
+          onRemoveQueuedMessage={onRemoveQueuedMessage}
+          onSendQueuedNow={onSendQueuedNow}
         />
       </section>
+
+      {previewAttachment && activeChannel && (() => {
+        const isMd = /\.(md|markdown|mdx)$/i.test(previewAttachment.name);
+        return (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview ${previewAttachment.name}`}
+            onClick={() => setPreviewAttachment(null)}
+          >
+            <div className="modal-card wf-att-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="wf-att-modal-head">
+                <div style={{ minWidth: 0 }}>
+                  <strong style={{ fontSize: 14, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {previewAttachment.name}
+                  </strong>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    {previewAttachment.mimeType} · {formatBytes(previewAttachment.sizeBytes)}
+                    {previewAttachment.sandboxPath ? ` · sandbox: ${previewAttachment.sandboxPath}` : ''}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+                  {previewAttachment.kind === 'text' && isMd && (
+                    <div className="wf-view-toggle" role="tablist" aria-label="Markdown view mode">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={previewMode === 'rendered'}
+                        className={previewMode === 'rendered' ? 'active' : ''}
+                        onClick={() => setPreviewMode('rendered')}
+                      >
+                        Rendered
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={previewMode === 'raw'}
+                        className={previewMode === 'raw' ? 'active' : ''}
+                        onClick={() => setPreviewMode('raw')}
+                      >
+                        Raw
+                      </button>
+                    </div>
+                  )}
+                  <a
+                    className="btn btn-secondary btn-sm"
+                    href={workforceApi.channelAttachmentUrl(activeChannel.id, previewAttachment.id, { download: true })}
+                    download={previewAttachment.name}
+                  >
+                    Download
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setPreviewAttachment(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+              <div className="wf-att-modal-body">
+                {previewAttachment.kind === 'image' ? (
+                  <img
+                    className="wf-att-modal-img"
+                    src={workforceApi.channelAttachmentUrl(activeChannel.id, previewAttachment.id)}
+                    alt={previewAttachment.name}
+                  />
+                ) : isMd && previewMode === 'rendered' ? (
+                  <div className="wf-md-file-preview modal">
+                    <MarkdownText content={previewAttachment.textPreview ?? ''} />
+                  </div>
+                ) : (
+                  <pre className="w6-file-preview-code" style={{ maxHeight: '65vh' }}>
+                    {previewAttachment.textPreview ?? ''}
+                  </pre>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Right Pane: Collapsible Artifact Viewer OR Subagent Inspector OR Coworker Computer */}
       {showArtifactsPane && !showComputerPane && !showSubagentsPane && (

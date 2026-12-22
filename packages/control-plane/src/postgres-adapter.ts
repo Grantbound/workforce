@@ -129,11 +129,28 @@ CREATE TABLE IF NOT EXISTS ws_messages (
   author_type TEXT NOT NULL,
   author_name TEXT NOT NULL,
   content TEXT NOT NULL,
+  attachments_json JSONB,
   run_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_messages_channel_time ON ws_messages (channel_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_messages_org ON ws_messages (org_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ws_attachments (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  uploaded_by_user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  kind TEXT NOT NULL,
+  sandbox_path TEXT,
+  text_preview TEXT,
+  truncated BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_attachments_org_channel ON ws_attachments (org_id, channel_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS ws_pending_approvals (
   request_id TEXT PRIMARY KEY,
@@ -863,6 +880,28 @@ CREATE INDEX IF NOT EXISTS idx_ws_approvals_channel ON ws_pending_approvals (org
 CREATE INDEX IF NOT EXISTS idx_ws_approvals_bot ON ws_pending_approvals (org_id, bot_id);
 CREATE INDEX IF NOT EXISTS idx_ws_audit_org_channel ON ws_audit_events (org_id, channel_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_ws_artifact_comments_art ON ws_artifact_comments (artifact_id, created_at ASC);
+`,
+  },
+  {
+    version: 9,
+    name: '009_message_attachments',
+    sql: /* sql */ `
+ALTER TABLE ws_messages ADD COLUMN IF NOT EXISTS attachments_json JSONB;
+CREATE TABLE IF NOT EXISTS ws_attachments (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  uploaded_by_user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  kind TEXT NOT NULL,
+  sandbox_path TEXT,
+  text_preview TEXT,
+  truncated BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_attachments_org_channel ON ws_attachments (org_id, channel_id, created_at DESC);
 `,
   },
 ];

@@ -24,6 +24,7 @@ import type {
   MemoryItem,
   MemoryScope,
   MemoryStatus,
+  MessageAttachment,
   MessagingBridgeConfig,
   MessagingBridgeMode,
   MessagingBridgeProvider,
@@ -100,6 +101,7 @@ export interface WorkforceBackupSnapshot {
   channels: Channel[];
   channelGuardrails?: ChannelGuardrailState[];
   messages: ChannelMessage[];
+  attachments?: MessageAttachment[];
   pendingApprovals?: PendingApproval[];
   memories: MemoryItem[];
   checkpoints?: PersistedCheckpoint[];
@@ -809,6 +811,21 @@ export class WorkforceStore {
           user_agent TEXT,
           created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS ws_attachments (
+          id TEXT PRIMARY KEY,
+          org_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          uploaded_by_user_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          sandbox_path TEXT,
+          text_preview TEXT,
+          truncated INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ws_attachments_org_channel ON ws_attachments (org_id, channel_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_ws_push_subs_org_user ON ws_push_subscriptions (org_id, user_id);
         CREATE INDEX IF NOT EXISTS idx_ws_artifacts_org_kind ON ws_artifacts (org_id, kind, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_ws_messages_org_chan_created ON ws_messages (org_id, channel_id, created_at);
@@ -820,6 +837,7 @@ export class WorkforceStore {
       `);
       this.ensureColumn('ws_pending_approvals', 'initiator_kind', "TEXT NOT NULL DEFAULT 'person'");
       this.ensureColumn('ws_pending_approvals', 'credential_kind', "TEXT NOT NULL DEFAULT 'local_session'");
+      this.ensureColumn('ws_messages', 'attachments_json', 'TEXT');
 
       this.db.exec('PRAGMA user_version = 7');
     });
@@ -1376,10 +1394,95 @@ export class WorkforceStore {
     };
   }
 
+  private parseAttachmentsJson(raw: unknown): MessageAttachment[] | undefined {
+    if (typeof raw !== 'string' || !raw.trim()) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) && parsed.length > 0 ? (parsed as MessageAttachment[]) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private mapAttachment(r: Record<string, unknown>): MessageAttachment {
+    return {
+      id: String(r.id),
+      orgId: String(r.org_id),
+      channelId: String(r.channel_id),
+      uploadedByUserId: String(r.uploaded_by_user_id),
+      name: String(r.name),
+      mimeType: String(r.mime_type),
+      sizeBytes: Number(r.size_bytes ?? 0),
+      kind: String(r.kind) as MessageAttachment['kind'],
+      sandboxPath: r.sandbox_path ? String(r.sandbox_path) : undefined,
+      textPreview: typeof r.text_preview === 'string' ? r.text_preview : undefined,
+      truncated: Number(r.truncated ?? 0) === 1 ? true : undefined,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  saveAttachment(att: MessageAttachment): void {
+    this.stmt(
+      `INSERT OR REPLACE INTO ws_attachments
+       (id, org_id, channel_id, uploaded_by_user_id, name, mime_type, size_bytes, kind, sandbox_path, text_preview, truncated, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      att.id,
+      att.orgId,
+      att.channelId,
+      att.uploadedByUserId,
+      att.name,
+      att.mimeType,
+      att.sizeBytes,
+      att.kind,
+      att.sandboxPath ?? null,
+      att.textPreview ?? null,
+      att.truncated ? 1 : 0,
+      att.createdAt,
+    );
+  }
+
+  getAttachment(id: string, orgId: string): MessageAttachment | undefined {
+    const row = this.stmt('SELECT * FROM ws_attachments WHERE id = ? AND org_id = ?').get(id, orgId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapAttachment(row) : undefined;
+  }
+
+  listAttachmentsByIds(ids: readonly string[], orgId: string, channelId: string): MessageAttachment[] {
+    if (ids.length === 0) return [];
+    const seen = new Set<string>();
+    const unique: string[] = [];
+    for (const id of ids) {
+      if (typeof id === 'string' && id.trim() && !seen.has(id.trim())) {
+        seen.add(id.trim());
+        unique.push(id.trim());
+      }
+    }
+    const out: MessageAttachment[] = [];
+    for (const id of unique) {
+      const row = this.stmt('SELECT * FROM ws_attachments WHERE id = ? AND org_id = ? AND channel_id = ?').get(
+        id,
+        orgId,
+        channelId,
+      ) as Record<string, unknown> | undefined;
+      if (row) out.push(this.mapAttachment(row));
+    }
+    return out;
+  }
+
+  listAttachmentsByOrg(orgId: string): MessageAttachment[] {
+    const rows = this.stmt('SELECT * FROM ws_attachments WHERE org_id = ? ORDER BY created_at ASC').all(orgId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapAttachment(r));
+  }
+
   appendMessage(msg: ChannelMessage): void {
     this.stmt(
-      `INSERT INTO ws_messages (id, org_id, channel_id, author_id, author_type, author_name, content, run_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO ws_messages (id, org_id, channel_id, author_id, author_type, author_name, content, attachments_json, run_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       msg.id,
       msg.orgId,
@@ -1388,6 +1491,7 @@ export class WorkforceStore {
       msg.authorType,
       msg.authorName,
       msg.content,
+      msg.attachments && msg.attachments.length > 0 ? JSON.stringify(msg.attachments) : null,
       msg.runId ?? null,
       msg.createdAt,
     );
@@ -1406,17 +1510,21 @@ export class WorkforceStore {
           )
     ) as Record<string, unknown>[];
     rows.reverse();
-    return rows.map((r) => ({
-      id: String(r.id),
-      orgId: String(r.org_id),
-      channelId: String(r.channel_id),
-      authorId: String(r.author_id),
-      authorType: String(r.author_type) as ChannelMessage['authorType'],
-      authorName: String(r.author_name),
-      content: String(r.content),
-      runId: r.run_id ? String(r.run_id) : undefined,
-      createdAt: String(r.created_at),
-    }));
+    return rows.map((r) => {
+      const attachments = this.parseAttachmentsJson(r.attachments_json);
+      return {
+        id: String(r.id),
+        orgId: String(r.org_id),
+        channelId: String(r.channel_id),
+        authorId: String(r.author_id),
+        authorType: String(r.author_type) as ChannelMessage['authorType'],
+        authorName: String(r.author_name),
+        content: String(r.content),
+        ...(attachments ? { attachments } : {}),
+        runId: r.run_id ? String(r.run_id) : undefined,
+        createdAt: String(r.created_at),
+      };
+    });
   }
 
   // --- Pending Approvals ---
@@ -2549,17 +2657,22 @@ export class WorkforceStore {
           string,
           unknown
         >[]
-      ).map((r) => ({
-        id: String(r.id),
-        orgId: String(r.org_id),
-        channelId: String(r.channel_id),
-        authorId: String(r.author_id),
-        authorType: String(r.author_type) as ChannelMessage['authorType'],
-        authorName: String(r.author_name),
-        content: String(r.content),
-        runId: r.run_id ? String(r.run_id) : undefined,
-        createdAt: String(r.created_at),
-      })),
+      ).map((r) => {
+        const attachments = this.parseAttachmentsJson(r.attachments_json);
+        return {
+          id: String(r.id),
+          orgId: String(r.org_id),
+          channelId: String(r.channel_id),
+          authorId: String(r.author_id),
+          authorType: String(r.author_type) as ChannelMessage['authorType'],
+          authorName: String(r.author_name),
+          content: String(r.content),
+          ...(attachments ? { attachments } : {}),
+          runId: r.run_id ? String(r.run_id) : undefined,
+          createdAt: String(r.created_at),
+        };
+      }),
+      attachments: this.listAttachmentsByOrg(orgId),
       pendingApprovals: this.listPendingApprovals(orgId),
       memories: this.listMemories(orgId),
       checkpoints: allCheckpoints,
@@ -2617,12 +2730,27 @@ export class WorkforceStore {
         assertSameOrg(gr.orgId, 'channel_guardrail');
         this.setChannelGuardrail(gr);
       }
+      for (const att of snap.attachments ?? []) {
+        assertSameOrg(att.orgId, 'attachment');
+        this.saveAttachment(att);
+      }
       for (const m of snap.messages) {
         assertSameOrg(m.orgId, 'message');
         this.stmt(
-          `INSERT OR IGNORE INTO ws_messages (id, org_id, channel_id, author_id, author_type, author_name, content, run_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(m.id, m.orgId, m.channelId, m.authorId, m.authorType, m.authorName, m.content, m.runId ?? null, m.createdAt);
+          `INSERT OR IGNORE INTO ws_messages (id, org_id, channel_id, author_id, author_type, author_name, content, attachments_json, run_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          m.id,
+          m.orgId,
+          m.channelId,
+          m.authorId,
+          m.authorType,
+          m.authorName,
+          m.content,
+          m.attachments && m.attachments.length > 0 ? JSON.stringify(m.attachments) : null,
+          m.runId ?? null,
+          m.createdAt,
+        );
       }
       for (const ap of snap.pendingApprovals ?? []) {
         assertSameOrg(ap.orgId, 'pending_approval');

@@ -26,6 +26,7 @@ import {
   type ModelEndpoint,
   type ModelProviderKind,
   type RouterMessage,
+  type RouterMessageImage,
   type RouterToolSpec,
 } from '@grantbound/workforce-model-router';
 import {
@@ -94,6 +95,7 @@ import type {
   InitiatorKind,
   MemoryItem,
   MemoryScope,
+  MessageAttachment,
   PendingApproval,
   RemoteAguiConfig,
   SignedRunAssertion,
@@ -113,6 +115,85 @@ import type {
   WorkspaceArchiveRecord,
   WorkspaceRetentionPolicy,
 } from './types.js';
+
+const MAX_CHANNEL_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB per file
+const MAX_MESSAGE_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_TEXT_PREVIEW_CHARS = 32_000;
+
+function detectSafeRasterImageMime(
+  buf: Buffer,
+): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | undefined {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 6) {
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    if (hdr === 'GIF87a' || hdr === 'GIF89a') return 'image/gif';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+function sanitizeAttachmentFilename(raw: string): string {
+  const base = raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .pop()
+    ?.replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_')
+    .trim() ?? '';
+  const cleaned = base.replace(/^\.+/, '').slice(0, 120);
+  return cleaned || 'attachment';
+}
+
+function isTextLikeAttachment(mime: string, name: string, buf: Buffer): boolean {
+  // Reject binary payloads containing NUL bytes
+  const sample = buf.length > 8192 ? buf.subarray(0, 8192) : buf;
+  if (sample.includes(0)) return false;
+  const lowerMime = mime.toLowerCase();
+  if (
+    lowerMime.startsWith('text/') ||
+    lowerMime === 'application/json' ||
+    lowerMime === 'application/xml' ||
+    lowerMime === 'application/yaml' ||
+    lowerMime === 'application/x-yaml' ||
+    lowerMime === 'application/javascript' ||
+    lowerMime === 'application/typescript' ||
+    lowerMime === 'image/svg+xml'
+  ) {
+    return true;
+  }
+  return /\.(?:md|markdown|mdx|txt|srt|vtt|csv|tsv|json|jsonl|yaml|yml|toml|ini|cfg|conf|env|log|py|ts|tsx|js|jsx|mjs|cjs|rb|go|rs|java|kt|swift|php|c|cc|cpp|h|hpp|cs|r|sh|bash|zsh|sql|graphql|proto|prisma|html|htm|css|scss|less|xml|svg|diff|patch|tf)$/i.test(
+    name,
+  );
+}
+
+function formatAttachmentsForPrompt(attachments?: readonly MessageAttachment[]): string {
+  if (!attachments || attachments.length === 0) return '';
+  const blocks: string[] = [];
+  for (const att of attachments) {
+    const pathAttr = att.sandboxPath ? ` sandbox_path="${att.sandboxPath}"` : '';
+    if (att.kind === 'text' && att.textPreview !== undefined) {
+      const truncNote = att.truncated ? ' truncated="true"' : '';
+      blocks.push(
+        `<attached_file name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}"${pathAttr}${truncNote}>\n${att.textPreview}\n</attached_file>`,
+      );
+    } else if (att.kind === 'image') {
+      blocks.push(
+        `<attached_image name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}"${pathAttr} />`,
+      );
+    } else {
+      blocks.push(
+        `<attached_file name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}" kind="binary"${pathAttr}>Binary file staged in your sandbox${att.sandboxPath ? ` at ${att.sandboxPath}` : ''}.</attached_file>`,
+      );
+    }
+  }
+  return blocks.join('\n\n');
+}
 
 export const VALID_WORKFORCE_ROLES = new Set<WorkforceRole>([
   'owner',
@@ -2363,11 +2444,168 @@ export class WorkforceEngine {
     return deleted;
   }
 
+  // --- Channel File Attachments & Messaging ---
+  private attachmentBlobPath(channelId: string, attachmentId: string): string {
+    const baseDir = this.dataDir === ':memory:' && this.tempSandboxDir ? this.tempSandboxDir : this.dataDir;
+    const safeOrg = this.orgId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeCh = channelId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeId = attachmentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return join(baseDir, 'attachments', safeOrg, safeCh, safeId);
+  }
+
+  uploadChannelAttachment(input: {
+    channelId: string;
+    actorUserId: string;
+    name: string;
+    mimeType?: string;
+    dataBase64: string;
+  }): MessageAttachment {
+    const channel = this.store.getChannel(input.channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${input.channelId}`);
+    const actor = this.store.getUser(input.actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${input.actorUserId}`);
+    if (!this.kernel.canWriteWorkspace(actor)) {
+      throw new Error('READ_ONLY_ROLE_DENIED: Viewer and Auditor roles have read-only access and cannot upload attachments.');
+    }
+    const visAccess = this.evaluateChannelAccess(actor, channel);
+    if (!visAccess.canRead) {
+      throw new Error(`CHANNEL_ACCESS_DENIED: User "${actor.id}" is not a member of channel "${channel.id}".`);
+    }
+    if (!visAccess.canReply) {
+      throw new Error('READ_ONLY_VISIBILITY_DENIED: This conversation is shared with you as Read Only (cannot upload attachments).');
+    }
+
+    const rawB64 = String(input.dataBase64 ?? '').trim().replace(/^data:[^;]+;base64,/i, '');
+    if (!rawB64) {
+      throw new Error('ATTACHMENT_EMPTY: File content is required.');
+    }
+    const buf = Buffer.from(rawB64, 'base64');
+    if (buf.length === 0) {
+      throw new Error('ATTACHMENT_EMPTY: Decoded file content is empty.');
+    }
+    if (buf.length > MAX_CHANNEL_ATTACHMENT_BYTES) {
+      throw new Error(`ATTACHMENT_TOO_LARGE: Attachment exceeds the ${Math.round(MAX_CHANNEL_ATTACHMENT_BYTES / (1024 * 1024))} MiB limit.`);
+    }
+
+    const safeName = sanitizeAttachmentFilename(input.name || 'attachment');
+    const detectedImageMime = detectSafeRasterImageMime(buf);
+    const requestedMime = String(input.mimeType ?? '').trim().toLowerCase();
+    let kind: MessageAttachment['kind'];
+    let mimeType: string;
+    let textPreview: string | undefined;
+    let truncated: boolean | undefined;
+
+    if (detectedImageMime) {
+      kind = 'image';
+      mimeType = detectedImageMime;
+    } else if (isTextLikeAttachment(requestedMime, safeName, buf)) {
+      kind = 'text';
+      mimeType = requestedMime && requestedMime !== 'image/svg+xml' ? requestedMime : 'text/plain; charset=utf-8';
+      const fullText = buf.toString('utf8');
+      if (fullText.length > MAX_ATTACHMENT_TEXT_PREVIEW_CHARS) {
+        textPreview = fullText.slice(0, MAX_ATTACHMENT_TEXT_PREVIEW_CHARS);
+        truncated = true;
+      } else {
+        textPreview = fullText;
+      }
+    } else {
+      kind = 'binary';
+      mimeType = requestedMime && !requestedMime.startsWith('text/html') && requestedMime !== 'image/svg+xml'
+        ? requestedMime
+        : 'application/octet-stream';
+    }
+
+    const attId = `att_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const blobPath = this.attachmentBlobPath(channel.id, attId);
+    mkdirSync(join(blobPath, '..'), { recursive: true });
+    writeFileSync(blobPath, buf, { mode: 0o600 });
+
+    // Stage a clean copy in every accessible channel bot's isolated sandbox under uploads/<shortId>_<safeName>
+    const stagedRelPath = `uploads/${attId.slice(4, 12)}_${safeName}`;
+    const sharesByBot = this.store.listBotSharesByBotMap(this.orgId);
+    const channelBots = channel.botIds
+      .map((id) => this.store.getBot(id, this.orgId))
+      .filter((b): b is BotProfile => Boolean(b))
+      .filter((b) => this.store.canUserAccessBot(actor, b, sharesByBot.get(b.id) ?? []));
+    const sandboxScope = channel.kind === 'direct' ? `user_${actor.id}` : `channel_${channel.id}`;
+    let stagedCount = 0;
+    for (const bot of channelBots) {
+      try {
+        const root = this.sandbox.sandboxRoot(bot.id, sandboxScope);
+        const uploadsDir = join(root, 'uploads');
+        mkdirSync(uploadsDir, { recursive: true });
+        writeFileSync(join(uploadsDir, `${attId.slice(4, 12)}_${safeName}`), buf, { mode: 0o600 });
+        stagedCount++;
+      } catch {
+        // Non-fatal if a sandbox dir is temporarily unavailable
+      }
+    }
+
+    const attachment: MessageAttachment = {
+      id: attId,
+      orgId: this.orgId,
+      channelId: channel.id,
+      uploadedByUserId: actor.id,
+      name: safeName,
+      mimeType,
+      sizeBytes: buf.length,
+      kind,
+      sandboxPath: stagedCount > 0 ? stagedRelPath : undefined,
+      textPreview,
+      truncated,
+      createdAt: new Date().toISOString(),
+    };
+    this.store.saveAttachment(attachment);
+    this.store.appendAuditEvent({
+      orgId: this.orgId,
+      channelId: channel.id,
+      actorId: actor.id,
+      initiatorKind: 'person',
+      credentialKind: 'local_session',
+      guardrailTriggered: false,
+      capability: 'channel.attachment_upload',
+      decision: 'allowed',
+      summary: `Uploaded attachment "${safeName}" (${kind}, ${buf.length} bytes)`,
+    });
+    return attachment;
+  }
+
+  getChannelAttachmentFile(
+    channelId: string,
+    attachmentId: string,
+    actorUserId: string,
+  ): { attachment: MessageAttachment; data: Buffer; isSafeInlineImage: boolean } {
+    const channel = this.store.getChannel(channelId, this.orgId);
+    if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${channelId}`);
+    const actor = this.store.getUser(actorUserId, this.orgId);
+    if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
+    const visAccess = this.evaluateChannelAccess(actor, channel);
+    if (!visAccess.canRead) {
+      throw new Error(`CHANNEL_ACCESS_DENIED: User "${actor.id}" is not a member of channel "${channel.id}".`);
+    }
+    const attachment = this.store.getAttachment(attachmentId, this.orgId);
+    if (!attachment || attachment.channelId !== channel.id) {
+      throw new Error(`ATTACHMENT_NOT_FOUND: ${attachmentId}`);
+    }
+    const blobPath = this.attachmentBlobPath(channel.id, attachment.id);
+    if (!existsSync(blobPath)) {
+      throw new Error(`ATTACHMENT_NOT_FOUND: ${attachmentId}`);
+    }
+    const data = readFileSync(blobPath);
+    const detectedImg = detectSafeRasterImageMime(data);
+    return {
+      attachment,
+      data,
+      isSafeInlineImage: Boolean(detectedImg),
+    };
+  }
+
   // --- Messaging & Bot Execution ---
   async sendMessage(input: {
     channelId: string;
     actorUserId: string;
     content: string;
+    attachmentIds?: string[];
     initiatorKind?: InitiatorKind;
     credentialKind?: CredentialKind;
     budgetPolicy?: Partial<BudgetPolicy>;
@@ -2394,6 +2632,26 @@ export class WorkforceEngine {
       );
     }
 
+    const rawAttachmentIds = Array.isArray(input.attachmentIds)
+      ? input.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map((id) => id.trim())
+      : [];
+    const uniqueAttachmentIds = [...new Set(rawAttachmentIds)];
+    if (uniqueAttachmentIds.length > MAX_MESSAGE_ATTACHMENTS) {
+      throw new Error(`ATTACHMENT_LIMIT_EXCEEDED: At most ${MAX_MESSAGE_ATTACHMENTS} attachments per message.`);
+    }
+    const attachments =
+      uniqueAttachmentIds.length > 0
+        ? this.store.listAttachmentsByIds(uniqueAttachmentIds, this.orgId, channel.id)
+        : [];
+    if (attachments.length !== uniqueAttachmentIds.length) {
+      throw new Error('ATTACHMENT_NOT_FOUND: One or more attachmentIds do not belong to this channel.');
+    }
+
+    const safeContent = typeof input.content === 'string' ? input.content : '';
+    if (!safeContent.trim() && attachments.length === 0) {
+      throw new Error('MESSAGE_EMPTY: Message content or at least one attachment is required.');
+    }
+
     const initiatorKind = input.initiatorKind ?? 'person';
     const userMessage: ChannelMessage = {
       id: `msg_${randomUUID()}`,
@@ -2405,7 +2663,8 @@ export class WorkforceEngine {
         initiatorKind === 'handoff'
           ? `Handoff (${this.store.getBot(input.originBotId ?? '', this.orgId)?.name ?? actor.displayName})`
           : actor.displayName,
-      content: input.content,
+      content: safeContent,
+      ...(attachments.length > 0 ? { attachments } : {}),
       createdAt: new Date().toISOString(),
     };
     this.store.appendMessage(userMessage);
@@ -2746,7 +3005,33 @@ export class WorkforceEngine {
       });
 
       const history = this.store.listMessages(channel.id, 30);
-      const lastHumanMsg = [...history].reverse().find((m) => m.authorType === 'human')?.content;
+      const lastHumanEntry = [...history].reverse().find((m) => m.authorType === 'human');
+      const lastHumanMsg = lastHumanEntry?.content;
+      const latestUserImages: RouterMessageImage[] = [];
+      if (lastHumanEntry?.attachments && lastHumanEntry.attachments.length > 0) {
+        for (const att of lastHumanEntry.attachments) {
+          if (att.kind !== 'image') continue;
+          try {
+            const blobPath = this.attachmentBlobPath(channel.id, att.id);
+            if (!existsSync(blobPath)) continue;
+            const buf = readFileSync(blobPath);
+            const safeMime = detectSafeRasterImageMime(buf);
+            if (!safeMime) continue;
+            latestUserImages.push({
+              mimeType: safeMime,
+              base64: buf.toString('base64'),
+              name: att.name,
+            });
+          } catch {
+            // Skip unreadable attachment blob cleanly
+          }
+        }
+      }
+      const formatHistoryEntry = (m: ChannelMessage): string => {
+        const attText = formatAttachmentsForPrompt(m.attachments);
+        const body = m.content && attText ? `${m.content}\n\n${attText}` : m.content || attText;
+        return `[${m.authorName}]: ${body}`;
+      };
       // Strictly partitioned + relevance-ranked memory recall (no personal memory bleed in multiplayer group channels)
       const memories = this.store.recallMemoriesForChannel(channel, actor.id, bot.id, new Date(), lastHumanMsg);
 
@@ -2808,7 +3093,7 @@ export class WorkforceEngine {
           { role: 'system', content: systemParts.join('\n\n') },
           ...history.map((m) => ({
             role: m.authorType === 'human' ? ('user' as const) : ('assistant' as const),
-            content: `[${m.authorName}]: ${m.content}`,
+            content: formatHistoryEntry(m),
           })),
         ];
         initialChatMessages = routerMessagesToChatMessages(routerMsgs);
@@ -2868,7 +3153,7 @@ export class WorkforceEngine {
                   { role: 'system', content: redactOutput(`You are ${bot.name}. ${bot.rolePrompt}`) },
                   ...history.map((m) => ({
                     role: m.authorType === 'human' ? ('user' as const) : ('assistant' as const),
-                    content: redactOutput(`[${m.authorName}]: ${m.content}`),
+                    content: redactOutput(formatHistoryEntry(m)),
                   })),
                 ],
                 availableTools: effectiveTools.tools.map((t) => ({ name: t.name, description: t.description })),
@@ -3153,6 +3438,7 @@ export class WorkforceEngine {
         budgetPolicy: effectiveBudgetPolicy,
         enableDlp: true,
         extraSecrets: vaultSecrets,
+        ...(latestUserImages.length > 0 ? { latestUserImages } : {}),
         initialProvenance: params.resumeProvenance ?? (assertion.externalInputGuardrail ? ['external_input'] : []),
         extraContext: () => ({
           ...this.kernel.buildExecutionContext(assertion, sandboxScope),
