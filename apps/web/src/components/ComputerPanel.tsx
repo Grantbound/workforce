@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { workforceApi } from '../api';
 import { formatNetworkEventKind, formatWebAccess } from '../friendly';
+import { MarkdownText } from '../MarkdownText';
 import type { BrowserLoginEntry, Checkpoint, ComputerFileEntry, ComputerSnapshot, User } from '../types';
 
 export interface ComputerPanelProps {
@@ -51,6 +52,7 @@ export function ComputerPanel(props: ComputerPanelProps) {
   const [files, setFiles] = useState<ComputerFileEntry[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [selectedFile, setSelectedFile] = useState<{ path: string; content: string; sizeBytes: number } | null>(null);
+  const [fileViewMode, setFileViewMode] = useState<'rendered' | 'raw'>('rendered');
   const [uploadPath, setUploadPath] = useState('');
   const [uploadContent, setUploadContent] = useState('');
   const [showUploadBox, setShowUploadBox] = useState(false);
@@ -107,6 +109,7 @@ export function ComputerPanel(props: ComputerPanelProps) {
       const { ok, data } = await workforceApi.readComputerFile(computer.botId, computer.scopeKey, relPath);
       if (ok) {
         setSelectedFile(data);
+        setFileViewMode('rendered');
       } else {
         onNotify?.(`Could not read file "${relPath}".`);
       }
@@ -762,22 +765,57 @@ export function ComputerPanel(props: ComputerPanelProps) {
                   </div>
                 )}
 
-                {selectedFile && (
-                  <div className="w6-file-preview">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <strong style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>{selectedFile.path}</strong>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        style={{ padding: '1px 6px', fontSize: 10.5 }}
-                        onClick={() => setSelectedFile(null)}
-                      >
-                        Close
-                      </button>
+                {selectedFile && (() => {
+                  const isMd = /\.(md|markdown|mdx)$/i.test(selectedFile.path);
+                  return (
+                    <div className="w6-file-preview">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                        <strong style={{ fontSize: 12, fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {selectedFile.path}
+                        </strong>
+                        <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                          {isMd && (
+                            <div className="wf-view-toggle" role="tablist" aria-label="Markdown view mode">
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={fileViewMode === 'rendered'}
+                                className={fileViewMode === 'rendered' ? 'active' : ''}
+                                onClick={() => setFileViewMode('rendered')}
+                              >
+                                Rendered
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={fileViewMode === 'raw'}
+                                className={fileViewMode === 'raw' ? 'active' : ''}
+                                onClick={() => setFileViewMode('raw')}
+                              >
+                                Raw
+                              </button>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ padding: '1px 6px', fontSize: 10.5 }}
+                            onClick={() => setSelectedFile(null)}
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </div>
+                      {isMd && fileViewMode === 'rendered' ? (
+                        <div className="wf-md-file-preview">
+                          <MarkdownText content={selectedFile.content} />
+                        </div>
+                      ) : (
+                        <pre className="w6-file-preview-code">{selectedFile.content}</pre>
+                      )}
                     </div>
-                    <pre className="w6-file-preview-code">{selectedFile.content}</pre>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {scopedCheckpoints.length > 0 && (
                   <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>

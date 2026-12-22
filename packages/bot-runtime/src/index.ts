@@ -38,6 +38,7 @@ import type {
   ModelTurnRequest,
   ModelTurnResponse,
   RouterMessage,
+  RouterMessageImage,
   RouterToolSpec,
 } from '@grantbound/workforce-model-router';
 
@@ -51,6 +52,7 @@ export type {
   LoopCallbacks,
   LoopResult,
   ModelTier,
+  RouterMessageImage,
   SkillIndexEntry,
   ToolCall,
   ToolSpec,
@@ -70,6 +72,7 @@ export interface ModelRouterBridgeOptions {
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
   extraSecrets?: readonly { name: string; value: string }[];
+  latestUserImages?: RouterMessageImage[];
   getToolCallsInRun?: () => number;
   onTurnCompleted?: (turn: ModelTurnResponse) => void;
 }
@@ -214,9 +217,19 @@ export class ModelRouterLanguageModel implements LanguageModel {
       ? this.opts.getToolCallsInRun()
       : Math.max(0, Math.floor(this.opts.initialToolCallsExecuted ?? 0));
 
+    const routerMessages = chatMessagesToRouterMessages(messages);
+    if (this.opts.latestUserImages && this.opts.latestUserImages.length > 0) {
+      for (let i = routerMessages.length - 1; i >= 0; i--) {
+        if (routerMessages[i]!.role === 'user') {
+          routerMessages[i] = { ...routerMessages[i]!, images: this.opts.latestUserImages };
+          break;
+        }
+      }
+    }
+
     const routerRequest: ModelTurnRequest & { maxTokens?: number } = {
       scopeKey: this.opts.scopeKey,
-      messages: chatMessagesToRouterMessages(messages),
+      messages: routerMessages,
       tools: routerTools,
       sensitivity: this.opts.sensitivity ?? 'confidential',
       preferredEndpointId: this.opts.preferredEndpointId,
@@ -290,6 +303,7 @@ export interface RunWorkforceBotTurnOptions {
   budgetPolicy?: Partial<BudgetPolicy>;
   enableDlp?: boolean;
   extraSecrets?: readonly { name: string; value: string }[];
+  latestUserImages?: RouterMessageImage[];
   extraContext?: Record<string, unknown> | (() => Record<string, unknown>);
   filterCapabilities?: (cap: AuthorizedCapability) => boolean;
   forceConfirmation?: (call: ToolCall, cap: AuthorizedCapability) => boolean;
@@ -532,6 +546,7 @@ export async function runWorkforceBotTurn(options: RunWorkforceBotTurnOptions): 
     budgetPolicy: options.budgetPolicy,
     enableDlp: options.enableDlp ?? true,
     extraSecrets: options.extraSecrets,
+    latestUserImages: options.latestUserImages,
     getToolCallsInRun: () => toolCallsExecuted,
     onTurnCompleted: (turn) => {
       dlpRedactions += turn.dlpRedactions;

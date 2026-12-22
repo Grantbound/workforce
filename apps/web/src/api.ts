@@ -11,6 +11,7 @@ import type {
   IdpMeta,
   LiveAgUiRun,
   Message,
+  MessageAttachment,
   MessagingBridgeSnapshot,
   ModelEndpoint,
   Routine,
@@ -90,6 +91,26 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return outputArray;
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Failed to read "${file.name}"`));
+    reader.readAsDataURL(file);
+  });
+}
+
 export const workforceApi = {
   fetchAuthMe: () =>
     apiJson<{
@@ -108,6 +129,28 @@ export const workforceApi = {
     apiJson<{ messages: Message[]; canReply?: boolean; visibilityAccess?: string }>(
       orgApiPath(`/channels/${encodeURIComponent(channelId)}/messages`),
     ),
+
+  uploadChannelAttachment: async (channelId: string, file: File) => {
+    const dataBase64 = await readFileAsBase64(file);
+    return apiJson<{ attachment: MessageAttachment }>(
+      orgApiPath(`/channels/${encodeURIComponent(channelId)}/attachments`),
+      {
+        method: 'POST',
+        body: {
+          name: file.name || 'attachment',
+          mimeType: file.type || 'application/octet-stream',
+          dataBase64,
+        },
+      },
+    );
+  },
+
+  channelAttachmentUrl: (channelId: string, attachmentId: string, opts?: { download?: boolean }) => {
+    const base = orgApiPath(
+      `/channels/${encodeURIComponent(channelId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    );
+    return opts?.download ? `${base}?download=1` : base;
+  },
 
   createDirectChannel: (bot: Bot, userId: string) =>
     apiJson<{ channel?: Channel }>(orgApiPath('/channels'), {

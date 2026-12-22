@@ -273,6 +273,23 @@ export interface ChannelGuardrailState {
   armedAt: string;
 }
 
+export interface MessageAttachment {
+  id: string;
+  orgId: string;
+  channelId: string;
+  uploadedByUserId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'text' | 'binary';
+  /** Relative path staged inside channel coworkers' sandboxes (e.g. `uploads/<safeName>`). */
+  sandboxPath?: string;
+  /** Optional bounded inline text preview for text/code/markdown attachments. */
+  textPreview?: string;
+  truncated?: boolean;
+  createdAt: string;
+}
+
 export interface ChannelMessage {
   id: string;
   orgId: string;
@@ -281,6 +298,7 @@ export interface ChannelMessage {
   authorType: 'human' | 'bot' | 'system';
   authorName: string;
   content: string;
+  attachments?: MessageAttachment[];
   runId?: string;
   authorizedView?: import('./generative-ui.js').AuthorizedView;
   createdAt: string;

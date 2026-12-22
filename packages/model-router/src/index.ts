@@ -109,9 +109,17 @@ export interface EndpointTestResult {
   message: string;
 }
 
+export interface RouterMessageImage {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+  /** Raw base64 payload (no data: prefix). */
+  base64: string;
+  name?: string;
+}
+
 export interface RouterMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  images?: RouterMessageImage[];
   toolCallId?: string;
   toolName?: string;
   toolCalls?: RouterToolCall[];
@@ -666,6 +674,17 @@ export class ModelRouter {
           content: m.content,
         };
       }
+      if (m.role === 'user' && m.images && m.images.length > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (m.content) parts.push({ type: 'text', text: m.content });
+        for (const img of m.images) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          });
+        }
+        return { role: 'user', content: parts };
+      }
       return { role: m.role, content: m.content };
     });
 
@@ -919,7 +938,23 @@ export class ModelRouter {
         });
         continue;
       }
-      appendUserBlock({ type: 'text', text: m.content }, m.content);
+      if (m.images && m.images.length > 0) {
+        if (m.content) {
+          appendUserBlock({ type: 'text', text: m.content });
+        }
+        for (const img of m.images) {
+          appendUserBlock({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: img.mimeType,
+              data: img.base64,
+            },
+          });
+        }
+      } else {
+        appendUserBlock({ type: 'text', text: m.content }, m.content);
+      }
     }
 
     const wantStream = Boolean(onTextDelta);
@@ -1324,7 +1359,12 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function estimateTokens(messages: RouterMessage[]): number {
-  return Math.max(1, Math.ceil(messages.reduce((sum, m) => sum + m.content.length, 0) / 4));
+  return Math.max(
+    1,
+    Math.ceil(
+      messages.reduce((sum, m) => sum + m.content.length + (m.images?.length ?? 0) * 4000, 0) / 4,
+    ),
+  );
 }
 
 function safeJsonParse(raw: string): Record<string, unknown> {

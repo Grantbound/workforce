@@ -154,12 +154,36 @@ export type AuthorizedView =
   | RecordCardAuthorizedView
   | ApprovalCardAuthorizedView;
 
+export interface MessageAttachment {
+  id: string;
+  orgId: string;
+  channelId: string;
+  uploadedByUserId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'text' | 'binary';
+  sandboxPath?: string;
+  textPreview?: string;
+  truncated?: boolean;
+  createdAt: string;
+}
+
+export interface QueuedChannelMessage {
+  id: string;
+  channelId: string;
+  text: string;
+  attachments?: MessageAttachment[];
+  createdAt: string;
+}
+
 export interface Message {
   id: string;
   authorId: string;
   authorName: string;
   authorType: string;
   content: string;
+  attachments?: MessageAttachment[];
   authorizedView?: AuthorizedView;
   createdAt: string;
 }

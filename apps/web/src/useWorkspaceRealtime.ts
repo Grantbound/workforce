@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { orgApiPath, reduceAgUiRunMap, workforceApi } from './api';
 import { getCapabilityMeta } from './friendly';
-import type { AgUiWireEvent, Bot, Channel, LiveAgUiRun, Message, User } from './types';
+import type {
+  AgUiWireEvent,
+  Bot,
+  Channel,
+  LiveAgUiRun,
+  Message,
+  MessageAttachment,
+  QueuedChannelMessage,
+  User,
+} from './types';
+
+const MAX_QUEUED_PER_CHANNEL = 20;
 
 export interface UseWorkspaceRealtimeOptions {
   authenticated: boolean;
@@ -36,14 +47,24 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
   const [channelCanReplyByChannel, setChannelCanReplyByChannel] = useState<Record<string, boolean>>({});
   const [liveRunsByChannel, setLiveRunsByChannel] = useState<Record<string, LiveAgUiRun>>({});
   const [sendingChannels, setSendingChannels] = useState<Record<string, boolean>>({});
+  const [queuedMessagesByChannel, setQueuedMessagesByChannel] = useState<Record<string, QueuedChannelMessage[]>>({});
   const [sseConnected, setSseConnected] = useState(false);
 
   const activeChannelIdRef = useRef<string>(activeChannelId);
   const userIdRef = useRef<string>(userId);
   const activePostStreamsRef = useRef<Set<string>>(new Set());
+  const abortByChannelRef = useRef<Map<string, AbortController>>(new Map());
   const activeReadersRef = useRef<Set<ReadableStreamDefaultReader<Uint8Array>>>(new Set());
   const activeAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const msgReqSeqByChannelRef = useRef<Map<string, number>>(new Map());
+  const liveRunsRef = useRef<Record<string, LiveAgUiRun>>(liveRunsByChannel);
+  liveRunsRef.current = liveRunsByChannel;
+  const queuedRef = useRef<Record<string, QueuedChannelMessage[]>>(queuedMessagesByChannel);
+  queuedRef.current = queuedMessagesByChannel;
+  const immediateNextRef = useRef<Map<string, QueuedChannelMessage>>(new Map());
+  const sendMessageRef = useRef<
+    (text: string, options?: { attachments?: MessageAttachment[]; channelId?: string }) => Promise<void>
+  >(async () => {});
   const onRefreshStateRef = useRef(onRefreshState);
   onRefreshStateRef.current = onRefreshState;
   const onSessionRevokedRef = useRef(onSessionRevoked);
@@ -61,6 +82,7 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
     return () => {
       for (const ctrl of activeAbortControllersRef.current) ctrl.abort();
       activeAbortControllersRef.current.clear();
+      abortByChannelRef.current.clear();
       for (const reader of activeReadersRef.current) {
         void reader.cancel().catch(() => {});
       }
@@ -88,9 +110,11 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
 
   const resetRealtimeState = useCallback(() => {
     msgReqSeqByChannelRef.current.clear();
+    immediateNextRef.current.clear();
     setMessagesByChannel({});
     setChannelCanReplyByChannel({});
     setLiveRunsByChannel({});
+    setQueuedMessagesByChannel({});
   }, []);
 
   const hydrateActiveRuns = useCallback(
@@ -250,11 +274,98 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
     };
   }, [isOnline, authenticated, orgId, applyAgUiEvent, refreshMessages]);
 
+  const drainNextForChannel = useCallback((channelId: string) => {
+    if (activePostStreamsRef.current.has(channelId) || liveRunsRef.current[channelId]) return;
+    const immediate = immediateNextRef.current.get(channelId);
+    if (immediate) {
+      immediateNextRef.current.delete(channelId);
+      window.setTimeout(() => {
+        void sendMessageRef.current(immediate.text, {
+          attachments: immediate.attachments,
+          channelId,
+        });
+      }, 0);
+      return;
+    }
+    const list = queuedRef.current[channelId];
+    if (!list || list.length === 0) return;
+    const [nextItem, ...rest] = list;
+    setQueuedMessagesByChannel((prev) => {
+      const cur = prev[channelId] ?? [];
+      if (cur.length === 0) return prev;
+      const filtered = cur.filter((q) => q.id !== nextItem!.id);
+      if (filtered.length === 0) {
+        const copy = { ...prev };
+        delete copy[channelId];
+        return copy;
+      }
+      return { ...prev, [channelId]: filtered };
+    });
+    queuedRef.current = {
+      ...queuedRef.current,
+      [channelId]: rest,
+    };
+    window.setTimeout(() => {
+      void sendMessageRef.current(nextItem!.text, {
+        attachments: nextItem!.attachments,
+        channelId,
+      });
+    }, 0);
+  }, []);
+
+  // Auto-drain if a background/SSE run finishes in a channel that has queued messages
+  useEffect(() => {
+    for (const [cid, list] of Object.entries(queuedMessagesByChannel)) {
+      if (list.length > 0 && !activePostStreamsRef.current.has(cid) && !liveRunsByChannel[cid]) {
+        drainNextForChannel(cid);
+      }
+    }
+  }, [liveRunsByChannel, queuedMessagesByChannel, drainNextForChannel]);
+
+  const removeQueuedMessage = useCallback((channelId: string, queueId: string) => {
+    setQueuedMessagesByChannel((prev) => {
+      const cur = prev[channelId] ?? [];
+      const next = cur.filter((item) => item.id !== queueId);
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[channelId];
+        return copy;
+      }
+      return { ...prev, [channelId]: next };
+    });
+  }, []);
+
   const sendMessage = useCallback(
-    async (text: string) => {
-      const targetChannelId = activeChannelIdRef.current;
+    async (
+      text: string,
+      options?: { attachments?: MessageAttachment[]; channelId?: string },
+    ) => {
+      const targetChannelId = options?.channelId || activeChannelIdRef.current;
       const senderId = userIdRef.current;
-      if (!text || !targetChannelId || activePostStreamsRef.current.has(targetChannelId)) return;
+      const attachments = options?.attachments ?? [];
+      const trimmed = text.trim();
+      if ((!trimmed && attachments.length === 0) || !targetChannelId) return;
+
+      // If this channel already has a coworker working, enqueue instead of blocking or dropping!
+      if (activePostStreamsRef.current.has(targetChannelId) || Boolean(liveRunsRef.current[targetChannelId])) {
+        const existing = queuedRef.current[targetChannelId] ?? [];
+        if (existing.length >= MAX_QUEUED_PER_CHANNEL) {
+          onNotify(`Message queue is full (max ${MAX_QUEUED_PER_CHANNEL} queued messages per channel).`);
+          return;
+        }
+        const item: QueuedChannelMessage = {
+          id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          channelId: targetChannelId,
+          text: trimmed,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          createdAt: new Date().toISOString(),
+        };
+        setQueuedMessagesByChannel((prev) => ({
+          ...prev,
+          [targetChannelId]: [...(prev[targetChannelId] ?? []), item],
+        }));
+        return;
+      }
 
       const targetChan = channels?.find((c) => c.id === targetChannelId);
       const targetBot = targetChan?.botIds[0] ? bots?.find((b) => b.id === targetChan.botIds[0]) : undefined;
@@ -270,7 +381,8 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
             authorId: senderId,
             authorName: activeUser?.displayName ?? 'You',
             authorType: 'human',
-            content: text,
+            content: trimmed,
+            ...(attachments.length > 0 ? { attachments } : {}),
             createdAt: new Date().toISOString(),
           },
         ],
@@ -292,12 +404,18 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
 
       const abortController = new AbortController();
       activeAbortControllersRef.current.add(abortController);
+      abortByChannelRef.current.set(targetChannelId, abortController);
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       try {
+        const attachmentIds = attachments.map((a) => a.id);
         const res = await fetch(orgApiPath(`/channels/${encodeURIComponent(targetChannelId)}/agui`, orgId), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-          body: JSON.stringify({ actorUserId: senderId, content: text }),
+          body: JSON.stringify({
+            actorUserId: senderId,
+            content: trimmed,
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+          }),
           signal: abortController.signal,
         });
         if (!res.ok) {
@@ -333,6 +451,9 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
         }
       } finally {
         activeAbortControllersRef.current.delete(abortController);
+        if (abortByChannelRef.current.get(targetChannelId) === abortController) {
+          abortByChannelRef.current.delete(targetChannelId);
+        }
         if (reader) {
           activeReadersRef.current.delete(reader);
           void reader.cancel().catch(() => {});
@@ -349,9 +470,46 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
           delete next[targetChannelId];
           return next;
         });
+        // Clear ref eagerly so drainNextForChannel sees channel is free immediately
+        if (liveRunsRef.current[targetChannelId]) {
+          const nextLive = { ...liveRunsRef.current };
+          delete nextLive[targetChannelId];
+          liveRunsRef.current = nextLive;
+        }
+        drainNextForChannel(targetChannelId);
       }
     },
-    [orgId, channels, bots, activeUser?.displayName, onNotify, applyAgUiEvent, refreshMessages],
+    [orgId, channels, bots, activeUser?.displayName, onNotify, applyAgUiEvent, refreshMessages, drainNextForChannel],
+  );
+  sendMessageRef.current = sendMessage;
+
+  const sendQueuedMessageNow = useCallback(
+    async (channelId: string, queueId: string, stopRun?: (runId: string) => Promise<void>) => {
+      const list = queuedRef.current[channelId] ?? [];
+      const item = list.find((q) => q.id === queueId);
+      if (!item) return;
+      removeQueuedMessage(channelId, queueId);
+      immediateNextRef.current.set(channelId, item);
+
+      const liveRun = liveRunsRef.current[channelId];
+      if (liveRun && !liveRun.runId.startsWith('pending_') && stopRun) {
+        await stopRun(liveRun.runId);
+      }
+      const activeCtrl = abortByChannelRef.current.get(channelId);
+      if (activeCtrl) {
+        activeCtrl.abort();
+      } else {
+        // No local stream to trigger finally; clear run ref & drain immediately
+        if (liveRunsRef.current[channelId]) {
+          const copy = { ...liveRunsRef.current };
+          delete copy[channelId];
+          liveRunsRef.current = copy;
+          setLiveRunsByChannel(copy);
+        }
+        drainNextForChannel(channelId);
+      }
+    },
+    [removeQueuedMessage, drainNextForChannel],
   );
 
   return {
@@ -359,10 +517,13 @@ export function useWorkspaceRealtime(opts: UseWorkspaceRealtimeOptions) {
     channelCanReplyByChannel,
     liveRunsByChannel,
     sendingChannels,
+    queuedMessagesByChannel,
     sseConnected,
     refreshMessages,
     resetRealtimeState,
     hydrateActiveRuns,
     sendMessage,
+    removeQueuedMessage,
+    sendQueuedMessageNow,
   };
 }

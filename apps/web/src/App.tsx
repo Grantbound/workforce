@@ -190,10 +190,13 @@ export function App() {
     channelCanReplyByChannel,
     liveRunsByChannel,
     sendingChannels,
+    queuedMessagesByChannel,
     sseConnected,
     refreshMessages,
     resetRealtimeState,
     sendMessage,
+    removeQueuedMessage,
+    sendQueuedMessageNow,
   } = realtime;
 
   useEffect(() => {
@@ -902,6 +905,7 @@ export function App() {
             browserLogins={state.browserLogins ?? []}
             activeComputer={activeComputer}
             messages={messages}
+            queuedMessages={activeChannelId ? (queuedMessagesByChannel[activeChannelId] ?? []) : []}
             channelPendingApprovals={channelPendingApprovals}
             botById={botById}
             userById={userById}
@@ -941,25 +945,13 @@ export function App() {
             onOpenCreateChannel={() => setChannelModal({ mode: 'create' })}
             onSelectTab={selectTab}
             onSendMessage={sendMessage}
-            onAttachFile={async (file) => {
-              if (!activeChannel) return false;
-              const targetBotId = activeDirectBot?.id ?? activeChannel.botIds[0];
-              if (!targetBotId) return false;
-              const scopeKey = activeChannel.kind === 'direct' ? `user_${userId}` : `channel_${activeChannel.id}`;
-              const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-              const { ok, data } = await workforceApi.uploadWorkspaceFile({
-                botId: targetBotId,
-                scopeKey,
-                path: `uploads/${safeName}`,
-                content: file.content,
-              });
-              notify(
-                ok
-                  ? `Uploaded "${safeName}" into isolated coworker sandbox.`
-                  : `Could not upload file: ${data.detail ?? 'Permission denied'}`,
-              );
-              if (ok) await refreshState(userId);
-              return ok;
+            onRemoveQueuedMessage={(queueId) => {
+              if (activeChannelId) removeQueuedMessage(activeChannelId, queueId);
+            }}
+            onSendQueuedNow={async (queueId) => {
+              if (activeChannelId) {
+                await sendQueuedMessageNow(activeChannelId, queueId, handleStopRun);
+              }
             }}
             onResolveApproval={(ap, decision) => void resolveApproval(ap, decision)}
             onApproveTaskPlan={handleApproveTaskPlan}
