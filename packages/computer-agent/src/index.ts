@@ -5,13 +5,14 @@ import {
   type SpawnSyncReturns,
 } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, posix, relative, resolve } from 'node:path';
 import {
   EgressFilterProxyServer,
   evaluateEgressUrl,
   evaluateEgressUrlWithDns,
+  pinnedEgressFetch,
   type DnsLookupFn,
   type EgressDecision,
   type EgressPolicyConfig,
@@ -401,21 +402,66 @@ export function buildBwrapArgs(
 }
 
 /**
- * Builds a macOS Seatbelt (SBPL) profile restricting writes exclusively to `sandboxDir` and `/tmp`
- * and denying access to sensitive credential directories and `/etc/shadow`.
+ * Builds a hardened deny-default macOS Seatbelt (SBPL) profile restricting BOTH reads and writes
+ * to a minimal OS system allowlist and the bot's own `sandboxDir`, while explicitly denying
+ * `GRANTBOUND_DATA_DIR`, user `$HOME` outside `sandboxDir`, and sensitive credential directories.
  */
-export function buildMacOsSbplProfile(sandboxDir: string, homeDir: string = homedir()): string {
+export function buildMacOsSbplProfile(
+  sandboxDir: string,
+  homeDir: string = homedir(),
+  dataDir: string | undefined = process.env.GRANTBOUND_DATA_DIR,
+): string {
   const esc = (p: string) => p.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const sb = esc(resolve(sandboxDir));
+  const absSb = resolve(sandboxDir);
+  const sb = esc(absSb);
+  const privateSb =
+    absSb.startsWith('/tmp/') || absSb === '/tmp' || absSb.startsWith('/var/')
+      ? esc(`/private${absSb}`)
+      : undefined;
   const home = esc(resolve(homeDir));
-  return [
+  const resolvedDataDir = dataDir?.trim() ? esc(resolve(dataDir.trim())) : undefined;
+
+  const sandboxSubpaths = privateSb ? `(subpath "${sb}") (subpath "${privateSb}")` : `(subpath "${sb}")`;
+  const lines = [
     '(version 1)',
-    '(allow default)',
+    '(deny default)',
+    '(allow process-exec* process-fork signal sysctl-read mach-lookup ipc-posix-shm)',
     '(deny network*)',
+    '(deny file-read*)',
     '(deny file-write*)',
-    `(allow file-write* (subpath "${sb}") (subpath "/tmp") (subpath "/private/tmp") (literal "/dev/null") (literal "/dev/tty"))`,
-    `(deny file-read* file-write* (subpath "${home}/.ssh") (subpath "${home}/.aws") (subpath "${home}/.kube") (subpath "${home}/.gnupg") (subpath "${home}/.docker") (literal "/etc/shadow") (literal "/private/etc/shadow"))`,
-  ].join('\n');
+    '(allow file-read-metadata)',
+    '(allow file-read*',
+    '  (subpath "/usr")',
+    '  (subpath "/bin")',
+    '  (subpath "/sbin")',
+    '  (subpath "/System")',
+    '  (subpath "/Library")',
+    '  (subpath "/opt/homebrew")',
+    '  (subpath "/dev")',
+    '  (subpath "/tmp")',
+    '  (subpath "/private/tmp")',
+    '  (subpath "/private/var/folders")',
+    '  (subpath "/etc/ssl")',
+    '  (subpath "/private/etc/ssl")',
+    '  (subpath "/var/run")',
+    '  (subpath "/private/var/run")',
+    '  (literal "/etc/resolv.conf")',
+    '  (literal "/private/etc/resolv.conf")',
+    '  (literal "/etc/hosts")',
+    '  (literal "/private/etc/hosts"))',
+    // Explicitly deny $HOME and GRANTBOUND_DATA_DIR before carving out ONLY the bot's own sandboxDir
+    `(deny file-read* file-write* (subpath "${home}"))`,
+  ];
+  if (resolvedDataDir) {
+    lines.push(`(deny file-read* file-write* (subpath "${resolvedDataDir}"))`);
+  }
+  lines.push(
+    `(allow file-read* ${sandboxSubpaths})`,
+    `(allow file-write* ${sandboxSubpaths} (subpath "/tmp") (subpath "/private/tmp") (literal "/dev/null") (literal "/dev/tty"))`,
+    // Unconditional defense-in-depth deny on sensitive credential directories and shadow password files (last-match wins)
+    `(deny file-read* file-write* (subpath "${home}/.ssh") (subpath "${home}/.aws") (subpath "${home}/.kube") (subpath "${home}/.gnupg") (subpath "${home}/.docker") (subpath "${home}/.config") (subpath "${home}/Library/Keychains") (literal "/etc/shadow") (literal "/private/etc/shadow"))`,
+  );
+  return lines.join('\n');
 }
 
 /**
@@ -433,6 +479,7 @@ export function buildGvisorDockerArgs(
     'run',
     '--rm',
     '--runtime=runsc',
+    '--user', '10001:10001',
     '--network=none',
     '--read-only',
     '--cap-drop=ALL',
@@ -466,6 +513,7 @@ export function buildFirecrackerKataDockerArgs(
     'run',
     '--rm',
     `--runtime=${runtimeName}`,
+    '--user', '10001:10001',
     '--network=none',
     '--read-only',
     '--cap-drop=ALL',
@@ -674,6 +722,7 @@ export class ComputerAgentRuntime {
   private readonly appleVirtDetector: () => AppleVirtDetection;
   private readonly spawnSyncImpl: SpawnSyncFn;
   private readonly hasCustomSpawnSync: boolean;
+  private readonly hasCustomFetch: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly dnsLookupImpl?: DnsLookupFn;
   private readonly playwrightLoader?: () => Promise<PlaywrightModuleLike | undefined>;
@@ -717,6 +766,7 @@ export class ComputerAgentRuntime {
     this.browserIdleTimeoutMs = options.browserIdleTimeoutMs ?? 5 * 60_000;
     this.egressProxyServer = options.egressProxyServer;
     this.hasCustomSpawnSync = Boolean(options.spawnSyncImpl);
+    this.hasCustomFetch = Boolean(options.fetchImpl);
     this.spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
     this.osJailDetector = options.osJailDetector ?? (() => detectOsJail(process.platform, this.spawnSyncImpl));
     this.gvisorDetector = options.gvisorDetector ?? (() => detectGvisorDocker(this.spawnSyncImpl));
@@ -764,11 +814,7 @@ export class ComputerAgentRuntime {
     });
   }
 
-  /**
-   * Starts a local loopback `EgressFilterProxyServer` bound to `127.0.0.1:0` wired to this agent's live egress policy.
-   */
-  async startEgressProxy(token: string): Promise<string> {
-    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+  private async ensureEgressProxyStarted(): Promise<string> {
     if (!this.egressProxyServer) {
       this.egressProxyServer = new EgressFilterProxyServer({
         getPolicy: () => this.egressPolicy,
@@ -785,6 +831,14 @@ export class ComputerAgentRuntime {
       });
     }
     return this.egressProxyServer.start();
+  }
+
+  /**
+   * Starts a local loopback `EgressFilterProxyServer` bound to `127.0.0.1:0` wired to this agent's live egress policy.
+   */
+  async startEgressProxy(token: string): Promise<string> {
+    if (!this.verifyToken(token)) throw new Error('COMPUTER_AUTH_DENIED');
+    return this.ensureEgressProxyStarted();
   }
 
   getEgressProxyUrl(token: string): string | undefined {
@@ -923,9 +977,23 @@ export class ComputerAgentRuntime {
       if (endpoint) {
         browser = await pw.chromium.connectOverCDP(endpoint, { timeout: 5_000 });
       } else {
+        // Route ALL Chromium egress (HTTP/HTTPS, WebSockets, subresources, DNS) through the
+        // per-computer EgressFilterProxyServer and disable WebRTC UDP leaks.
+        // Only enable --no-sandbox when explicitly opted in for container environments.
+        const proxyUrl = await this.ensureEgressProxyStarted();
+        const launchArgs = [
+          '--disable-dev-shm-usage',
+          `--proxy-server=${proxyUrl}`,
+          '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost',
+          '--disable-webrtc',
+          '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        ];
+        if (process.env.GRANTBOUND_BROWSER_NO_SANDBOX === 'true') {
+          launchArgs.unshift('--no-sandbox');
+        }
         browser = await pw.chromium.launch({
           headless: true,
-          args: ['--no-sandbox', '--disable-dev-shm-usage'],
+          args: launchArgs,
           timeout: 10_000,
         });
         shouldOwnBrowser = true;
@@ -1062,12 +1130,20 @@ export class ComputerAgentRuntime {
     let previewLines: string[];
     let simulated = false;
     try {
-      const res = await this.fetchImpl(url, {
-        method: 'GET',
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000),
-        headers: { 'User-Agent': 'GrantboundWorkforceSandbox/1.0' },
-      });
+      const pinnedIp = decision.resolvedIps?.[0];
+      const res =
+        !this.hasCustomFetch && pinnedIp
+          ? await pinnedEgressFetch(url, pinnedIp, {
+              headers: { 'User-Agent': 'GrantboundWorkforceSandbox/1.0' },
+              signal: AbortSignal.timeout(10_000),
+              timeoutMs: 10_000,
+            })
+          : await this.fetchImpl(url, {
+              method: 'GET',
+              redirect: 'error',
+              signal: AbortSignal.timeout(10_000),
+              headers: { 'User-Agent': 'GrantboundWorkforceSandbox/1.0' },
+            });
       // Bound response body read to 256 KiB to prevent OOM on giant upstream payloads
       const MAX_FETCH_BYTES = 256 * 1024;
       let rawText = '';
@@ -1326,6 +1402,13 @@ export class ComputerAgentRuntime {
           if (!statSync(candidate).isDirectory()) {
             return { ok: false, error: `cd: not a directory: ${target}` };
           }
+          const realRoot = realpathSync(root);
+          const realCandidate = realpathSync(candidate);
+          const realRel = relative(realRoot, realCandidate);
+          if (realRel.startsWith('..') || isAbsolute(realRel)) {
+            return { ok: false, error: `cd: permission denied outside sandbox root (symlink escape: ${target})` };
+          }
+          return { ok: true, nextCwd: realCandidate };
         } catch {
           return { ok: false, error: `cd: no such file or directory: ${target}` };
         }

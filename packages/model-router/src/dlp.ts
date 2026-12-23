@@ -107,8 +107,20 @@ export const DEFAULT_DLP_RULES: readonly DlpRule[] = [
   {
     id: 'slack_token',
     label: 'Slack Token',
-    pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    pattern: /\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{16,})\b/g,
     replacement: '[REDACTED:SLACK_TOKEN]',
+  },
+  {
+    id: 'vault_token',
+    label: 'HashiCorp Vault Token',
+    pattern: /\bhv[sbr]\.[A-Za-z0-9_-]{20,}\b/g,
+    replacement: '[REDACTED:VAULT_TOKEN]',
+  },
+  {
+    id: 'google_oauth_token',
+    label: 'Google OAuth2 Access Token',
+    pattern: /\bya29\.[A-Za-z0-9_.-]{20,}\b/g,
+    replacement: '[REDACTED:GOOGLE_OAUTH_TOKEN]',
   },
   {
     id: 'db_connection_string',
@@ -164,7 +176,12 @@ export function redactText(
   let text = input;
   const redactions: Array<{ ruleId: string; count: number }> = [];
 
-  for (const secret of extraSecrets) {
+  const sortedSecrets =
+    extraSecrets.length > 1
+      ? [...extraSecrets].sort((a, b) => (b.value?.length ?? 0) - (a.value?.length ?? 0))
+      : extraSecrets;
+
+  for (const secret of sortedSecrets) {
     if (!secret.value || secret.value.length < 4) continue;
     const escaped = secret.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(escaped, 'g');
@@ -195,6 +212,132 @@ export function redactText(
   }
 
   return { text, redactions };
+}
+
+export interface StreamingDlpRedactorOptions {
+  extraSecrets?: readonly { name: string; value: string }[];
+  rules?: readonly DlpRule[];
+  /** Minimum trailing character window held back between chunks to prevent chunk-boundary secret splits. Default 128. */
+  holdbackChars?: number;
+}
+
+/**
+ * Sliding-window streaming DLP redactor that prevents secrets split across arbitrary
+ * LLM token / SSE chunk boundaries from leaking unredacted.
+ */
+export class StreamingDlpRedactor {
+  private buffer = '';
+  private readonly extraSecrets: readonly { name: string; value: string }[];
+  private readonly rules: readonly DlpRule[];
+  private readonly holdbackWindow: number;
+  private readonly redactionCounts = new Map<string, number>();
+
+  constructor(options: StreamingDlpRedactorOptions = {}) {
+    this.extraSecrets = options.extraSecrets ?? [];
+    this.rules = options.rules ?? DEFAULT_DLP_RULES;
+    const maxSecretLen = this.extraSecrets.reduce((max, s) => Math.max(max, s.value?.length ?? 0), 0);
+    const requestedHoldback = Math.max(32, Math.floor(options.holdbackChars ?? 128));
+    this.holdbackWindow = Math.max(requestedHoldback, maxSecretLen + 16);
+  }
+
+  private recordRedactions(items: readonly { ruleId: string; count: number }[]): void {
+    for (const r of items) {
+      this.redactionCounts.set(r.ruleId, (this.redactionCounts.get(r.ruleId) ?? 0) + r.count);
+    }
+  }
+
+  getTotalRedactions(): number {
+    let total = 0;
+    for (const c of this.redactionCounts.values()) total += c;
+    return total;
+  }
+
+  getRedactions(): Array<{ ruleId: string; count: number }> {
+    return [...this.redactionCounts.entries()].map(([ruleId, count]) => ({ ruleId, count }));
+  }
+
+  push(delta: string): string {
+    if (!delta) return '';
+    this.buffer += delta;
+    if (this.buffer.length <= this.holdbackWindow) {
+      return '';
+    }
+
+    // Determine safeScanEnd: exclude any still-growing trailing unbroken token or unclosed PEM block
+    // so we never prematurely redact a prefix of a longer secret.
+    let safeScanEnd = this.buffer.length;
+
+    // 1. Check for an unclosed PEM private key block (up to 8500 chars)
+    const lastBeginIdx = this.buffer.lastIndexOf('-----BEGIN ');
+    if (lastBeginIdx >= 0) {
+      const lastEndIdx = this.buffer.indexOf('PRIVATE KEY-----', lastBeginIdx + 11);
+      const closingEndIdx =
+        lastEndIdx >= 0 ? this.buffer.indexOf('-----END ', lastEndIdx + 16) : -1;
+      const closingTerminator =
+        closingEndIdx >= 0 ? this.buffer.indexOf('PRIVATE KEY-----', closingEndIdx + 9) : -1;
+      const isUnclosedPem = closingTerminator < 0 && this.buffer.length - lastBeginIdx < 8500;
+      if (isUnclosedPem) {
+        safeScanEnd = Math.min(safeScanEnd, lastBeginIdx);
+      }
+    }
+
+    // 2. Pull safeScanEnd before any trailing non-whitespace token (up to 2048 chars)
+    // so JWTs, DB URIs, SAS tokens, and long API keys spanning chunks aren't split.
+    let lastWsIdx = -1;
+    const scanFloor = Math.max(0, this.buffer.length - 2048);
+    for (let i = this.buffer.length - 1; i >= scanFloor; i--) {
+      const ch = this.buffer.charCodeAt(i);
+      if (ch === 32 || ch === 10 || ch === 13 || ch === 9) {
+        lastWsIdx = i;
+        break;
+      }
+    }
+    if (lastWsIdx >= 0) {
+      let tokenStart = lastWsIdx + 1;
+      // Preserve "SharedAccessSignature <token>" pairs across the space separator
+      if (
+        tokenStart > 0 &&
+        this.buffer.slice(Math.max(0, lastWsIdx - 21), lastWsIdx) === 'SharedAccessSignature'
+      ) {
+        tokenStart = Math.max(0, lastWsIdx - 21);
+      }
+      if (tokenStart < this.buffer.length) {
+        safeScanEnd = Math.min(safeScanEnd, tokenStart);
+      }
+    } else if (this.buffer.length < 2048) {
+      // Entire buffer is a single unbroken token under 2048 chars; hold back until whitespace or flush
+      safeScanEnd = 0;
+    }
+
+    if (safeScanEnd <= 0) {
+      return '';
+    }
+
+    // Redact the complete prefix [0, safeScanEnd) BEFORE slicing off the emitted chunk,
+    // so multi-word secrets straddling the holdback boundary are replaced intact.
+    const head = this.buffer.slice(0, safeScanEnd);
+    const tail = this.buffer.slice(safeScanEnd);
+    const res = redactText(head, this.extraSecrets, this.rules);
+    this.recordRedactions(res.redactions);
+
+    this.buffer = res.text + tail;
+    const maxSafeEmit = Math.min(res.text.length, this.buffer.length - this.holdbackWindow);
+    if (maxSafeEmit <= 0) {
+      return '';
+    }
+
+    const emit = this.buffer.slice(0, maxSafeEmit);
+    this.buffer = this.buffer.slice(maxSafeEmit);
+    return emit;
+  }
+
+  flush(): string {
+    if (!this.buffer) return '';
+    const res = redactText(this.buffer, this.extraSecrets, this.rules);
+    this.recordRedactions(res.redactions);
+    this.buffer = '';
+    return res.text;
+  }
 }
 
 export interface ValueRedactionResult<T = unknown> {
@@ -229,7 +372,8 @@ export function redactValue<T>(
       return val;
     }
     if (depth >= MAX_REDACT_DEPTH) {
-      return val;
+      counts.set('max_depth', (counts.get('max_depth') ?? 0) + 1);
+      return '[REDACTED:MAX_DEPTH]';
     }
     if (active.has(val)) {
       return '[REDACTED:CIRCULAR]';

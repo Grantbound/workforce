@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSign, generateKeyPairSync, X509Certificate, type KeyObject } from 'node:crypto';
+import { createServer } from 'node:http';
 import { inflateRawSync } from 'node:zlib';
 import {
   EnterpriseIdentityManager,
@@ -21,6 +22,7 @@ import {
   buildScimUserResource,
   filterScimResources,
   isBlockedIpAddress,
+  oidcPinnedFetch,
   parseScimGroupPayload,
   parseScimPatchRequest,
   parseScimUserPayload,
@@ -1094,6 +1096,7 @@ test('OIDC JWT hardening: rejects missing exp (JWT_MISSING_EXP), malformed base6
             aud: 'client-1',
             sub: 'usr_oidc_1',
             email: 'alice@acme.example',
+            email_verified: true,
             name: 'Alice OIDC',
             nonce: 'nonce-1',
             exp: Math.floor(Date.now() / 1000) + 300,
@@ -1369,5 +1372,294 @@ test('SCIM 2.0 upgrades: UTF-8 verifyScimBearer, provisionScimUser active:false,
   assert.throws(() => filterScimResources(sampleUsers, 'userName eq "unterminated'), /SCIM_INVALID_FILTER/);
   assert.throws(() => filterScimResources(sampleUsers, '(active eq true'), /SCIM_INVALID_FILTER/);
   assert.throws(() => filterScimResources(sampleUsers, 'active unknownOp true'), /SCIM_INVALID_FILTER/);
+});
+
+// ============================================================================
+// Wave 8 Security Hardening Regression Tests (H-2, M-8 IPv6, H-12, H-13)
+// ============================================================================
+
+test('H-2 & M-8: oidcPinnedFetch pins resolved IP against DNS rebinding and blocks IPv6 transition ranges', async () => {
+  for (const addr of ['2002:0a00:0001::1', '2001:0000:4136:e378:8000:63bf:3fff:fdd2', '64:ff9b::10.0.0.1', '64:ff9b:1::10.0.0.1', 'fec0::1']) {
+    assert.equal(isBlockedIpAddress(addr).blocked, true, `Expected ${addr} to be blocked`);
+  }
+  assert.equal(isBlockedIpAddress('2002:a9fe:a9fe::1').category, 'metadata');
+
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, host: req.headers.host }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    let lookups = 0;
+    const res = await oidcPinnedFetch(
+      `http://localhost:${port}/.well-known/openid-configuration`,
+      { method: 'GET' },
+      {
+        allowLoopbackForTest: true,
+        forcePinnedSocket: true,
+        resolveDns: async () => {
+          lookups += 1;
+          return lookups === 1 ? [{ address: '127.0.0.1', family: 4 }] : [{ address: '169.254.169.254', family: 4 }];
+        },
+      },
+    );
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { ok: boolean; host: string };
+    assert.equal(json.ok, true);
+    assert.equal(json.host, `localhost:${port}`);
+    assert.equal(lookups, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('H-12: OIDC callback requires email_verified===true, rejects UserInfo sub mismatch, and blocks preferred_username fallback by default', async () => {
+  const kp = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...(kp.publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'k1', use: 'sig', alg: 'RS256' };
+  const originalFetch = globalThis.fetch;
+  let tokenClaims: Record<string, unknown> = {};
+  let userInfoPayload: Record<string, unknown> = {};
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/openid-configuration')) {
+        return new Response(
+          JSON.stringify({
+            issuer: 'https://oidc.strict.example',
+            authorization_endpoint: 'https://oidc.strict.example/authorize',
+            token_endpoint: 'https://oidc.strict.example/token',
+            jwks_uri: 'https://oidc.strict.example/jwks',
+            userinfo_endpoint: 'https://oidc.strict.example/userinfo',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://oidc.strict.example/token') {
+        const idToken = signTestRs256Jwt(
+          {
+            iss: 'https://oidc.strict.example',
+            aud: 'client-strict',
+            nonce: 'n1',
+            exp: Math.floor(Date.now() / 1000) + 300,
+            ...tokenClaims,
+          },
+          kp.privateKey,
+          'k1',
+        );
+        return new Response(JSON.stringify({ id_token: idToken, access_token: 'at-1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://oidc.strict.example/jwks') {
+        return new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url === 'https://oidc.strict.example/userinfo') {
+        return new Response(JSON.stringify(userInfoPayload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const idm = new EnterpriseIdentityManager({
+      masterKey: 'oidc-h12-master',
+      authorize: () => true,
+      resolveDns: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    idm.registerProvider({
+      id: 'oidc-strict',
+      orgId: 'acme',
+      name: 'Strict OIDC',
+      protocol: 'oidc',
+      emailDomains: ['acme.example'],
+      issuerUrl: 'https://oidc.strict.example',
+      clientId: 'client-strict',
+    });
+
+    // 1. Unverified email rejected by default
+    tokenClaims = { sub: 'u1', email: 'bob@acme.example', email_verified: false };
+    userInfoPayload = { sub: 'u1', email: 'bob@acme.example', email_verified: false };
+    await assert.rejects(
+      () =>
+        idm.completeOidcCallback({
+          providerId: 'oidc-strict',
+          code: 'c1',
+          redirectUri: 'https://app.acme.example/cb',
+          codeVerifier: 'v1',
+          expectedNonce: 'n1',
+        }),
+      /OIDC_EMAIL_NOT_VERIFIED/,
+    );
+
+    // 2. UserInfo sub mismatch MUST fail closed before merging
+    tokenClaims = { sub: 'u-victim', email: '' };
+    userInfoPayload = { sub: 'u-attacker', email: 'admin@acme.example', email_verified: true };
+    await assert.rejects(
+      () =>
+        idm.completeOidcCallback({
+          providerId: 'oidc-strict',
+          code: 'c2',
+          redirectUri: 'https://app.acme.example/cb',
+          codeVerifier: 'v2',
+          expectedNonce: 'n1',
+        }),
+      /OIDC_USERINFO_SUB_MISMATCH/,
+    );
+
+    // 3. preferred_username must NOT be used as email fallback by default
+    tokenClaims = { sub: 'u2', preferred_username: 'spoof@acme.example', email_verified: true };
+    userInfoPayload = { sub: 'u2', preferred_username: 'spoof@acme.example', email_verified: true };
+    await assert.rejects(
+      () =>
+        idm.completeOidcCallback({
+          providerId: 'oidc-strict',
+          code: 'c3',
+          redirectUri: 'https://app.acme.example/cb',
+          codeVerifier: 'v3',
+          expectedNonce: 'n1',
+        }),
+      /OIDC_EMAIL_CLAIM_MISSING/,
+    );
+
+    // 4. Explicit opt-in allows legacy IdP behavior cleanly
+    const legacyRes = await idm.completeOidcCallback({
+      providerId: 'oidc-strict',
+      code: 'c4',
+      redirectUri: 'https://app.acme.example/cb',
+      codeVerifier: 'v4',
+      expectedNonce: 'n1',
+      allowPreferredUsernameFallback: true,
+    });
+    assert.equal(legacyRes.email, 'spoof@acme.example');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('H-13: SAML rejects duplicate XML attrs, missing NotOnOrAfter, unsigned Response/Issuer fallback, forged InResponseTo, and supports persistent replay store', () => {
+  const { privateKeyPem, certificatePem } = generateEphemeralRsaCert();
+
+  // 1. Duplicate XML attribute rejected
+  const dupAttrXml = buildUnsignedSamlResponse({ assertionId: '_dup_attr' }).replace(
+    'Version="2.0"',
+    'Version="2.0" Version="2.0"',
+  );
+  assert.throws(
+    () => verifySaml2Response({ samlResponse: dupAttrXml, idpCertificatePem: certificatePem }),
+    /SAML_XML_DUPLICATE_ATTR/,
+  );
+
+  // 2. Missing NotOnOrAfter rejected fail-closed
+  const noExpiryUnsigned = buildUnsignedSamlResponse({ assertionId: '_no_exp' })
+    .replace(/\s+NotOnOrAfter="[^"]+"/g, '');
+  const noExpirySigned = signSaml2Xml({
+    xml: noExpiryUnsigned,
+    referenceId: '_no_exp',
+    privateKeyPem,
+    certificatePem,
+  });
+  assert.throws(
+    () => verifySaml2Response({ samlResponse: noExpirySigned, idpCertificatePem: certificatePem }),
+    /SAML_NOT_ON_OR_AFTER_MISSING/,
+  );
+
+  // 3. Unsigned <Response><Issuer> must NOT be used when Assertion lacks <Issuer>
+  const noAssertIssuerUnsigned = buildUnsignedSamlResponse({ assertionId: '_no_assert_iss' }).replace(
+    /<saml:Assertion([^>]*)>\s*<saml:Issuer>[^<]*<\/saml:Issuer>/,
+    '<saml:Assertion$1>',
+  );
+  const noAssertIssuerSigned = signSaml2Xml({
+    xml: noAssertIssuerUnsigned,
+    referenceId: '_no_assert_iss',
+    privateKeyPem,
+    certificatePem,
+  });
+  assert.throws(
+    () =>
+      verifySaml2Response({
+        samlResponse: noAssertIssuerSigned,
+        idpCertificatePem: certificatePem,
+        expectedIssuer: 'https://idp.acme.example/saml',
+      }),
+    /SAML_ISSUER_MISMATCH/,
+  );
+
+  // 4. Forged/unrecognized expectedInResponseTo MUST be rejected, and persistent SamlReplayStore blocks cross-instance replay
+  const persisted = new Map<string, number>();
+  const replayStore = {
+    has: (id: string, nowMs: number) => (persisted.get(id) ?? 0) > nowMs,
+    markConsumed: (id: string, expiresAtMs: number) => {
+      persisted.set(id, expiresAtMs);
+    },
+  };
+  const idm1 = new EnterpriseIdentityManager({
+    masterKey: 'saml-h13-master',
+    authorize: () => true,
+    samlReplayStore: replayStore,
+  });
+  idm1.registerProvider({
+    id: 'saml-h13',
+    orgId: 'acme',
+    name: 'H13 SAML',
+    protocol: 'saml2',
+    emailDomains: ['acme.example'],
+    issuerUrl: 'https://idp.acme.example/saml',
+    samlSsoUrl: 'https://idp.acme.example/sso',
+    samlAudience: 'https://workforce.acme.example/sp',
+    samlAcsUrl: 'https://workforce.acme.example/acs',
+    idpCertificatePem: certificatePem,
+  });
+
+  const forgedIrtXml = signSaml2Xml({
+    xml: buildUnsignedSamlResponse({
+      assertionId: '_forged_irt',
+      responseInResponseTo: '_never_issued_req',
+      subjectInResponseTo: '_never_issued_req',
+    }),
+    referenceId: '_forged_irt',
+    privateKeyPem,
+    certificatePem,
+  });
+  assert.throws(
+    () =>
+      idm1.verifySamlResponse({
+        providerId: 'saml-h13',
+        samlResponse: forgedIrtXml,
+        expectedInResponseTo: '_never_issued_req',
+      }),
+    /SAML_IN_RESPONSE_TO_UNKNOWN/,
+  );
+
+  // Valid assertion consumed by idm1 is rejected on fresh idm2 sharing persistent replayStore
+  const validXml = signSaml2Xml({
+    xml: buildUnsignedSamlResponse({ assertionId: '_persist_replay_1' }),
+    referenceId: '_persist_replay_1',
+    privateKeyPem,
+    certificatePem,
+  });
+  const ok = idm1.verifySamlResponse({ providerId: 'saml-h13', samlResponse: validXml });
+  assert.equal(ok.assertionId, '_persist_replay_1');
+
+  const idm2 = new EnterpriseIdentityManager({
+    masterKey: 'saml-h13-master',
+    authorize: () => true,
+    samlReplayStore: replayStore,
+  });
+  idm2.registerProvider({
+    id: 'saml-h13',
+    orgId: 'acme',
+    name: 'H13 SAML',
+    protocol: 'saml2',
+    emailDomains: ['acme.example'],
+    issuerUrl: 'https://idp.acme.example/saml',
+    samlSsoUrl: 'https://idp.acme.example/sso',
+    samlAudience: 'https://workforce.acme.example/sp',
+    samlAcsUrl: 'https://workforce.acme.example/acs',
+    idpCertificatePem: certificatePem,
+  });
+  assert.throws(
+    () => idm2.verifySamlResponse({ providerId: 'saml-h13', samlResponse: validXml }),
+    /SAML_ASSERTION_REPLAY/,
+  );
 });
 

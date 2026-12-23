@@ -186,6 +186,7 @@ export interface SetupCapabilityHandlers {
     timezone?: string;
     prompt: string;
     maxDailyUsd?: number;
+    actorUserId?: string;
   }) => Record<string, unknown>;
   registerMcp: (input: {
     id: string;
@@ -227,8 +228,6 @@ export type WorkforceAdminRoutineAction =
   | 'set_routine_enabled'
   | 'grant_connector'
   | 'revoke_connector'
-  | 'register_mcp'
-  | 'configure_bridge'
   | 'toggle_bridge';
 
 export type WorkforceAdminHighRiskAction =
@@ -238,6 +237,10 @@ export type WorkforceAdminHighRiskAction =
   | 'revoke_user_sessions'
   | 'delete_team'
   | 'update_bot_security'
+  | 'share_bot_org'
+  | 'grant_connector_enable'
+  | 'register_mcp'
+  | 'configure_bridge'
   | 'pause_bot'
   | 'resume_bot'
   | 'delete_bot'
@@ -1115,10 +1118,11 @@ export class GrantboundKernel {
               throw new Error(`CONNECTOR_NOT_READY:${connectorId}:${access}`);
             }
           }
-          // Broker credential resolution via KMS/Vault (supports local-aes256 and remote AWS/GCP/Azure/Vault KMS)
+          // Broker credential resolution via KMS/Vault ONLY for shared_service_account / custom MCP connectors
+          // (M-9: NEVER fall back to org-level shared/vault secrets for user_oauth_obo connectors!)
           let credentialBrokered = false;
           let brokeredToken: string | undefined;
-          if (this.vault) {
+          if (this.vault && connDef?.authMode !== 'user_oauth_obo') {
             const targetName = connectorId.startsWith('mcp:') ? connectorId : `mcp:${connectorId}`;
             const meta = this.vault.listMetadata(orgId);
             const secretMatch = meta.find(
@@ -1397,6 +1401,7 @@ export class GrantboundKernel {
           return this.setupHandlers.createRoutine({
             ...args,
             channelId: args.channelId ?? String(ctx.channel ?? ctx.channelId ?? ''),
+            actorUserId: String(ctx.actorUserId ?? ''),
           });
         },
       }),
@@ -1540,8 +1545,6 @@ export class GrantboundKernel {
                 'set_routine_enabled',
                 'grant_connector',
                 'revoke_connector',
-                'register_mcp',
-                'configure_bridge',
                 'toggle_bridge',
               ],
             },
@@ -1575,7 +1578,7 @@ export class GrantboundKernel {
         schema: { type: 'object' },
         operation: 'execute',
         description:
-          'Perform high-risk Grantbound Workforce security/identity/deletion changes (role promotion, user deactivation, session revocation, bot capability/egress edits, channel policy edits, pause/resume bot, deletions). ALWAYS requires 1-click HMAC-bound human approval and is hard-denied in unattended routines/handoffs.',
+          'Perform high-risk Grantbound Workforce security/identity/deletion changes (role promotion, user deactivation, session revocation, bot prompt/model/capability/egress edits, org-wide bot sharing, enabling disabled connectors, registering custom MCP servers, configuring messaging bridges, channel policy edits, pause/resume bot, deletions). ALWAYS requires 1-click HMAC-bound human approval and is hard-denied in unattended routines/handoffs.',
         inputSchema: {
           type: 'object',
           required: ['action'],
@@ -1589,6 +1592,10 @@ export class GrantboundKernel {
                 'revoke_user_sessions',
                 'delete_team',
                 'update_bot_security',
+                'share_bot_org',
+                'grant_connector_enable',
+                'register_mcp',
+                'configure_bridge',
                 'pause_bot',
                 'resume_bot',
                 'delete_bot',
@@ -2063,9 +2070,9 @@ export class GrantboundKernel {
       this.gb.register(cap);
     }
 
-    // Priority-80 Unattended / Handoff Hard-Deny for Grantbound self-administration mutations (system-protected):
-    // Coworkers may NEVER mutate Grantbound Workforce inside unattended routines, webhooks, or bot-to-bot handoffs.
-    for (const capId of ['workforce_admin_routine', 'workforce_admin_high_risk'] as const) {
+    // Priority-80 Unattended / Handoff / External-Bridge Hard-Deny for ALL Grantbound admin capabilities (H-6, system-protected):
+    // Coworkers may NEVER read org admin directories or mutate Grantbound Workforce inside unattended routines, webhooks, external bridges, or handoffs.
+    for (const capId of ['workforce_admin_read', 'workforce_admin_routine', 'workforce_admin_high_risk'] as const) {
       this.gb.policy.registerSystemPolicy({
         id: `gb.sys.deny.unattended_workforce_admin.${capId}`,
         effect: 'deny',
@@ -2088,6 +2095,49 @@ export class GrantboundKernel {
       conditions: [
         { field: 'context.canWriteWorkspace', op: 'eq', value: false },
         { field: 'context.isPrivilegedApprover', op: 'eq', value: false },
+      ],
+    });
+
+    // Priority-80 Capability-Aware Approval Floors (C-1, system-protected — cannot be bypassed by ANY channel approvalPolicy):
+    // 1. Owner creation / owner-role mutation may ONLY be approved by an Owner.
+    this.gb.policy.registerSystemPolicy({
+      id: 'gb.sys.deny.approval_floor_owner_only',
+      effect: 'deny',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 80,
+      conditions: [
+        { field: 'context.requiresOwnerFloor', op: 'eq', value: true },
+        { field: 'context.isApproverOwner', op: 'eq', value: false },
+      ],
+    });
+    // 2. Org Admin capabilities (workforce_admin_*, workforce_add_user, workforce_register_mcp, workforce_setup_*, org-scope memory/skill)
+    //    may ONLY be approved by an Org Admin (owner or admin).
+    this.gb.policy.registerSystemPolicy({
+      id: 'gb.sys.deny.approval_floor_org_admin',
+      effect: 'deny',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 80,
+      conditions: [
+        { field: 'context.requiresOrgAdminFloor', op: 'eq', value: true },
+        { field: 'context.isApproverOrgAdmin', op: 'eq', value: false },
+      ],
+    });
+    // 3. Personal-credential capabilities (user_oauth_obo connectors, vault_browser_fill, personal-scope memories/skills)
+    //    may ONLY be approved by the original requester / credential owner (actor_only floor), never by another channel member.
+    this.gb.policy.registerSystemPolicy({
+      id: 'gb.sys.deny.approval_floor_actor_only',
+      effect: 'deny',
+      principal: { type: 'user' },
+      operation: 'execute',
+      resource: { id: 'cp.approval.resolve' },
+      priority: 80,
+      conditions: [
+        { field: 'context.requiresActorOnlyFloor', op: 'eq', value: true },
+        { field: 'context.isRequestingActor', op: 'eq', value: false },
       ],
     });
 
@@ -2301,6 +2351,9 @@ export class GrantboundKernel {
         { field: 'context.approvalPolicy', op: 'eq', value: 'default' },
         { field: 'context.isGroupMultiBotChannel', op: 'eq', value: true },
         { field: 'context.isChannelMember', op: 'eq', value: true },
+        { field: 'context.requiresOwnerFloor', op: 'eq', value: false },
+        { field: 'context.requiresOrgAdminFloor', op: 'eq', value: false },
+        { field: 'context.requiresActorOnlyFloor', op: 'eq', value: false },
       ],
     });
     allowOp({
@@ -2314,6 +2367,9 @@ export class GrantboundKernel {
         { field: 'context.approvalPolicy', op: 'eq', value: 'default' },
         { field: 'context.isChannelMember', op: 'eq', value: true },
         { field: 'context.inTargetApproverGroup', op: 'eq', value: true },
+        { field: 'context.requiresOwnerFloor', op: 'eq', value: false },
+        { field: 'context.requiresOrgAdminFloor', op: 'eq', value: false },
+        { field: 'context.requiresActorOnlyFloor', op: 'eq', value: false },
       ],
     });
 
@@ -2611,6 +2667,68 @@ export class GrantboundKernel {
     return { allowed: true, reason: decision.reasonCode || 'GRANTBOUND_POLICY_ALLOWED' };
   }
 
+  classifyApprovalFloor(ap: PendingApproval): {
+    requiresOwnerFloor: boolean;
+    requiresOrgAdminFloor: boolean;
+    requiresActorOnlyFloor: boolean;
+  } {
+    const cap = ap.capability;
+    const input = (ap.input && typeof ap.input === 'object' ? ap.input : {}) as Record<string, unknown>;
+    const params = (input.params && typeof input.params === 'object' ? input.params : input) as Record<string, unknown>;
+
+    // 1. Owner creation / Owner-role mutations -> Owner-only floor
+    const rawRoles = params.roles ?? params.role;
+    const roleTokens = Array.isArray(rawRoles)
+      ? rawRoles.map((r) => String(r).trim().toLowerCase())
+      : typeof rawRoles === 'string'
+        ? [rawRoles.trim().toLowerCase()]
+        : [];
+    const touchesOwnerRole = roleTokens.includes('owner');
+    const requiresOwnerFloor =
+      (cap === 'workforce_add_user' && touchesOwnerRole) ||
+      (cap === 'workforce_admin_high_risk' &&
+        (input.action === 'add_privileged_user' || input.action === 'update_user_roles') &&
+        touchesOwnerRole);
+
+    // 2. Org Admin capabilities -> Org Admin floor (owner or admin)
+    const scopeVal = typeof params.scope === 'string' ? params.scope.trim().toLowerCase() : '';
+    const isAdminCap =
+      cap.startsWith('workforce_admin_') ||
+      cap.startsWith('workforce_setup_') ||
+      cap === 'workforce_add_user' ||
+      cap === 'workforce_register_mcp' ||
+      cap === 'workforce_create_bot' ||
+      cap === 'workforce_create_channel' ||
+      cap === 'workforce_create_routine' ||
+      ((cap === 'propose_memory' || cap === 'skill_propose') && scopeVal === 'org');
+    const requiresOrgAdminFloor = isAdminCap || requiresOwnerFloor;
+
+    // 3. Personal-credential capabilities -> actor_only floor (only original requester / credential owner)
+    let isUserOAuthOboConnector = false;
+    if (cap === 'connector_invoke') {
+      const connectorId = typeof input.connectorId === 'string' ? input.connectorId.trim() : '';
+      if (connectorId) {
+        const conn = this.connectors?.getConnector(connectorId);
+        // Fail closed for built-in user_oauth_obo connectors (even if connector registry is absent)
+        if (conn) {
+          isUserOAuthOboConnector = conn.authMode === 'user_oauth_obo';
+        } else if (['m365', 'google_workspace', 'slack', 'salesforce', 'jira', 'github'].includes(connectorId)) {
+          isUserOAuthOboConnector = true;
+        }
+      }
+    }
+    const isPersonalMemoryOrSkill =
+      (cap === 'propose_memory' || cap === 'skill_propose') && (scopeVal === '' || scopeVal === 'personal');
+    const requiresActorOnlyFloor =
+      isUserOAuthOboConnector || cap === 'vault_browser_fill' || isPersonalMemoryOrSkill;
+
+    return {
+      requiresOwnerFloor,
+      requiresOrgAdminFloor,
+      requiresActorOnlyFloor,
+    };
+  }
+
   authorizeApprovalSync(params: {
     user: WorkforceUser;
     approval: PendingApproval;
@@ -2621,6 +2739,8 @@ export class GrantboundKernel {
       return { allowed: false, reason: 'USER_INACTIVE_OR_WRONG_ORG' };
     }
     const isPrivilegedApprover = this.isSecurityAdmin(user);
+    const isApproverOrgAdmin = this.isOrgAdmin(user);
+    const isApproverOwner = this.isOwner(user);
     const canWrite = this.canWriteWorkspace(user);
     const rawPolicy = channel?.permissions?.approvalPolicy;
     const approvalPolicy =
@@ -2633,6 +2753,7 @@ export class GrantboundKernel {
         ? (channel?.permissions?.approverGroupId ?? ap.approverGroup ?? 'approvers')
         : ap.approverGroup;
     const inTargetApproverGroup = Boolean(targetGroup && user.groups.includes(targetGroup));
+    const { requiresOwnerFloor, requiresOrgAdminFloor, requiresActorOnlyFloor } = this.classifyApprovalFloor(ap);
 
     const decision = this.gb.authorizeSync({
       subject: this.userSubject(user),
@@ -2644,15 +2765,25 @@ export class GrantboundKernel {
         sameOrg: user.orgId === ap.orgId,
         canWriteWorkspace: canWrite,
         isPrivilegedApprover,
+        isApproverOrgAdmin,
+        isApproverOwner,
         approvalPolicy,
         isRequestingActor: user.id === ap.actorUserId,
         isChannelMember,
         isGroupMultiBotChannel: channel?.kind === 'group_multi_bot',
         inTargetApproverGroup,
+        requiresOwnerFloor,
+        requiresOrgAdminFloor,
+        requiresActorOnlyFloor,
       },
     });
 
     if (decision.effect !== 'allow') {
+      if (requiresOwnerFloor && !isApproverOwner) return { allowed: false, reason: 'CAPABILITY_REQUIRES_OWNER' };
+      if (requiresOrgAdminFloor && !isApproverOrgAdmin) return { allowed: false, reason: 'CAPABILITY_REQUIRES_ORG_ADMIN' };
+      if (requiresActorOnlyFloor && user.id !== ap.actorUserId) {
+        return { allowed: false, reason: 'CAPABILITY_REQUIRES_ACTOR_ONLY' };
+      }
       if (!isPrivilegedApprover && !canWrite) return { allowed: false, reason: 'READ_ONLY_ROLE_CANNOT_APPROVE' };
       if (approvalPolicy === 'admins_only') return { allowed: false, reason: 'CHANNEL_ADMINS_ONLY' };
       if (approvalPolicy === 'actor_only') return { allowed: false, reason: 'CHANNEL_ACTOR_ONLY' };
@@ -3091,8 +3222,37 @@ export class GrantboundKernel {
     await this.gb.revokeGrant(grantId);
   }
 
-  async listReceipts(query?: { actorId?: string; capability?: string }): Promise<Receipt[]> {
-    return this.persistence.receipts(query);
+  async listReceipts(query?: { actorId?: string; capability?: string; orgId?: string }): Promise<Receipt[]> {
+    const all = await this.persistence.receipts({
+      actorId: query?.actorId,
+      capability: query?.capability,
+    });
+    if (!query?.orgId) return all;
+    const orgId = query.orgId;
+    const matchesOrgStructuredId = (id?: string): boolean | undefined => {
+      if (!id) return undefined;
+      const parts = id.split(':');
+      if (parts[0] === 'bot' && parts.length >= 4) return parts[2] === orgId;
+      if (parts[0] === 'user' && parts.length >= 3) return parts[1] === orgId;
+      return undefined;
+    };
+    return all.filter((r) => {
+      const actorWithAttrs = r.actor as { id?: string; attributes?: { orgId?: string } } | undefined;
+      if (typeof actorWithAttrs?.attributes?.orgId === 'string' && actorWithAttrs.attributes.orgId.length > 0) {
+        return actorWithAttrs.attributes.orgId === orgId;
+      }
+      const oboWithAttrs = r.onBehalfOf as { id?: string; attributes?: { orgId?: string } } | undefined;
+      if (typeof oboWithAttrs?.attributes?.orgId === 'string' && oboWithAttrs.attributes.orgId.length > 0) {
+        return oboWithAttrs.attributes.orgId === orgId;
+      }
+      const actorMatch = matchesOrgStructuredId(r.actor?.id);
+      if (actorMatch !== undefined) return actorMatch;
+      const oboMatch = matchesOrgStructuredId(r.onBehalfOf?.id);
+      if (oboMatch !== undefined) return oboMatch;
+      const approverMatch = matchesOrgStructuredId(r.approvedBy);
+      if (approverMatch !== undefined) return approverMatch;
+      return false;
+    });
   }
 
   buildExecutionContext(

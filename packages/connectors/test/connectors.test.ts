@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import test from 'node:test';
 import {
+  assertReadOnlySnowflakeSql,
+  assertSafeMcpUrl,
   assertSafeMcpUrlWithDns,
   ConnectorRegistry,
   fetchAzureManagedIdentityToken,
@@ -179,7 +181,7 @@ test('KmsSecretBroker performs real GCP Cloud KMS and Azure Key Vault envelope w
       return jsonResponse({}, 404);
     },
   });
-  await gcpBroker.setSecretAsync('acme', 'GCP_SECRET', 'gcp-secret-val', ['*']);
+  await gcpBroker.setSecretAsync('acme', 'GCP_SECRET', 'gcp-secret-val', ['mcp:jira']);
   assert.equal(await gcpBroker.resolveSecretForTargetAsync('acme', 'GCP_SECRET', 'mcp:jira'), 'gcp-secret-val');
 
   // Azure Key Vault with contextMac enforcement
@@ -366,7 +368,7 @@ test('KmsSecretBroker unwraps migrated envelopes using env.provider, validates K
       return jsonResponse({}, 404);
     },
   });
-  await gcpAutoBroker.setSecretAsync('acme', 'AUTO_GCP', 'auto-gcp-secret', ['*']);
+  await gcpAutoBroker.setSecretAsync('acme', 'AUTO_GCP', 'auto-gcp-secret', ['mcp:slack']);
   assert.equal(await gcpAutoBroker.resolveSecretForTargetAsync('acme', 'AUTO_GCP', 'mcp:slack'), 'auto-gcp-secret');
 });
 
@@ -1084,3 +1086,197 @@ test('ConnectorRegistry OAuth2/OBO token refresh lifecycle and fail-closed CONNE
   assert.equal(await reg.getValidUserToken('usr_alice', 'salesforce'), undefined);
   assert.equal(reg.resolveAccessState('usr_alice', 'bot_1', 'salesforce'), 'not_connected');
 });
+
+test('H-5: snowflake.sql.query enforces strict single-statement read-only SQL and bounded row limits', async () => {
+  const blocked = [
+    'DROP TABLE customers',
+    'DELETE FROM orders WHERE 1=1',
+    'INSERT INTO users VALUES (1)',
+    'UPDATE accounts SET balance = 0',
+    'SELECT 1; DROP TABLE users',
+    'SELECT 1; -- comment\nDELETE FROM users',
+    '/* comment */ COPY INTO @stage FROM secret_table',
+    'CALL admin_proc()',
+    'EXECUTE IMMEDIATE \'DROP TABLE x\'',
+    'EXPLAIN DROP TABLE x',
+    'SELECT SYSTEM$GET_AWS_SNS_IAM_POLICY(\'arn\')',
+    'SELECT /* nested /* */ */ 1',
+    'SELECT $$hello$$',
+    'PUT file:///etc/passwd @~',
+    'GET @~/secret file:///tmp',
+  ];
+  for (const sql of blocked) {
+    assert.throws(
+      () => assertReadOnlySnowflakeSql(sql),
+      /SNOWFLAKE_SQL_(?:WRITE_DENIED|MULTI_STATEMENT_DENIED|FORBIDDEN)/,
+      `Expected Snowflake SQL to be rejected: ${sql}`,
+    );
+  }
+
+  // Valid read-only queries succeed with row limit appended / clamped
+  const capped = assertReadOnlySnowflakeSql('SELECT id, comment FROM tickets WHERE status = \'DELETE\' LIMIT 50000', 250);
+  assert.match(capped, /LIMIT 250$/);
+  const autoLimited = assertReadOnlySnowflakeSql('-- ok\nWITH cte AS (SELECT 1 AS a) SELECT * FROM cte;', 500);
+  assert.match(autoLimited, /LIMIT 500$/);
+
+  let capturedBody: { statement?: string; parameters?: { ROWS_PER_RESULTSET?: string } } | undefined;
+  const res = await invokeBuiltInConnector({
+    connectorId: 'snowflake',
+    toolName: 'snowflake.sql.query',
+    accessToken: 'sf-tok',
+    accountUrl: 'https://xy12345.us-east-1.snowflakecomputing.com',
+    args: { sql: 'SELECT id FROM orders', limit: 99999 },
+    dnsLookup: publicDns,
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}'));
+      return jsonResponse({ data: [] });
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(capturedBody?.parameters?.ROWS_PER_RESULTSET, '1000');
+  assert.match(capturedBody?.statement ?? '', /LIMIT 1000$/);
+
+  await assert.rejects(
+    () =>
+      invokeBuiltInConnector({
+        connectorId: 'snowflake',
+        toolName: 'snowflake.sql.query',
+        accessToken: 'sf-tok',
+        accountUrl: 'https://xy12345.us-east-1.snowflakecomputing.com',
+        args: { sql: 'SELECT 1; DROP TABLE orders' },
+        dnsLookup: publicDns,
+        fetchImpl: async () => jsonResponse({}),
+      }),
+    /SNOWFLAKE_SQL_MULTI_STATEMENT_DENIED/,
+  );
+});
+
+test('H-10 & M-8: custom MCP blocks loopback by default and blocks IPv6 transition ranges', async () => {
+  const prev = process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP;
+  delete process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP;
+  try {
+    assert.throws(() => assertSafeMcpUrl('http://127.0.0.1:8080/mcp'), /MCP_HTTPS_REQUIRED/);
+    assert.throws(() => assertSafeMcpUrl('http://localhost:8080/mcp'), /MCP_HTTPS_REQUIRED/);
+    assert.throws(() => assertSafeMcpUrl('https://127.0.0.1:8080/mcp'), /MCP_SSRF_PRIVATE_BLOCKED/);
+    assert.throws(() => assertSafeMcpUrl('https://[2002:a9fe:a9fe::1]/mcp'), /MCP_SSRF_IMDS_BLOCKED|MCP_SSRF_PRIVATE_BLOCKED/);
+    assert.throws(() => assertSafeMcpUrl('https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/mcp'), /MCP_SSRF_PRIVATE_BLOCKED/);
+    assert.throws(() => assertSafeMcpUrl('https://[64:ff9b::169.254.169.254]/mcp'), /MCP_SSRF_IMDS_BLOCKED|MCP_SSRF_PRIVATE_BLOCKED/);
+
+    await assert.rejects(
+      () => assertSafeMcpUrlWithDns('http://127.0.0.1:8080/mcp'),
+      /MCP_HTTPS_REQUIRED/,
+    );
+
+    // Explicit opt-in option or env var allows local loopback MCP for local dev/tests
+    const optedIn = assertSafeMcpUrl('http://127.0.0.1:8080/mcp', { allowHttpLoopback: true });
+    assert.equal(optedIn.hostname, '127.0.0.1');
+
+    process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP = 'true';
+    const envOptedIn = assertSafeMcpUrl('http://localhost:8080/mcp');
+    assert.equal(envOptedIn.hostname, 'localhost');
+  } finally {
+    if (prev === undefined) delete process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP;
+    else process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP = prev;
+  }
+});
+
+test('H-11: connector OAuth validates vendor endpoints, redirectUri origin, and returned instance_url', async () => {
+  const reg = new ConnectorRegistry(undefined, { dnsLookup: publicDns });
+
+  // Arbitrary attacker tokenEndpoint / authorizationEndpoint rejected
+  assert.throws(
+    () =>
+      reg.startOAuthFlow({
+        orgId: 'acme',
+        userId: 'usr_1',
+        connectorId: 'salesforce',
+        clientId: 'c1',
+        authorizationEndpoint: 'https://login.salesforce.com/services/oauth2/authorize',
+        tokenEndpoint: 'https://attacker.evil.example/steal-secret',
+        redirectUri: 'https://workforce.acme.com/api/v1/orgs/acme/connectors/oauth/callback',
+      }),
+    /OAUTH_ENDPOINT_HOST_DENIED/,
+  );
+
+  // Mismatched redirectUri origin rejected when expectedRedirectOrigin is supplied
+  assert.throws(
+    () =>
+      reg.startOAuthFlow({
+        orgId: 'acme',
+        userId: 'usr_1',
+        connectorId: 'slack',
+        clientId: 'c1',
+        authorizationEndpoint: 'https://slack.com/oauth/v2/authorize',
+        tokenEndpoint: 'https://slack.com/api/oauth.v2.access',
+        redirectUri: 'https://evil.example/api/v1/orgs/acme/connectors/oauth/callback',
+        expectedRedirectOrigin: 'https://workforce.acme.com',
+      }),
+    /OAUTH_REDIRECT_URI_MISMATCH/,
+  );
+
+  // Valid flow succeeds, but malicious instance_url returned by token endpoint is blocked
+  const flow = reg.startOAuthFlow({
+    orgId: 'acme',
+    userId: 'usr_1',
+    connectorId: 'salesforce',
+    clientId: 'c1',
+    authorizationEndpoint: 'https://login.salesforce.com/services/oauth2/authorize',
+    tokenEndpoint: 'https://login.salesforce.com/services/oauth2/token',
+    redirectUri: 'https://workforce.acme.com/api/v1/orgs/acme/connectors/oauth/callback',
+    expectedRedirectOrigin: 'https://workforce.acme.com',
+  });
+  await assert.rejects(
+    () =>
+      reg.completeOAuthCallback({
+        state: flow.state,
+        code: 'code_1',
+        fetchImpl: async () =>
+          jsonResponse({
+            access_token: 'at_1',
+            instance_url: 'http://169.254.169.254',
+          }),
+      }),
+    /MCP_SSRF_IMDS_BLOCKED|MCP_HTTPS_REQUIRED/,
+  );
+});
+
+test('M-9 & M-13: user_oauth_obo never falls back to shared/vault org secrets, and vault rejects wildcard "*"', async () => {
+  const vault = new KmsSecretBroker({ provider: 'local-aes256', masterKey: 'vault-m9-m13-key' });
+
+  // M-13: Wildcard "*" allowTargets rejected
+  assert.throws(() => vault.setSecret('acme', 'BAD_WILDCARD', 'secret', ['*']), /KMS_INVALID_ALLOW_TARGET/);
+  assert.throws(() => vault.setSecret('acme', 'BAD_EMPTY', 'secret', []), /KMS_INVALID_ALLOW_TARGET/);
+
+  // Even imported legacy record with "*" cannot authorize any target
+  vault.setSecret('acme', 'SF_ORG_SECRET', 'org-admin-sf-token', ['mcp:salesforce']);
+  const rec = vault.getSecretRecord('acme', 'SF_ORG_SECRET')!;
+  vault.importSecretRecord({ ...rec, name: 'LEGACY_STAR', allowTargets: ['*'] });
+  assert.throws(
+    () => vault.resolveSecretForTarget('acme', 'LEGACY_STAR', 'mcp:salesforce'),
+    /SECRET_NOT_AUTHORIZED/,
+  );
+
+  // M-9: user_oauth_obo connector ('salesforce') MUST NOT fall back to sharedCredential, vault, or bearerToken
+  const reg = new ConnectorRegistry(undefined, { vault, dnsLookup: publicDns });
+  reg.grantConnectorToBot('bot_1', 'salesforce');
+  reg.storeSharedCredential('salesforce', {
+    accessToken: 'shared-admin-token',
+    instanceUrl: 'https://acme.my.salesforce.com',
+  });
+
+  assert.equal(reg.resolveAccessState('usr_bob', 'bot_1', 'salesforce', undefined, { orgId: 'acme' }), 'not_connected');
+  await assert.rejects(
+    () =>
+      reg.invoke({
+        orgId: 'acme',
+        connectorId: 'salesforce',
+        toolName: 'salesforce.account.query',
+        userId: 'usr_bob',
+        botId: 'bot_1',
+        bearerToken: 'org-brokered-token',
+        fetchImpl: async () => jsonResponse({ records: [] }),
+      }),
+    /CONNECTOR_NOT_CONNECTED/,
+  );
+});
+

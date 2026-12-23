@@ -275,10 +275,21 @@ test('End-to-end bot self-administration: tiered auto-execute vs 1-click approva
       rolePrompt: 'Help authorized users manage Grantbound Workforce.',
       allowedCapabilities: ['workspace_read', WORKFORCE_MANAGE_BUNDLE_ID],
     });
+    // H-9: Coworkers with workforce_manage bundle cannot be shared org-wide; only individual org-admin shares are permitted
+    assert.throws(
+      () =>
+        engine.shareBot({
+          botId: adminBot.id,
+          targetType: 'org',
+          targetId: engine.orgId,
+          grantedByUserId: owner.id,
+        }),
+      /SHARE_ADMIN_BOT_DENIED/,
+    );
     engine.shareBot({
       botId: adminBot.id,
-      targetType: 'org',
-      targetId: engine.orgId,
+      targetType: 'user',
+      targetId: admin2.id,
       grantedByUserId: owner.id,
     });
 
@@ -334,7 +345,7 @@ test('End-to-end bot self-administration: tiered auto-execute vs 1-click approva
     const miaAfter = engine.store.getUserByEmail(engine.orgId, 'mia@acme.test');
     assert.ok(miaAfter?.roles.includes('team_admin'), 'Mia should be promoted to team_admin after approval');
 
-    // 3. Regular member tries to add a user via the same admin bot -> denied immediately, 0 approvals queued!
+    // 3. Regular member tries to add a user via the same admin bot -> cannot invoke admin bot AND denied by admin handlers!
     const t3 = await engine.sendMessage({
       channelId: ch.id,
       actorUserId: member.id,
@@ -342,7 +353,14 @@ test('End-to-end bot self-administration: tiered auto-execute vs 1-click approva
     });
     assert.equal(t3.pendingApprovals.length, 0);
     assert.equal(engine.store.getUserByEmail(engine.orgId, 'unauth@acme.test'), undefined);
-    assert.ok(t3.botReplies.some((m) => m.content.includes('does not have permission')));
+    assert.equal(t3.botReplies.length, 0, 'Member should not be able to invoke unshared admin bot');
+    const memberCheck = engine.kernel.adminHandlers?.canActorPerform({
+      actorUserId: member.id,
+      tier: 'routine',
+      action: 'add_member',
+      params: { email: 'unauth@acme.test' },
+    });
+    assert.equal(memberCheck?.allowed, false);
 
     // 4. Non-owner Admin tries to promote Mia to owner -> denied immediately (OWNER_ROLE_REQUIRED)!
     const t4 = await engine.sendMessage({
@@ -483,9 +501,9 @@ test('runtime permissions prompt and effective turn tools reflect exact bot gran
     assert.ok(prompt.includes('Standard Capabilities NOT Granted:'));
     assert.ok(prompt.includes('computer_shell'));
 
-    // 2. Unattended routine turn: hides admin mutation tools
+    // 2. Unattended routine turn: hides ALL admin tools including workforce_admin_read (H-6)
     const unattended = engine.resolveEffectiveTurnTools(bot, directChannel, 'routine');
-    assert.ok(unattended.effectiveCapIds.includes('workforce_admin_read'));
+    assert.ok(!unattended.effectiveCapIds.includes('workforce_admin_read'));
     assert.ok(!unattended.effectiveCapIds.includes('workforce_admin_routine'));
     assert.ok(!unattended.effectiveCapIds.includes('workforce_admin_high_risk'));
 

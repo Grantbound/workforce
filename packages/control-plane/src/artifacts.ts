@@ -18,6 +18,10 @@ export const ARTIFACT_SANDBOX_CSP =
 export const ARTIFACT_SANDBOX_META_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
 
+/** Downloaded HTML/DOC exports disable inline scripts completely so opening on file:// cannot run JS. */
+export const ARTIFACT_EXPORT_META_CSP =
+  "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+
 export const VALID_ARTIFACT_KINDS = new Set<ArtifactKind>([
   'document',
   'slide_deck',
@@ -64,25 +68,42 @@ function escapeHtml(raw: string): string {
 /**
  * Neutralizes external network references (`<script src=...>`, `<link href=...>`, `<img src=...>`,
  * `<iframe>`, `<object>`, `<embed>`, `<video>`, `<audio>`, `<source>`, `<meta http-equiv="refresh">`,
- * protocol-relative `//` URLs, and unquoted attribute values) inside raw HTML artifacts so they work
- * offline and never auto-fetch or redirect to remote origins.
+ * CSS `url(...)`/`@import`, SVG `<image>`/`<feImage>`/`<use>`, protocol-relative `//` URLs, and
+ * unquoted attribute values) inside raw HTML artifacts. Strips HTML comments first so fake
+ * `<!-- <head> -->` comments cannot hijack CSP meta injection, and when `stripScripts` is true
+ * (used for downloaded exports), strips inline `<script>` tags and `on*` event handlers.
  */
-export function stripExternalMediaFromHtml(html: string): string {
+export function stripExternalMediaFromHtml(
+  html: string,
+  options: { stripScripts?: boolean } = {},
+): string {
   const extUrl = String.raw`(?:https?:)?\/\/`;
   const attrVal = (attr: string) =>
     String.raw`\b${attr}\s*=\s*(?:"(${extUrl}[^"]*)"|'(${extUrl}[^']*)'|(${extUrl}[^\s"'=<>` + '`' + String.raw`]+))`;
-  return html
-    .replace(new RegExp(`<script\\b[^>]*${attrVal('src')}[^>]*>[\\s\\S]*?<\\/script>`, 'gi'), '<!-- external script blocked by Grantbound zero-exfil sandbox -->')
-    .replace(new RegExp(`<script\\b[^>]*${attrVal('src')}[^>]*\\/?>`, 'gi'), '<!-- external script blocked by Grantbound zero-exfil sandbox -->')
-    .replace(new RegExp(`<link\\b[^>]*${attrVal('href')}[^>]*\\/?>`, 'gi'), '<!-- external stylesheet blocked by Grantbound zero-exfil sandbox -->')
-    .replace(/<base\b[^>]*\/?>/gi, '<!-- base tag blocked by Grantbound zero-exfil sandbox -->')
-    .replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*\/?>/gi, '<!-- meta refresh blocked by Grantbound zero-exfil sandbox -->')
-    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '<!-- iframe blocked by Grantbound zero-exfil sandbox -->')
-    .replace(/<iframe\b[^>]*\/?>/gi, '<!-- iframe blocked by Grantbound zero-exfil sandbox -->')
-    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, '<!-- object blocked by Grantbound zero-exfil sandbox -->')
-    .replace(/<embed\b[^>]*\/?>/gi, '<!-- embed blocked by Grantbound zero-exfil sandbox -->')
-    .replace(new RegExp(`<(?:video|audio)\\b[^>]*${attrVal('(?:src|poster)')}[^>]*>[\\s\\S]*?<\\/(?:video|audio)>`, 'gi'), '<!-- external media blocked by Grantbound zero-exfil sandbox -->')
-    .replace(new RegExp(`<(?:video|audio|source)\\b[^>]*${attrVal('(?:src|poster|srcset)')}[^>]*\\/?>`, 'gi'), '<!-- external media blocked by Grantbound zero-exfil sandbox -->')
+
+  // M-1: Strip HTML comments first so `<!-- <head> -->` cannot trick CSP `<head>` injection
+  let out = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    // Strip any author-supplied CSP or refresh meta tags
+    .replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"(?:refresh|content-security-policy)"|'(?:refresh|content-security-policy)'|(?:refresh|content-security-policy))[^>]*\/?>/gi, '')
+    .replace(new RegExp(`<script\\b[^>]*${attrVal('src')}[^>]*>[\\s\\S]*?<\\/script>`, 'gi'), '')
+    .replace(new RegExp(`<script\\b[^>]*${attrVal('src')}[^>]*\\/?>`, 'gi'), '')
+    .replace(new RegExp(`<link\\b[^>]*${attrVal('href')}[^>]*\\/?>`, 'gi'), '')
+    .replace(/<base\b[^>]*\/?>/gi, '')
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<iframe\b[^>]*\/?>/gi, '')
+    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, '')
+    .replace(/<embed\b[^>]*\/?>/gi, '')
+    .replace(new RegExp(`<(?:video|audio)\\b[^>]*${attrVal('(?:src|poster)')}[^>]*>[\\s\\S]*?<\\/(?:video|audio)>`, 'gi'), '')
+    .replace(new RegExp(`<(?:video|audio|source)\\b[^>]*${attrVal('(?:src|poster|srcset)')}[^>]*\\/?>`, 'gi'), '')
+    // SVG external image / feImage / use references
+    .replace(new RegExp(`<(?:image|feImage|use)\\b[^>]*${attrVal('(?:xlink:href|href)')}[^>]*>[\\s\\S]*?<\\/(?:image|feImage|use)>`, 'gi'), '')
+    .replace(new RegExp(`<(?:image|feImage|use)\\b[^>]*${attrVal('(?:xlink:href|href)')}[^>]*\\/?>`, 'gi'), '')
+    // CSS @import and url(...) pointing to external origins
+    .replace(/@import\s+(?:url\(\s*)?(?:"(?:https?:)?\/\/[^"]*"|'(?:https?:)?\/\/[^']*'|(?:https?:)?\/\/[^);\s]+)\s*\)?[^;]*;?/gi, '')
+    .replace(/url\(\s*(?:"(?:https?:)?\/\/[^"]*"|'(?:https?:)?\/\/[^']*'|(?:https?:)?\/\/[^)\s]+)\s*\)/gi, 'url("about:blank")')
+    // External form action exfiltration
+    .replace(new RegExp(`(<form\\b[^>]*?)\\baction\\s*=\\s*(?:"${extUrl}[^"]*"|'${extUrl}[^']*'|${extUrl}[^\\s"'=<>` + '`' + String.raw`]+)`, 'gi'), '$1action="about:blank"')
     .replace(
       new RegExp(`<img\\b[^>]*?${attrVal('(?:src|srcset)')}[^>]*>`, 'gi'),
       (_m, u1, u2, u3) => {
@@ -90,6 +111,16 @@ export function stripExternalMediaFromHtml(html: string): string {
         return `<span style="display:inline-block;padding:6px 10px;border:1px dashed #94a3b8;border-radius:6px;font-size:12px;color:#475569;">External image blocked (${escapeHtml(url)})</span>`;
       },
     );
+
+  if (options.stripScripts) {
+    out = out
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace(/<script\b[^>]*\/?>/gi, '')
+      .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '')
+      .replace(/\b(?:href|src|action|xlink:href)\s*=\s*(?:"\s*(?:javascript|vbscript):[^"]*"|'\s*(?:javascript|vbscript):[^']*'|(?:\s*(?:javascript|vbscript):[^\s"'=<>`]+))/gi, 'href="about:blank"');
+  }
+
+  return out;
 }
 
 function parseCsvRows(csvText: string): string[][] {
@@ -309,11 +340,15 @@ function renderBasicMarkdownToHtml(md: string): string {
  * Renders any WorkforceArtifact into a self-contained, zero-exfil HTML document
  * suitable for `<iframe sandbox="allow-scripts">` preview.
  */
-export function renderArtifactHtml(artifact: WorkforceArtifact): string {
-  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(ARTIFACT_SANDBOX_META_CSP)}">`;
+export function renderArtifactHtml(
+  artifact: WorkforceArtifact,
+  options: { forDownload?: boolean } = {},
+): string {
+  const cspValue = options.forDownload ? ARTIFACT_EXPORT_META_CSP : ARTIFACT_SANDBOX_META_CSP;
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(cspValue)}">`;
 
   if (artifact.kind === 'html_app' || artifact.kind === 'dashboard') {
-    const cleaned = stripExternalMediaFromHtml(artifact.content);
+    const cleaned = stripExternalMediaFromHtml(artifact.content, { stripScripts: options.forDownload });
     if (/<head[\s>]/i.test(cleaned)) {
       return cleaned.replace(/<head([^>]*)>/i, `<head$1>\n${cspMeta}`);
     }
@@ -391,7 +426,7 @@ export function exportArtifact(
     return {
       filename: `${safeBase}.html`,
       contentType: 'text/html; charset=utf-8',
-      body: renderArtifactHtml(artifact),
+      body: renderArtifactHtml(artifact, { forDownload: true }),
     };
   }
 
@@ -445,11 +480,11 @@ ${xmlRows}
   }
 
   if (format === 'doc') {
-    // Word-compatible HTML document export
+    // Word-compatible HTML document export (scripts stripped for safe offline viewing)
     return {
       filename: `${safeBase}.doc`,
       contentType: 'application/msword; charset=utf-8',
-      body: renderArtifactHtml(artifact),
+      body: renderArtifactHtml(artifact, { forDownload: true }),
     };
   }
 

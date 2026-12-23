@@ -19,7 +19,7 @@ import {
   parseScimUserPayload,
   type ScimPatchRequest,
 } from '@grantbound/workforce-identity';
-import { detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
+import { assertSafeOutboundUrl, detectLocalProviders, type ModelProviderKind } from '@grantbound/workforce-model-router';
 import {
   buildClearSessionCookie,
   buildSessionCookie,
@@ -752,73 +752,72 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
       const orgPrefix = `/api/v1/orgs/${engine.orgId}`;
       const orgPrefixRe = orgPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-      // 3. Signed Slack & Microsoft Teams Bridge Webhooks (strictly signature-authenticated, fail-closed)
+      // 3. Signed Slack, Teams, Email, Telegram & WhatsApp Bridge Webhooks (rate-limited + signature-authenticated, fail-closed)
+      const enforceBridgeWebhookRateLimit = (kind: string, bridgeId: string): boolean => {
+        const ip = getClientIp(req);
+        if (!checkWebhookRateLimit(`bridge:${kind}:${bridgeId}:${ip}`, 120)) {
+          sendJson(res, 429, {
+            error: 'rate_limited',
+            detail: 'Too many webhook requests for this bridge. Try again shortly.',
+          });
+          return false;
+        }
+        return true;
+      };
+
       const slackEventsMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/slack/([^/]+)/events$`));
       if (slackEventsMatch && method === 'POST') {
+        const bridgeId = decodeURIComponent(slackEventsMatch[1]!);
+        if (!enforceBridgeWebhookRateLimit('slack_events', bridgeId)) return;
         const rawBody = await readRawBody(req);
-        const result = await engine.bridges.handleSlackEventsWebhook(
-          decodeURIComponent(slackEventsMatch[1]!),
-          rawBody,
-          req.headers,
-        );
+        const result = await engine.bridges.handleSlackEventsWebhook(bridgeId, rawBody, req.headers);
         return sendJson(res, result.status, result.body);
       }
 
       const slackInteractMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/slack/([^/]+)/interactions$`));
       if (slackInteractMatch && method === 'POST') {
+        const bridgeId = decodeURIComponent(slackInteractMatch[1]!);
+        if (!enforceBridgeWebhookRateLimit('slack_interactions', bridgeId)) return;
         const rawBody = await readRawBody(req);
-        const result = await engine.bridges.handleSlackInteractionWebhook(
-          decodeURIComponent(slackInteractMatch[1]!),
-          rawBody,
-          req.headers,
-        );
+        const result = await engine.bridges.handleSlackInteractionWebhook(bridgeId, rawBody, req.headers);
         return sendJson(res, result.status, result.body);
       }
 
       const teamsMsgMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/teams/([^/]+)/messages$`));
       if (teamsMsgMatch && method === 'POST') {
+        const bridgeId = decodeURIComponent(teamsMsgMatch[1]!);
+        if (!enforceBridgeWebhookRateLimit('teams', bridgeId)) return;
         const rawBody = await readRawBody(req);
-        const result = await engine.bridges.handleTeamsActivityWebhook(
-          decodeURIComponent(teamsMsgMatch[1]!),
-          rawBody,
-          req.headers,
-        );
+        const result = await engine.bridges.handleTeamsActivityWebhook(bridgeId, rawBody, req.headers);
         return sendJson(res, result.status, result.body);
       }
 
       const emailInboundMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/email/([^/]+)/inbound$`));
       if (emailInboundMatch && method === 'POST') {
+        const bridgeId = decodeURIComponent(emailInboundMatch[1]!);
+        if (!enforceBridgeWebhookRateLimit('email', bridgeId)) return;
         const rawBody = await readRawBody(req);
-        const result = await engine.bridges.handleEmailInbound(
-          decodeURIComponent(emailInboundMatch[1]!),
-          rawBody,
-          req.headers,
-        );
+        const result = await engine.bridges.handleEmailInbound(bridgeId, rawBody, req.headers);
         return sendJson(res, result.status, result.body);
       }
 
       const telegramWebhookMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/telegram/([^/]+)/webhook$`));
       if (telegramWebhookMatch && method === 'POST') {
+        const bridgeId = decodeURIComponent(telegramWebhookMatch[1]!);
+        if (!enforceBridgeWebhookRateLimit('telegram', bridgeId)) return;
         const rawBody = await readRawBody(req);
-        const result = await engine.bridges.handleTelegramWebhook(
-          decodeURIComponent(telegramWebhookMatch[1]!),
-          rawBody,
-          req.headers,
-        );
+        const result = await engine.bridges.handleTelegramWebhook(bridgeId, rawBody, req.headers);
         return sendJson(res, result.status, result.body);
       }
 
       const whatsappWebhookMatch = pathname.match(new RegExp(`^${orgPrefixRe}/bridges/whatsapp/([^/]+)/webhook$`));
       if (whatsappWebhookMatch && (method === 'GET' || method === 'POST')) {
+        const bridgeId = decodeURIComponent(whatsappWebhookMatch[1]!);
+        if (!enforceBridgeWebhookRateLimit('whatsapp', bridgeId)) return;
         const rawBody = method === 'POST' ? await readRawBody(req) : '';
         const query: Record<string, string | undefined> = {};
         for (const [k, v] of url.searchParams.entries()) query[k] = v;
-        const result = await engine.bridges.handleWhatsAppWebhook(
-          decodeURIComponent(whatsappWebhookMatch[1]!),
-          rawBody,
-          req.headers,
-          query,
-        );
+        const result = await engine.bridges.handleWhatsAppWebhook(bridgeId, rawBody, req.headers, query);
         if (method === 'GET' && result.status === 200 && typeof result.body.challenge === 'string') {
           res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end(result.body.challenge);
@@ -946,15 +945,38 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
 
       const authCtx = resolveSessionFromRequest(req);
       const isStateChanging = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+      const isSamlAcsCallback = new RegExp(`^${orgPrefixRe}/auth/saml/[^/]+/acs$`).test(pathname);
 
-      // CSRF protection for cookie-authenticated state-changing requests
-      if (isStateChanging && authCtx.viaCookie) {
-        const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'].toLowerCase() : undefined;
-        if (secFetchSite === 'cross-site') {
-          return sendJson(res, 403, { error: 'csrf_cross_site_denied', detail: 'Cross-site request blocked.' });
+      // M-6: Hardened CSRF protection for cookie-authenticated state-changing requests
+      if (isStateChanging && authCtx.viaCookie && !isSamlAcsCallback) {
+        const secFetchSite =
+          typeof req.headers['sec-fetch-site'] === 'string'
+            ? req.headers['sec-fetch-site'].trim().toLowerCase()
+            : undefined;
+        // Require strictly same-origin or direct navigation ('none') whenever Sec-Fetch-Site is provided (blocks cross-site AND same-site subdomain attacks)
+        if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+          return sendJson(res, 403, { error: 'csrf_cross_site_denied', detail: 'Cross-site or same-site request blocked.' });
         }
         if (originHeader && !isOriginAllowed(originHeader, req, isHttpsReq)) {
           return sendJson(res, 403, { error: 'csrf_origin_denied', detail: 'Cross-origin request blocked.' });
+        }
+        // Block CORS-safelisted simple-request form/text Content-Types and require application/json when sending a body
+        const rawCt = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim().toLowerCase() : '';
+        const ctMediaType = rawCt.split(';')[0]?.trim() ?? '';
+        const contentLenHeader = req.headers['content-length'];
+        const hasBody =
+          (typeof contentLenHeader === 'string' && Number(contentLenHeader) > 0) ||
+          typeof req.headers['transfer-encoding'] === 'string';
+        if (
+          ctMediaType === 'application/x-www-form-urlencoded' ||
+          ctMediaType === 'text/plain' ||
+          ctMediaType === 'multipart/form-data' ||
+          (hasBody && ctMediaType !== 'application/json')
+        ) {
+          return sendJson(res, 415, {
+            error: 'csrf_content_type_denied',
+            detail: 'Cookie-authenticated mutations require Content-Type: application/json.',
+          });
         }
       }
 
@@ -996,7 +1018,20 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
       }
 
-      // OIDC Authorization Code + PKCE SSO Login Start
+      // OIDC Authorization Code + PKCE SSO Login Start (H-12: binds state to short-lived HttpOnly SameSite=Lax browser cookie)
+      const OIDC_STATE_COOKIE_NAME = 'gb_oidc_state';
+      const buildOidcStateCookie = (stateVal: string, maxAgeSec: number): string => {
+        const parts = [
+          `${OIDC_STATE_COOKIE_NAME}=${encodeURIComponent(stateVal)}`,
+          'Path=/',
+          'HttpOnly',
+          'SameSite=Lax',
+          `Max-Age=${maxAgeSec}`,
+        ];
+        if (isHttpsReq) parts.push('Secure');
+        return parts.join('; ');
+      };
+
       const oidcStartMatch = pathname.match(new RegExp(`^${orgPrefixRe}/auth/oidc/([^/]+)/start$`));
       if (oidcStartMatch && method === 'GET') {
         const providerId = decodeURIComponent(oidcStartMatch[1]!);
@@ -1008,12 +1043,15 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           codeVerifier: started.codeVerifier,
           nonce: started.nonce,
         });
-        res.writeHead(302, { Location: started.authorizationUrl });
+        res.writeHead(302, {
+          Location: started.authorizationUrl,
+          'Set-Cookie': buildOidcStateCookie(started.state, 600),
+        });
         res.end();
         return;
       }
 
-      // OIDC Authorization Code + PKCE SSO Callback (JWKS RS256/ES256 verified)
+      // OIDC Authorization Code + PKCE SSO Callback (JWKS RS256/ES256 verified + cookie-bound state anti-login-CSRF)
       const oidcCbMatch = pathname.match(new RegExp(`^${orgPrefixRe}/auth/oidc/([^/]+)/callback$`));
       if (oidcCbMatch && method === 'GET') {
         const providerId = decodeURIComponent(oidcCbMatch[1]!);
@@ -1021,6 +1059,14 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         const state = url.searchParams.get('state') ?? '';
         if (!code || !state) {
           return sendJson(res, 400, { error: 'oidc_invalid_callback', detail: 'Missing code or state parameter.' });
+        }
+        const cookies = parseCookies(req.headers.cookie);
+        const cookieState = cookies[OIDC_STATE_COOKIE_NAME] ?? '';
+        if (!cookieState || !safeEqualUtf8(cookieState, state)) {
+          return sendJson(res, 400, {
+            error: 'oidc_state_cookie_mismatch',
+            detail: 'OIDC login state cookie is missing or does not match the callback state.',
+          });
         }
         const pending = consumeOidcState(state, providerId);
         if (!pending) {
@@ -1058,7 +1104,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         });
         res.writeHead(302, {
           Location: '/',
-          'Set-Cookie': setCookie,
+          'Set-Cookie': [setCookie, buildOidcStateCookie('', 0)],
         });
         res.end();
         return;
@@ -1301,6 +1347,9 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           return sendJson(res, 200, detected);
         }
         if (pathname === `${orgPrefix}/models/test` && method === 'POST') {
+          if (!checkWebhookRateLimit(`bootstrap_model_test:${getClientIp(req)}`, 20)) {
+            return sendJson(res, 429, { error: 'rate_limited', detail: 'Too many bootstrap model probes. Try again shortly.' });
+          }
           const body = await readJson(req);
           if (!verifyBootstrapSetupToken(body)) {
             return sendJson(res, 403, {
@@ -1308,12 +1357,27 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
               detail: 'Valid X-Grantbound-Setup-Token or X-Setup-Token header is required during initial setup.',
             });
           }
+          const provider = String(body.provider ?? 'openai-compat') as ModelProviderKind;
+          const baseUrl = body.baseUrl ? String(body.baseUrl).trim() : undefined;
+          // H-1: Never permit arbitrary SSRF or private VPC probing during unauthenticated bootstrap
+          if (baseUrl) {
+            const isLocalBootstrapProvider =
+              provider === 'ollama' ||
+              provider === 'vllm' ||
+              provider === 'mlx' ||
+              provider === 'openai-compat';
+            await assertSafeOutboundUrl(baseUrl, {
+              allowHttpLoopback: isLocalBootstrapProvider,
+              allowPrivateVpc: false,
+            });
+          }
           const result = await engine.testModelEndpoint({
-            provider: String(body.provider ?? 'openai-compat') as ModelProviderKind,
+            provider,
             model: String(body.model ?? ''),
-            baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
+            baseUrl,
             apiKey: body.apiKey ? String(body.apiKey) : undefined,
             sovereignVpcOnly: body.sovereignVpcOnly !== undefined ? Boolean(body.sovereignVpcOnly) : undefined,
+            allowAmbientCredentials: false,
           });
           return sendJson(res, 200, result);
         }
@@ -2525,7 +2589,8 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
               ? body.threadRouting
               : undefined,
         });
-        return sendJson(res, 200, { routine: updated });
+        const { webhookSecret: _redactedSecret, ...safeUpdated } = updated;
+        return sendJson(res, 200, { routine: safeUpdated });
       }
       if (routineSingleMatch && method === 'DELETE') {
         const rid = decodeURIComponent(routineSingleMatch[1]!);
@@ -2624,9 +2689,21 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         }
         const connectorId = decodeURIComponent(oauthStartMatch[1]!);
         const body = await readJson(req);
-        const redirectUri = body.redirectUri
-          ? String(body.redirectUri)
-          : `${publicOrigin}${orgPrefix}/connectors/oauth/callback`;
+        const expectedCallbackUrl = `${publicOrigin}${orgPrefix}/connectors/oauth/callback`;
+        const redirectUri = body.redirectUri ? String(body.redirectUri).trim() : expectedCallbackUrl;
+        // H-11: Enforce redirectUri stays strictly on Workforce's own OAuth callback path
+        let parsedRedirect: URL;
+        try {
+          parsedRedirect = new URL(redirectUri);
+        } catch {
+          return sendJson(res, 400, { error: 'oauth_invalid_redirect_uri', detail: 'Invalid redirectUri URL.' });
+        }
+        if (parsedRedirect.pathname !== `${orgPrefix}/connectors/oauth/callback`) {
+          return sendJson(res, 400, {
+            error: 'oauth_invalid_redirect_uri',
+            detail: `redirectUri path must match ${orgPrefix}/connectors/oauth/callback.`,
+          });
+        }
         const started = engine.startConnectorOAuth({
           userId: sessionUser.id,
           connectorId,
@@ -2635,6 +2712,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
           authorizationEndpoint: String(body.authorizationEndpoint ?? ''),
           tokenEndpoint: String(body.tokenEndpoint ?? ''),
           scope: body.scope ? String(body.scope) : undefined,
+          expectedRedirectOrigin: publicOrigin,
         });
         return sendJson(res, 200, started);
       }
@@ -4138,7 +4216,7 @@ export function createWorkforceServer(options: WorkforceServerOptions): Server {
         return sendJson(res, 200, result, req);
       }
 
-      const loginSingleMatch = pathname.match(new RegExp(`^${orgPrefix}/browser-logins/([^/]+)$`));
+      const loginSingleMatch = pathname.match(new RegExp(`^${orgPrefixRe}/browser-logins/([^/]+)$`));
       if (loginSingleMatch && method === 'DELETE') {
         const removed = engine.deleteBrowserLogin(decodeURIComponent(loginSingleMatch[1]!), sessionUser.id);
         return sendJson(res, 200, { removed }, req);

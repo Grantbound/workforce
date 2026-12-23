@@ -1,4 +1,4 @@
-import { assertSafeOutboundUrl } from '@grantbound/workforce-model-router';
+import { assertSafeOutboundUrl, ssrfSafeFetch } from '@grantbound/workforce-model-router';
 import type { AuditEvent } from './types.js';
 
 /**
@@ -271,11 +271,6 @@ export class SiemPushForwarder {
   }
 
   private async postBatch(batch: AuditEvent[]): Promise<void> {
-    await assertSafeOutboundUrl(this.config.url, {
-      allowHttpLoopback: true,
-      allowPrivateVpc: true,
-      allowHttpPrivateVpc: true,
-    });
     const isCef = this.config.format === 'cef';
     const body = isCef ? exportAuditCef(batch) : exportAuditOcsfNdjson(batch);
     const headers: Record<string, string> = {
@@ -286,14 +281,26 @@ export class SiemPushForwarder {
         ? this.config.token
         : `Bearer ${this.config.token}`;
     }
-    const fetcher = this.config.fetchImpl ?? fetch;
-    const res = await fetcher(this.config.url, {
+    const init: RequestInit = {
       method: 'POST',
       headers,
       body,
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
-    });
+    };
+    const ssrfOpts = {
+      allowHttpLoopback: true,
+      allowPrivateVpc: true,
+      allowHttpPrivateVpc: true,
+      maxRedirects: 0,
+    };
+    let res: Response;
+    if (this.config.fetchImpl) {
+      await assertSafeOutboundUrl(this.config.url, ssrfOpts);
+      res = await this.config.fetchImpl(this.config.url, init);
+    } else {
+      res = await ssrfSafeFetch(this.config.url, init, ssrfOpts);
+    }
     if (!res.ok) {
       throw new Error(`SIEM_HTTP_${res.status}`);
     }

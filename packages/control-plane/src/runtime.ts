@@ -1,10 +1,11 @@
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   applyApprovedToolResultToCheckpoint,
   routerMessagesToChatMessages,
   runWorkforceBotTurn,
+  wrapUntrustedData,
   type ChatMessage,
 } from '@grantbound/workforce-bot-runtime';
 import { ComputerSupervisor, type SandboxDriverKind } from '@grantbound/workforce-computer-supervisor';
@@ -20,6 +21,7 @@ import {
   isLoopbackUrl,
   ModelRouter,
   redactText,
+  StreamingDlpRedactor,
   type BudgetPolicy,
   type DataSensitivity,
   type EndpointTestResult,
@@ -179,17 +181,15 @@ function formatAttachmentsForPrompt(attachments?: readonly MessageAttachment[]):
     const pathAttr = att.sandboxPath ? ` sandbox_path="${att.sandboxPath}"` : '';
     if (att.kind === 'text' && att.textPreview !== undefined) {
       const truncNote = att.truncated ? ' truncated="true"' : '';
-      blocks.push(
-        `<attached_file name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}"${pathAttr}${truncNote}>\n${att.textPreview}\n</attached_file>`,
-      );
+      const rawBlock = `<attached_file name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}"${pathAttr}${truncNote}>\n${att.textPreview}\n</attached_file>`;
+      blocks.push(wrapUntrustedData(rawBlock, `attachment:${att.name}`));
     } else if (att.kind === 'image') {
       blocks.push(
         `<attached_image name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}"${pathAttr} />`,
       );
     } else {
-      blocks.push(
-        `<attached_file name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}" kind="binary"${pathAttr}>Binary file staged in your sandbox${att.sandboxPath ? ` at ${att.sandboxPath}` : ''}.</attached_file>`,
-      );
+      const rawBlock = `<attached_file name="${att.name}" mime="${att.mimeType}" size="${att.sizeBytes}" kind="binary"${pathAttr}>Binary file staged in your sandbox${att.sandboxPath ? ` at ${att.sandboxPath}` : ''}.</attached_file>`;
+      blocks.push(wrapUntrustedData(rawBlock, `attachment:${att.name}`));
     }
   }
   return blocks.join('\n\n');
@@ -344,6 +344,7 @@ export class WorkforceEngine {
   private readonly siemForwarder?: SiemPushForwarder;
   private s3ArchiveTimer?: ReturnType<typeof setInterval>;
   private cachedVaultDlpSecrets?: Array<{ name: string; value: string }>;
+  private readonly remoteKmsDlpCache = new Map<string, string>();
 
   listActiveRuns(): ActiveRunState[] {
     return [...this.activeRuns.values()];
@@ -467,6 +468,15 @@ export class WorkforceEngine {
       onReverted: (checkpointId, revertedAt) => this.store.markCheckpointReverted(checkpointId, revertedAt),
     });
 
+    // H-14 / H-15: Fail closed if a remote sandbox supervisor URL is configured rather than silently running sandboxes inside the Control Plane pod!
+    const remoteSupervisorUrl = process.env.GRANTBOUND_SANDBOX_SUPERVISOR_URL?.trim();
+    if (remoteSupervisorUrl) {
+      throw new Error(
+        `SANDBOX_SUPERVISOR_REMOTE_UNIMPLEMENTED: GRANTBOUND_SANDBOX_SUPERVISOR_URL ("${remoteSupervisorUrl}") is configured, ` +
+          `but remote ComputerSupervisor RPC transport is not yet implemented. Refusing to silently fall back to in-process sandbox execution inside the Control Plane pod.`,
+      );
+    }
+
     const configuredDriver =
       options.sandboxDriver ??
       (process.env.GRANTBOUND_SANDBOX_RUNTIME_CLASS as SandboxDriverKind | undefined) ??
@@ -494,8 +504,8 @@ export class WorkforceEngine {
     this.pushService =
       options.pushService ??
       new WebPushService({
-        loadVapid: () => this.store.getKvState<VapidKeyPair>(this.orgId, 'vapid_keypair'),
-        saveVapid: (kp) => this.store.saveKvState(this.orgId, 'vapid_keypair', kp),
+        loadVapid: () => this.loadVapidKeysFromVault(),
+        saveVapid: (kp) => this.saveVapidKeysToVault(kp),
       });
     this.identity = new EnterpriseIdentityManager({
       masterKey,
@@ -509,6 +519,24 @@ export class WorkforceEngine {
         }
         if (ctx.actorIsAdmin === true) return { allowed: true };
         return { allowed: false, reason: 'IDP_ADMIN_ONLY' };
+      },
+    });
+    // H-13: Persist consumed SAML 2.0 assertion IDs across restarts via WorkforceStore kv_state
+    this.identity.setSamlReplayStore({
+      has: (assertionId: string, nowMs: number) => {
+        const map = this.store.getKvState<Record<string, number>>(this.orgId, 'saml_replayed_assertions') ?? {};
+        const exp = map[assertionId];
+        return typeof exp === 'number' && exp > nowMs;
+      },
+      markConsumed: (assertionId: string, expiresAtMs: number) => {
+        const now = Date.now();
+        const existing = this.store.getKvState<Record<string, number>>(this.orgId, 'saml_replayed_assertions') ?? {};
+        const pruned: Record<string, number> = {};
+        for (const [id, exp] of Object.entries(existing)) {
+          if (typeof exp === 'number' && exp > now) pruned[id] = exp;
+        }
+        pruned[assertionId] = expiresAtMs;
+        this.store.saveKvState(this.orgId, 'saml_replayed_assertions', pruned);
       },
     });
 
@@ -761,20 +789,36 @@ export class WorkforceEngine {
           return { channelId: channel.id, name: channel.name, kind: channel.kind };
         },
         createRoutine: (input) => {
+          // H-9: Require authenticated active writer actor and verify bot & channel access
+          const actor = input.actorUserId ? this.store.getUser(input.actorUserId, this.orgId) : undefined;
+          if (!actor || !actor.active) {
+            throw new Error('USER_UNAUTHORIZED: Authenticated active user is required to create a routine.');
+          }
+          if (!this.kernel.canWriteWorkspace(actor)) {
+            throw new Error('READ_ONLY_ROLE_DENIED: Read-only roles cannot create routines.');
+          }
+          const isAdmin = this.kernel.isOrgAdmin(actor);
           const targetBot =
             (input.botId ? this.store.getBot(input.botId, this.orgId) : undefined) ??
-            this.store.listBots(this.orgId).find((b) => b.slug !== 'setup-architect') ??
-            this.store.listBots(this.orgId)[0];
+            this.store.listBots(this.orgId).find((b) => b.slug !== 'setup-architect' && (isAdmin || this.store.canUserAccessBot(actor, b))) ??
+            this.store.listBots(this.orgId).find((b) => isAdmin || this.store.canUserAccessBot(actor, b));
           if (!targetBot) throw new Error('NO_BOT_FOR_ROUTINE: Provision a coworker before creating a routine.');
+          if (!isAdmin && !this.store.canUserAccessBot(actor, targetBot)) {
+            throw new Error(`BOT_ACCESS_DENIED: User "${actor.id}" cannot schedule routines for coworker "${targetBot.id}".`);
+          }
           const targetChannel =
             (input.channelId ? this.store.getChannel(input.channelId, this.orgId) : undefined) ??
-            this.store.listChannelsForUser(this.orgId, targetBot.ownerUserId)[0];
+            this.store.listChannelsForUser(this.orgId, actor.id)[0];
           if (!targetChannel) throw new Error('NO_CHANNEL_FOR_ROUTINE');
+          const chAccess = this.evaluateChannelAccess(actor, targetChannel);
+          if (!isAdmin && !chAccess.canReply) {
+            throw new Error(`CHANNEL_ACCESS_DENIED: User "${actor.id}" cannot schedule routines in channel "${targetChannel.id}".`);
+          }
           const r = this.routines.registerRoutine({
             name: input.name,
             botId: targetBot.id,
             channelId: targetChannel.id,
-            ownerUserId: targetBot.ownerUserId,
+            ownerUserId: actor.id,
             triggerKind: input.cronExpression ? 'cron' : 'interval',
             intervalMs: input.cronExpression
               ? undefined
@@ -806,6 +850,10 @@ export class WorkforceEngine {
             throw new Error('ADMIN_REQUIRED: Only workspace admins may add users.');
           }
           const role = input.role && VALID_WORKFORCE_ROLES.has(input.role as WorkforceRole) ? input.role : 'member';
+          // H-9: Only a Workspace Owner may create another Owner (prevents Admin-to-Owner escalation)
+          if (role === 'owner' && !this.kernel.isOwner(actor)) {
+            throw new Error('OWNER_ROLE_REQUIRED: Only a Workspace Owner may add another Owner.');
+          }
           const roles =
             role === 'admin'
               ? ['admin', 'member']
@@ -824,7 +872,7 @@ export class WorkforceEngine {
       adminHandlers: createWorkforceAdminHandlers(this),
     });
     this.store.setBotAccessEvaluator((p) => this.kernel.authorizeBotAccessSync(p));
-    this.modelRouter = options.modelRouter ?? new ModelRouter();
+    this.modelRouter = options.modelRouter ?? new ModelRouter([], undefined, { allowSimulated: this.allowSimulated });
     this.killSwitch = new KillSwitchController();
     this.realtime = options.realtime ?? new InProcessRealtimeBus();
     this.routines = new RoutineScheduler(this);
@@ -860,9 +908,100 @@ export class WorkforceEngine {
     }
   }
 
+  private deriveVapidEncryptionKey(): Buffer {
+    return createHash('sha256').update(`${this.masterKey}:grantbound:vapid:v1`).digest();
+  }
+
+  private saveVapidKeysToVault(kp: VapidKeyPair): void {
+    const secretName = 'VAPID_PRIVATE_KEY_PEM';
+    if (this.kmsProvider === 'local-aes256') {
+      this.vault.setSecret(this.orgId, secretName, kp.privateKeyPem, ['push:vapid']);
+      const rec = this.vault.getSecretRecord(this.orgId, secretName);
+      if (rec) this.store.saveVaultSecret(rec);
+      this.cachedVaultDlpSecrets = undefined;
+      this.store.saveKvState(this.orgId, 'vapid_keypair', {
+        publicKey: kp.publicKey,
+        subject: kp.subject,
+        vaultSecretName: secretName,
+      });
+      return;
+    }
+    // Remote KMS provider: encrypt privateKeyPem at rest with AES-256-GCM envelope for sync load, and mirror asynchronously to KMS vault
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.deriveVapidEncryptionKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(kp.privateKeyPem, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    this.store.saveKvState(this.orgId, 'vapid_keypair', {
+      publicKey: kp.publicKey,
+      subject: kp.subject,
+      encryptedPrivateKeyPem: {
+        iv: iv.toString('base64'),
+        tag: tag.toString('base64'),
+        ciphertext: encrypted.toString('base64'),
+      },
+    });
+    void this.setVaultSecretAsync({
+      name: secretName,
+      plaintext: kp.privateKeyPem,
+      allowTargets: ['push:vapid'],
+    }).catch(() => {});
+  }
+
+  private loadVapidKeysFromVault(): VapidKeyPair | undefined {
+    const raw = this.store.getKvState<{
+      publicKey?: string;
+      subject?: string;
+      privateKeyPem?: string;
+      vaultSecretName?: string;
+      encryptedPrivateKeyPem?: { iv: string; tag: string; ciphertext: string };
+    }>(this.orgId, 'vapid_keypair');
+    if (!raw || !raw.publicKey || !raw.subject) return undefined;
+
+    if (raw.vaultSecretName) {
+      try {
+        const pem = this.vault.resolveSecretForTarget(this.orgId, raw.vaultSecretName, 'push:vapid');
+        return { publicKey: raw.publicKey, subject: raw.subject, privateKeyPem: pem };
+      } catch {
+        return undefined;
+      }
+    }
+
+    if (raw.encryptedPrivateKeyPem) {
+      try {
+        const decipher = createDecipheriv(
+          'aes-256-gcm',
+          this.deriveVapidEncryptionKey(),
+          Buffer.from(raw.encryptedPrivateKeyPem.iv, 'base64'),
+        );
+        decipher.setAuthTag(Buffer.from(raw.encryptedPrivateKeyPem.tag, 'base64'));
+        const decrypted = Buffer.concat([
+          decipher.update(Buffer.from(raw.encryptedPrivateKeyPem.ciphertext, 'base64')),
+          decipher.final(),
+        ]).toString('utf8');
+        return { publicKey: raw.publicKey, subject: raw.subject, privateKeyPem: decrypted };
+      } catch {
+        return undefined;
+      }
+    }
+
+    // Legacy plaintext migration: immediately re-encrypt into KmsSecretBroker and scrub plaintext from ws_kv_state
+    if (typeof raw.privateKeyPem === 'string' && raw.privateKeyPem.length > 0) {
+      const migrated: VapidKeyPair = {
+        publicKey: raw.publicKey,
+        subject: raw.subject,
+        privateKeyPem: raw.privateKeyPem,
+      };
+      this.saveVapidKeysToVault(migrated);
+      return migrated;
+    }
+
+    return undefined;
+  }
+
   getVaultDlpSecrets(): Array<{ name: string; value: string }> {
     if (this.cachedVaultDlpSecrets) return this.cachedVaultDlpSecrets;
     const out: Array<{ name: string; value: string }> = [];
+    const seen = new Set<string>();
     for (const meta of this.vault.listMetadata(this.orgId)) {
       if (meta.provider !== 'local-aes256') continue;
       for (const target of meta.allowTargets) {
@@ -870,11 +1009,19 @@ export class WorkforceEngine {
           const val = this.vault.resolveSecretForTarget(this.orgId, meta.name, target);
           if (val && val.length >= 6) {
             out.push({ name: meta.name, value: val });
+            seen.add(meta.name);
           }
           break;
         } catch {
           // ignore target mismatch
         }
+      }
+    }
+    // M-3: Also include cached remote KMS secrets so DLP exact-value redaction covers AWS/GCP/Vault KMS secrets
+    for (const [name, value] of this.remoteKmsDlpCache.entries()) {
+      if (!seen.has(name) && value && value.length >= 6) {
+        out.push({ name, value });
+        seen.add(name);
       }
     }
     this.cachedVaultDlpSecrets = out;
@@ -891,6 +1038,10 @@ export class WorkforceEngine {
           persisted.secretName,
           `model:${persisted.id}`,
         );
+        if (apiKey && apiKey.length >= 6) {
+          this.remoteKmsDlpCache.set(persisted.secretName, apiKey);
+          this.cachedVaultDlpSecrets = undefined;
+        }
         this.modelRouter.registerEndpoint(
           {
             id: persisted.id,
@@ -1522,16 +1673,20 @@ export class WorkforceEngine {
     baseUrl?: string;
     apiKey?: string;
     sovereignVpcOnly?: boolean;
+    allowAmbientCredentials?: boolean;
   }): Promise<EndpointTestResult> {
-    return this.modelRouter.testEndpoint({
-      id: 'test-probe',
-      label: 'Connection Test',
-      provider: input.provider,
-      model: input.model.trim(),
-      baseUrl: input.baseUrl?.trim() || undefined,
-      apiKey: input.apiKey?.trim() || undefined,
-      sovereignVpcOnly: Boolean(input.sovereignVpcOnly),
-    });
+    return this.modelRouter.testEndpoint(
+      {
+        id: 'test-probe',
+        label: 'Connection Test',
+        provider: input.provider,
+        model: input.model.trim(),
+        baseUrl: input.baseUrl?.trim() || undefined,
+        apiKey: input.apiKey?.trim() || undefined,
+        sovereignVpcOnly: Boolean(input.sovereignVpcOnly),
+      },
+      { allowAmbientCredentials: input.allowAmbientCredentials },
+    );
   }
 
   /**
@@ -1660,7 +1815,7 @@ export class WorkforceEngine {
   deletePushSubscription(endpoint: string, userId?: string): boolean {
     const ok = this.store.deletePushSubscription(endpoint, this.orgId, userId);
     if (ok && this.pgStore) {
-      void this.pgStore.deletePushSubscription(endpoint).catch(() => {});
+      void this.pgStore.deletePushSubscription(endpoint, this.orgId, userId).catch(() => {});
     }
     return ok;
   }
@@ -1684,7 +1839,7 @@ export class WorkforceEngine {
       if (res.ok) {
         delivered += 1;
       } else if (res.expired) {
-        this.deletePushSubscription(sub.endpoint);
+        this.deletePushSubscription(sub.endpoint, sub.userId);
       }
     }
     return delivered;
@@ -1699,6 +1854,10 @@ export class WorkforceEngine {
       this.vault.setSecret(this.orgId, input.name, input.plaintext, input.allowTargets);
     } else {
       await this.vault.setSecretAsync(this.orgId, input.name, input.plaintext, input.allowTargets);
+      // M-3: Keep in-memory DLP exact-value cache for remote KMS secrets
+      if (input.plaintext && input.plaintext.length >= 6) {
+        this.remoteKmsDlpCache.set(input.name, input.plaintext);
+      }
     }
     const rec = this.vault.getSecretRecord(this.orgId, input.name);
     if (rec) {
@@ -1715,6 +1874,8 @@ export class WorkforceEngine {
     authorizationEndpoint: string;
     tokenEndpoint: string;
     scope?: string;
+    expectedRedirectOrigin?: string;
+    allowedOAuthHosts?: string[];
   }): { authorizeUrl: string; state: string } {
     const res = this.connectors.startOAuthFlow({
       orgId: this.orgId,
@@ -1725,6 +1886,8 @@ export class WorkforceEngine {
       authorizationEndpoint: params.authorizationEndpoint,
       tokenEndpoint: params.tokenEndpoint,
       scope: params.scope,
+      expectedRedirectOrigin: params.expectedRedirectOrigin,
+      allowedOAuthHosts: params.allowedOAuthHosts,
     });
     return { authorizeUrl: res.authorizeUrl, state: res.state };
   }
@@ -2183,19 +2346,22 @@ export class WorkforceEngine {
       throw new Error('SHARE_DENIED: Only the bot owner or an admin can share this bot.');
     }
 
-    const hasSetupCapabilities = bot.allowedCapabilities.some((cap) =>
-      (SETUP_CAPABILITY_IDS as readonly string[]).includes(cap),
+    const hasPrivilegedAdminCapabilities = bot.allowedCapabilities.some(
+      (cap) =>
+        (SETUP_CAPABILITY_IDS as readonly string[]).includes(cap) ||
+        cap === WORKFORCE_MANAGE_BUNDLE_ID ||
+        (WORKFORCE_ADMIN_CAPABILITY_IDS as readonly string[]).includes(cap),
     );
-    if (hasSetupCapabilities) {
+    if (hasPrivilegedAdminCapabilities) {
       if (input.targetType !== 'user') {
         throw new Error(
-          'SHARE_ADMIN_BOT_DENIED: Coworkers with workspace setup capabilities cannot be shared org-wide or with groups.',
+          'SHARE_ADMIN_BOT_DENIED: Coworkers with workspace setup or admin capabilities cannot be shared org-wide or with groups.',
         );
       }
       const targetUser = this.store.getUser(input.targetId, this.orgId);
       if (!targetUser || !this.kernel.isOrgAdmin(targetUser)) {
         throw new Error(
-          'SHARE_ADMIN_BOT_DENIED: Coworkers with workspace setup capabilities may only be shared with org admins.',
+          'SHARE_ADMIN_BOT_DENIED: Coworkers with workspace setup or admin capabilities may only be shared with org admins.',
         );
       }
     }
@@ -2613,6 +2779,7 @@ export class WorkforceEngine {
     handoffDepth?: number;
     originBotId?: string;
     readOnlyMode?: boolean;
+    attenuatedCapabilities?: string[];
   }): Promise<SendMessageResult> {
     const channel = this.store.getChannel(input.channelId, this.orgId);
     if (!channel) throw new Error(`CHANNEL_NOT_FOUND: ${input.channelId}`);
@@ -2650,6 +2817,11 @@ export class WorkforceEngine {
     const safeContent = typeof input.content === 'string' ? input.content : '';
     if (!safeContent.trim() && attachments.length === 0) {
       throw new Error('MESSAGE_EMPTY: Message content or at least one attachment is required.');
+    }
+
+    // H-7: Uploaded file/image attachments may carry indirect prompt injections — arm Priority-50 external-input guardrail!
+    if (attachments.length > 0) {
+      this.armChannelGuardrail(channel.id, `attachment://${attachments[0]!.name}`);
     }
 
     const initiatorKind = input.initiatorKind ?? 'person';
@@ -2738,6 +2910,7 @@ export class WorkforceEngine {
         budgetPolicy: input.budgetPolicy,
         handoffDepth: input.handoffDepth ?? 0,
         readOnlyMode: input.readOnlyMode,
+        attenuatedCapabilities: input.attenuatedCapabilities,
       });
       if (runResult.reply) botReplies.push(runResult.reply);
       if (runResult.pendingApprovals.length > 0) {
@@ -2749,12 +2922,15 @@ export class WorkforceEngine {
     return { userMessage, botReplies, pendingApprovals, guardrailArmed };
   }
 
-  private isExternalReadConnectorTool(connectorId: string, toolName: string): boolean {
-    if (connectorId.startsWith('mcp:')) return true;
+  /**
+   * H-4: Strictly checks whether a connector tool (built-in OR custom `mcp:*`) is positively
+   * declared read-only (`effect === 'read'`). Fails closed for write or undeclared/unknown tools
+   * so custom MCP write tools can NEVER bypass `notify_only` routine mode.
+   */
+  private isReadOnlyConnectorTool(connectorId: string, toolName: string): boolean {
     const conn = this.connectors.listConnectors().find((c) => c.id === connectorId);
     const tool = conn?.tools.find((t) => t.name === toolName);
-    if (tool?.effect === 'read') return true;
-    return /\.(?:read|search|list|query|fetch|get)\b/i.test(toolName);
+    return tool?.effect === 'read';
   }
 
   private isMutatingCapability(capId: string, sideEffects?: readonly unknown[]): boolean {
@@ -2766,13 +2942,14 @@ export class WorkforceEngine {
 
   /**
    * Computes the exact tool set and capability IDs available to a coworker for a given turn,
-   * intersecting bot capabilities with any channel capability ceiling and interactive-only rules.
+   * intersecting bot capabilities with any channel capability ceiling, handoff attenuation, and interactive-only rules.
    */
   resolveEffectiveTurnTools(
     bot: BotProfile,
     channel: Channel,
     initiatorKind: InitiatorKind,
     readOnlyMode = false,
+    attenuatedCapabilities?: string[],
   ): { effectiveCapIds: string[]; tools: RouterToolSpec[] } {
     const rawCeiling = channel.permissions?.allowedCapabilities;
     let ceilingSet: Set<string> | null = null;
@@ -2787,14 +2964,30 @@ export class WorkforceEngine {
       }
     }
 
+    // H-8: When invoked via a bot-to-bot handoff, strictly intersect with attenuatedCapabilities (source ∩ target)
+    let attenuatedSet: Set<string> | null = null;
+    if (Array.isArray(attenuatedCapabilities)) {
+      attenuatedSet = new Set<string>();
+      for (const capId of attenuatedCapabilities) {
+        if (capId === WORKFORCE_MANAGE_BUNDLE_ID) {
+          for (const adminCap of WORKFORCE_ADMIN_CAPABILITY_IDS) attenuatedSet.add(adminCap);
+        } else {
+          attenuatedSet.add(capId);
+        }
+      }
+    }
+
     const effectiveCapIds: string[] = [];
     const tools: RouterToolSpec[] = [];
     for (const capId of this.kernel.expandBotCapabilityIds(bot)) {
-      // Hide Grantbound admin mutation tools outside interactive human turns (also hard-denied at Priority 80)
+      // H-6: Hide ALL Grantbound admin capabilities (including read!) outside interactive human turns (also hard-denied at Priority 80)
       if (
         initiatorKind !== 'person' &&
-        (capId === 'workforce_admin_routine' || capId === 'workforce_admin_high_risk')
+        (capId === 'workforce_admin_read' || capId === 'workforce_admin_routine' || capId === 'workforce_admin_high_risk')
       ) {
+        continue;
+      }
+      if (attenuatedSet && !attenuatedSet.has(capId)) {
         continue;
       }
       const res = this.kernel.gb.getResource(capId);
@@ -2854,7 +3047,7 @@ export class WorkforceEngine {
     const adminModeLine = hasWorkforceManage
       ? initiatorKind === 'person'
         ? 'Grantbound Admin Mode (`workforce_manage`): ENABLED. You may inspect and manage Grantbound Workforce (users, roles, teams, coworkers, channels, routines, apps, and bridges) using `workforce_admin_read`, `workforce_admin_routine`, and `workforce_admin_high_risk`, strictly bounded by the messaging user\'s workspace role. High-risk changes (role edits, user deactivation, session revocation, security policy edits, or deletions) automatically pause for 1-click human approval.'
-        : 'Grantbound Admin Mode (`workforce_manage`): READ-ONLY in this unattended turn (routine/handoff). Admin write/delete actions are blocked outside direct human chat.'
+        : 'Grantbound Admin Mode (`workforce_manage`): DISABLED in this unattended turn (routine/handoff/external bridge). All admin read/write/delete actions are blocked outside direct human chat.'
       : 'Grantbound Admin Mode (`workforce_manage`): NOT ENABLED. You cannot modify Grantbound users, roles, teams, coworkers, channels, routines, apps, or bridges unless a workspace admin enables "Manage Grantbound (Admin)" in Coworker Settings.';
 
     const channelRules: string[] = [];
@@ -2905,6 +3098,7 @@ export class WorkforceEngine {
     resumeProvenance?: string[];
     sensitivity?: DataSensitivity;
     readOnlyMode?: boolean;
+    attenuatedCapabilities?: string[];
   }): Promise<{ reply?: ChannelMessage; pendingApproval?: PendingApproval; pendingApprovals: PendingApproval[] }> {
     const { channel, bot, actor, initiatorKind, credentialKind } = params;
     const readOnlyMode = params.readOnlyMode === true;
@@ -3036,10 +3230,18 @@ export class WorkforceEngine {
       const memories = this.store.recallMemoriesForChannel(channel, actor.id, bot.id, new Date(), lastHumanMsg);
 
       const botSub = this.kernel.botSubject(bot, actor);
-      const effectiveTools = this.resolveEffectiveTurnTools(bot, channel, initiatorKind, readOnlyMode);
+      const effectiveTools = this.resolveEffectiveTurnTools(
+        bot,
+        channel,
+        initiatorKind,
+        readOnlyMode,
+        params.attenuatedCapabilities,
+      );
       const effectiveCapSet = new Set(effectiveTools.effectiveCapIds);
       const vaultSecrets = this.getVaultDlpSecrets();
       const redactOutput = (raw: string): string => redactText(raw, vaultSecrets).text;
+      // H-3: Sliding-window streaming DLP redactor prevents secrets split across BPE chunks from leaking over SSE or ws_run_events
+      const streamDlp = new StreamingDlpRedactor({ extraSecrets: vaultSecrets });
 
       // Determine data sensitivity for sovereign BYOM routing
       const effectiveSensitivity: DataSensitivity =
@@ -3115,6 +3317,27 @@ export class WorkforceEngine {
 
       const replyId = `msg_${randomUUID()}`;
       let streamedLive = false;
+      let receivedStreamDeltas = false;
+      const emitRedactedStreamChunk = (safeChunk: string): void => {
+        if (!safeChunk) return;
+        if (!streamedLive) {
+          streamedLive = true;
+          this.emitAgUi({
+            ...baseAgUi,
+            type: 'TEXT_MESSAGE_START',
+            messageId: replyId,
+            role: 'assistant',
+            timestamp: Date.now(),
+          });
+        }
+        this.emitAgUi({
+          ...baseAgUi,
+          type: 'TEXT_MESSAGE_CONTENT',
+          messageId: replyId,
+          delta: safeChunk,
+          timestamp: Date.now(),
+        });
+      };
       const pendingApprovals: PendingApproval[] = [];
       const approvalSummaries: string[] = [];
       const deferredCallByRequestId = new Map<string, string>();
@@ -3126,6 +3349,20 @@ export class WorkforceEngine {
         channelCapCeiling.length === 0 ||
         channelCapCeiling.includes(capId) ||
         (capId.startsWith('workforce_admin_') && channelCapCeiling.includes(WORKFORCE_MANAGE_BUNDLE_ID));
+      const isUntrustedToolOutput = (toolName: string, args: Record<string, unknown>, capMeta?: Record<string, unknown>): boolean => {
+        if (capMeta?.trust === 'untrusted') return true;
+        if (toolName === 'computer_navigate' || toolName === 'external_inbox_read') return true;
+        // H-7: ALL connector responses (read AND write, built-in AND custom mcp:*) arm Priority-50
+        if (toolName === 'connector_invoke') return true;
+        // H-7: Shell commands when network egress is enabled can pull untrusted remote content
+        if (toolName === 'computer_shell' && bot.egressPolicy !== 'deny_all') return true;
+        // H-7: Reading user-uploaded files in uploads/ may contain external indirect prompt injections
+        if (toolName === 'workspace_read') {
+          const normalizedPath = String(args.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+          if (normalizedPath === 'uploads' || normalizedPath.startsWith('uploads/')) return true;
+        }
+        return false;
+      };
 
       let currentStepLabel = 'Thinking';
       const loopResult: { text: string; messages?: ChatMessage[]; provenance?: string[] } =
@@ -3160,24 +3397,8 @@ export class WorkforceEngine {
                 bearerToken,
                 externalInputGuardrail: assertion.externalInputGuardrail,
                 onTextDelta: (delta) => {
-                  const safeDelta = redactOutput(delta);
-                  if (!streamedLive) {
-                    streamedLive = true;
-                    this.emitAgUi({
-                      ...baseAgUi,
-                      type: 'TEXT_MESSAGE_START',
-                      messageId: replyId,
-                      role: 'assistant',
-                      timestamp: Date.now(),
-                    });
-                  }
-                  this.emitAgUi({
-                    ...baseAgUi,
-                    type: 'TEXT_MESSAGE_CONTENT',
-                    messageId: replyId,
-                    delta: safeDelta,
-                    timestamp: Date.now(),
-                  });
+                  receivedStreamDeltas = true;
+                  emitRedactedStreamChunk(streamDlp.push(delta));
                 },
                 executeProxiedTool: async (toolName, args) => {
                   if (controller.signal.aborted || this.killSwitch.isFrozen(this.orgId, bot.id)) {
@@ -3185,7 +3406,9 @@ export class WorkforceEngine {
                   }
                   if (
                     initiatorKind !== 'person' &&
-                    (toolName === 'workforce_admin_routine' || toolName === 'workforce_admin_high_risk')
+                    (toolName === 'workforce_admin_read' ||
+                      toolName === 'workforce_admin_routine' ||
+                      toolName === 'workforce_admin_high_risk')
                   ) {
                     return { decision: 'denied', summary: `Unattended "${toolName}" is not permitted.` };
                   }
@@ -3197,7 +3420,7 @@ export class WorkforceEngine {
                         : undefined;
                     const blockedConnectorWrite =
                       toolName === 'connector_invoke' &&
-                      !this.isExternalReadConnectorTool(String(args.connectorId ?? ''), String(args.toolName ?? ''));
+                      !this.isReadOnlyConnectorTool(String(args.connectorId ?? ''), String(args.toolName ?? ''));
                     if (
                       blockedConnectorWrite ||
                       (toolName !== 'connector_invoke' && this.isMutatingCapability(toolName, capEffects))
@@ -3374,22 +3597,16 @@ export class WorkforceEngine {
                       summary: `Denied by Grantbound policy (${receipt.decision.reasonCode})`,
                     };
                   }
-                  const capMeta = capResource?.metadata;
-                  const isUntrustedConnectorRead =
-                    toolName === 'connector_invoke' &&
-                    this.isExternalReadConnectorTool(String(args.connectorId ?? ''), String(args.toolName ?? ''));
-                  if (
-                    capMeta?.trust === 'untrusted' ||
-                    toolName === 'computer_navigate' ||
-                    toolName === 'external_inbox_read' ||
-                    isUntrustedConnectorRead
-                  ) {
+                  const capMeta = capResource?.metadata as Record<string, unknown> | undefined;
+                  if (isUntrustedToolOutput(toolName, args, capMeta)) {
                     const triggerUri =
                       toolName === 'computer_navigate'
                         ? String(args.url ?? 'external://browser')
                         : toolName === 'connector_invoke'
                           ? `connector://${String(args.connectorId ?? 'unknown')}/${String(args.toolName ?? 'unknown')}`
-                          : `external://${toolName}/${String(args.messageId ?? 'unknown')}`;
+                          : toolName === 'workspace_read'
+                            ? `uploads://${String(args.path ?? 'file')}`
+                            : `external://${toolName}/${String(args.messageId ?? 'output')}`;
                     this.armChannelGuardrail(channel.id, triggerUri);
                     assertion = this.kernel.signRunAssertion({
                       ...assertion,
@@ -3417,6 +3634,8 @@ export class WorkforceEngine {
                   };
                 },
               });
+              // H-7: External remote AG-UI agent responses are untrusted external input — arm Priority-50 on the channel!
+              this.armChannelGuardrail(channel.id, `remote_agui://${bot.id}`);
               return { text: remoteRes.text };
             })()
           : await runWorkforceBotTurn({
@@ -3447,7 +3666,9 @@ export class WorkforceEngine {
         filterCapabilities: (cap) => {
           if (
             initiatorKind !== 'person' &&
-            (cap.id === 'workforce_admin_routine' || cap.id === 'workforce_admin_high_risk')
+            (cap.id === 'workforce_admin_read' ||
+              cap.id === 'workforce_admin_routine' ||
+              cap.id === 'workforce_admin_high_risk')
           ) {
             return false;
           }
@@ -3483,7 +3704,7 @@ export class WorkforceEngine {
                 capRes && 'sideEffects' in capRes && Array.isArray(capRes.sideEffects) ? capRes.sideEffects : undefined;
               const blockedConnectorWrite =
                 call.name === 'connector_invoke' &&
-                !this.isExternalReadConnectorTool(String(argsObj.connectorId ?? ''), String(argsObj.toolName ?? ''));
+                !this.isReadOnlyConnectorTool(String(argsObj.connectorId ?? ''), String(argsObj.toolName ?? ''));
               if (
                 blockedConnectorWrite ||
                 (call.name !== 'connector_invoke' && this.isMutatingCapability(call.name, capEffects))
@@ -3619,24 +3840,8 @@ export class WorkforceEngine {
             this.emitAgUi({ ...baseAgUi, type: 'STEP_FINISHED', stepName: currentStepLabel, timestamp: Date.now() });
           },
           onTextDelta: (delta) => {
-            const safeDelta = redactOutput(delta);
-            if (!streamedLive) {
-              streamedLive = true;
-              this.emitAgUi({
-                ...baseAgUi,
-                type: 'TEXT_MESSAGE_START',
-                messageId: replyId,
-                role: 'assistant',
-                timestamp: Date.now(),
-              });
-            }
-            this.emitAgUi({
-              ...baseAgUi,
-              type: 'TEXT_MESSAGE_CONTENT',
-              messageId: replyId,
-              delta: safeDelta,
-              timestamp: Date.now(),
-            });
+            receivedStreamDeltas = true;
+            emitRedactedStreamChunk(streamDlp.push(delta));
           },
           onToolStart: (call) => {
             this.emitAgUi({
@@ -3746,9 +3951,9 @@ export class WorkforceEngine {
                                   ? 'Save a file'
                                   : capName === 'workspace_edit'
                                     ? 'Edit a file'
-                                    : capName === 'bot_handoff'
-                                      ? `Hand off task to ${String(args.toBotId ?? 'coworker')}`
-                                      : capName;
+                                      : capName === 'bot_handoff'
+                                        ? `Hand off task to ${String(args.targetBot ?? args.toBotId ?? 'coworker')}`
+                                        : capName;
 
             const approval: PendingApproval = {
               requestId: req.requestId,
@@ -3866,17 +4071,16 @@ export class WorkforceEngine {
             } catch {
               // ignore
             }
-            const capMeta = this.kernel.gb.getResource(call.name)?.metadata;
-            const isUntrustedConnectorRead =
-              call.name === 'connector_invoke' &&
-              this.isExternalReadConnectorTool(String(parsedArgs.connectorId ?? ''), String(parsedArgs.toolName ?? ''));
-            if (capMeta?.trust === 'untrusted' || isUntrustedConnectorRead) {
+            const capMeta = this.kernel.gb.getResource(call.name)?.metadata as Record<string, unknown> | undefined;
+            if (isUntrustedToolOutput(call.name, parsedArgs, capMeta)) {
               const triggerUri =
                 call.name === 'computer_navigate'
                   ? String(parsedArgs.url ?? 'external://browser')
                   : call.name === 'connector_invoke'
                     ? `connector://${String(parsedArgs.connectorId ?? 'unknown')}/${String(parsedArgs.toolName ?? 'unknown')}`
-                    : `external://${call.name}/${String(parsedArgs.messageId ?? 'unknown')}`;
+                    : call.name === 'workspace_read'
+                      ? `uploads://${String(parsedArgs.path ?? 'file')}`
+                      : `external://${call.name}/${String(parsedArgs.messageId ?? 'output')}`;
               this.armChannelGuardrail(channel.id, triggerUri);
               assertion = this.kernel.signRunAssertion({
                 ...assertion,
@@ -3913,6 +4117,11 @@ export class WorkforceEngine {
         },
       });
 
+      // H-3: Flush any trailing holdback window buffered in StreamingDlpRedactor
+      if (receivedStreamDeltas) {
+        emitRedactedStreamChunk(streamDlp.flush());
+      }
+
       // Persist run checkpoints for deferred approvals so resolveApproval() can resume multi-turn reasoning cleanly
       if (pendingApprovals.length > 0 && loopResult.messages) {
         for (const ap of pendingApprovals) {
@@ -3929,6 +4138,9 @@ export class WorkforceEngine {
             provenance: loopResult.provenance ?? [],
             initiatorKind,
             credentialKind,
+            readOnlyMode,
+            budgetPolicy: effectiveBudgetPolicy,
+            attenuatedCapabilities: params.attenuatedCapabilities,
           });
         }
       }
@@ -4196,23 +4408,30 @@ export class WorkforceEngine {
         throw new Error(`EXECUTION_DENIED: ${receipt.decision.reasonCode}`);
       }
 
-      // If approved action reads external/untrusted data, arm Priority-50 guardrail on the channel
-      const capMeta = this.kernel.gb.getResource(ap.capability)?.metadata;
-      const isUntrustedConnectorRead =
-        ap.capability === 'connector_invoke' &&
-        this.isExternalReadConnectorTool(String(ap.input.connectorId ?? ''), String(ap.input.toolName ?? ''));
+      // H-7: If approved action reads/receives external/untrusted data, arm Priority-50 guardrail on the channel
+      const capMeta = this.kernel.gb.getResource(ap.capability)?.metadata as Record<string, unknown> | undefined;
+      const approvedUploadRead =
+        ap.capability === 'workspace_read' &&
+        (() => {
+          const p = String(ap.input.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+          return p === 'uploads' || p.startsWith('uploads/');
+        })();
       if (
         capMeta?.trust === 'untrusted' ||
         ap.capability === 'computer_navigate' ||
         ap.capability === 'external_inbox_read' ||
-        isUntrustedConnectorRead
+        ap.capability === 'connector_invoke' ||
+        (ap.capability === 'computer_shell' && bot.egressPolicy !== 'deny_all') ||
+        approvedUploadRead
       ) {
         const triggerUri =
           ap.capability === 'computer_navigate'
             ? String(ap.input.url ?? 'external://browser')
             : ap.capability === 'connector_invoke'
               ? `connector://${String(ap.input.connectorId ?? 'unknown')}/${String(ap.input.toolName ?? 'unknown')}`
-              : `external://${ap.capability}/${String(ap.input.messageId ?? 'unknown')}`;
+              : ap.capability === 'workspace_read'
+                ? `uploads://${String(ap.input.path ?? 'file')}`
+                : `external://${ap.capability}/${String(ap.input.messageId ?? 'output')}`;
         this.armChannelGuardrail(channel.id, triggerUri);
       }
 
@@ -4250,18 +4469,30 @@ export class WorkforceEngine {
         this.realtime.publish(ap.channelId, 'computer_updated', { botId: bot.id, scopeKey: sandboxScope });
       }
 
-      // Propagate approved result into sibling checkpoints and resume when all sibling approvals are resolved
+      // Propagate DLP-redacted approved result into sibling checkpoints and resume when all sibling approvals are resolved
       let resumedReply: ChannelMessage | undefined;
       const runCp = this.store.getRunCheckpointByRequestId(ap.requestId, this.orgId);
       if (runCp) {
+        // M-4: Redact any secrets/PII in approved tool result before injecting back into model checkpoint
+        const vaultSecrets = this.getVaultDlpSecrets();
+        const safeResultJson = redactText(JSON.stringify(receipt.resultSummary ?? { ok: true }), vaultSecrets).text;
         const updatedMsgs = applyApprovedToolResultToCheckpoint(
           runCp.messages as ChatMessage[],
           runCp.toolCallId,
-          JSON.stringify(receipt.resultSummary ?? { ok: true }),
+          safeResultJson,
         );
         this.store.updateRunCheckpointMessagesForRun(this.orgId, ap.runId, updatedMsgs);
         this.store.deleteRunCheckpoint(ap.requestId, this.orgId);
         if (input.resumeRun === true && this.store.countPendingApprovalsForRun(this.orgId, ap.runId) === 0) {
+          // M-5: Re-merge live channel Priority-50 provenance and restore readOnlyMode / budgetPolicy / attenuatedCapabilities!
+          const channelGuardrailArmedNow =
+            liveGuardrail || Boolean(this.store.getChannelGuardrail(channel.id, this.orgId)?.armed);
+          const mergedProvenance = [
+            ...new Set([
+              ...(runCp.provenance ?? []),
+              ...(channelGuardrailArmedNow ? ['external_input'] : []),
+            ]),
+          ];
           const resumed = await this.executeBotTurn({
             channel,
             bot,
@@ -4269,7 +4500,10 @@ export class WorkforceEngine {
             initiatorKind: originalInitiatorKind,
             credentialKind: originalCredentialKind,
             resumeMessages: updatedMsgs,
-            resumeProvenance: runCp.provenance,
+            resumeProvenance: mergedProvenance,
+            readOnlyMode: runCp.readOnlyMode,
+            budgetPolicy: runCp.budgetPolicy,
+            attenuatedCapabilities: runCp.attenuatedCapabilities,
           });
           resumedReply = resumed.reply;
         }
@@ -4483,23 +4717,34 @@ export class WorkforceEngine {
   async reverseReceipt(receiptId: string, actorUserId: string) {
     const actor = this.store.getUser(actorUserId, this.orgId);
     if (!actor || !actor.active) throw new Error(`USER_UNAUTHORIZED: ${actorUserId}`);
-    const receipts = await this.kernel.listReceipts();
+    // M-11: Strictly scope receipt lookup to this org so cross-org receipt reversal fails closed
+    const receipts = await this.kernel.listReceipts({ orgId: this.orgId });
     const targetReceipt = receipts.find((r) => r.id === receiptId);
-    let isResourceOwner = false;
-    if (targetReceipt) {
-      const botIdCandidate = targetReceipt.actor.id.startsWith('bot:')
-        ? targetReceipt.actor.id.slice(4)
-        : targetReceipt.actor.id;
-      const botMatch = this.store.getBot(botIdCandidate, this.orgId);
-      isResourceOwner =
-        targetReceipt.actor.id === actor.id ||
-        targetReceipt.actor.id === `user:${actor.id}` ||
-        targetReceipt.onBehalfOf?.id === actor.id ||
-        targetReceipt.onBehalfOf?.id === `user:${actor.id}` ||
-        targetReceipt.approvedBy === actor.id ||
-        targetReceipt.approvedBy === `user:${actor.id}` ||
-        Boolean(botMatch && botMatch.ownerUserId === actor.id);
+    if (!targetReceipt) {
+      throw new Error(`RECEIPT_NOT_FOUND: Receipt "${receiptId}" was not found in org "${this.orgId}".`);
     }
+    const actorSubjectId = this.kernel.userSubject(actor).id; // user:<orgId>:<userId>
+    const matchesActorUser = (id?: string): boolean =>
+      Boolean(id && (id === actor.id || id === `user:${actor.id}` || id === actorSubjectId));
+
+    // Parse both canonical 4-part (`bot:<kind>:<orgId>:<botId>`) and legacy (`bot:<botId>`) / subagent (`subagent:<botId>:<subId>`) IDs
+    let botIdCandidate: string | undefined;
+    if (targetReceipt.actor.id.startsWith('bot:')) {
+      const parts = targetReceipt.actor.id.split(':');
+      botIdCandidate = parts.length >= 4 ? parts.slice(3).join(':') : parts.slice(1).join(':');
+    } else if (targetReceipt.actor.id.startsWith('subagent:')) {
+      const parts = targetReceipt.actor.id.split(':');
+      botIdCandidate = parts[1];
+    } else {
+      botIdCandidate = targetReceipt.actor.id;
+    }
+    const botMatch = botIdCandidate ? this.store.getBot(botIdCandidate, this.orgId) : undefined;
+    const isResourceOwner =
+      matchesActorUser(targetReceipt.actor.id) ||
+      matchesActorUser(targetReceipt.onBehalfOf?.id) ||
+      matchesActorUser(targetReceipt.approvedBy) ||
+      Boolean(botMatch && botMatch.ownerUserId === actor.id);
+
     const authz = this.kernel.authorizeControlPlaneActionSync({
       actor,
       resourceId: 'cp.owner.checkpoint_revert',
@@ -5587,6 +5832,10 @@ export class WorkforceEngine {
     }
     const bot = this.store.getBot(task.leadBotId, this.orgId);
     if (!bot) throw new Error(`BOT_NOT_FOUND: ${task.leadBotId}`);
+    // M-10: Require live bot access before approving a task plan that will invoke the bot and its subagents
+    if (!this.kernel.isOrgAdmin(actor) && !this.store.canUserAccessBot(actor, bot)) {
+      throw new Error(`BOT_ACCESS_DENIED: User "${actor.id}" does not have access to coworker "${bot.name}".`);
+    }
     if (bot.frozen || this.killSwitch.isFrozen(this.orgId, bot.id)) {
       throw new Error(`BOT_FROZEN: Coworker "${bot.name}" is currently paused.`);
     }

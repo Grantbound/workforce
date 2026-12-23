@@ -32,11 +32,38 @@ export interface InboundEmailMessage {
 }
 
 function sanitizeHeaderValue(value: string): string {
-  return value.replace(/[\r\n]+/g, ' ').trim();
+  return value.replace(/[\r\n\0]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
 }
 
-function dotStuffBody(body: string): string {
-  return body.replace(/\r?\n/g, '\r\n').replace(/^\./gm, '..');
+/**
+ * Validates an RFC 5321 envelope email address for MAIL FROM / RCPT TO commands,
+ * rejecting control characters, whitespace, angle brackets, and ESMTP parameter injection.
+ */
+export function assertValidSmtpEnvelopeAddress(raw: string, label: string): string {
+  const value = String(raw ?? '').trim();
+  if (!value || value.length > 254) {
+    throw new Error(`SMTP_INVALID_ADDRESS: Invalid ${label} address length.`);
+  }
+  if (/[\x00-\x1f\x7f\s<>",;\\]/.test(value)) {
+    throw new Error(`SMTP_INVALID_ADDRESS: Forbidden characters or ESMTP parameter injection in ${label} address.`);
+  }
+  const atIdx = value.indexOf('@');
+  if (atIdx <= 0 || atIdx !== value.lastIndexOf('@') || atIdx >= value.length - 1) {
+    throw new Error(`SMTP_INVALID_ADDRESS: Malformed ${label} email address.`);
+  }
+  return value;
+}
+
+/**
+ * Normalizes bare CR (`\r` not followed by `\n`) and LF to CRLF before RFC 5321 dot-stuffing,
+ * preventing SMTP smuggling attacks (`\r.\r\n`).
+ */
+export function dotStuffBody(body: string): string {
+  return body
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n/g, '\r\n')
+    .replace(/^\./gm, '..');
 }
 
 const MAX_MAIL_BUFFER_BYTES = 8 * 1024 * 1024; // 8 MiB
@@ -203,8 +230,8 @@ export async function sendMailViaSmtp(
       await sendCmd(`AUTH PLAIN ${authToken}`, [235]);
     }
 
-    const fromAddr = sanitizeHeaderValue(message.from || config.from);
-    const toAddr = sanitizeHeaderValue(message.to);
+    const fromAddr = assertValidSmtpEnvelopeAddress(message.from || config.from, 'MAIL FROM');
+    const toAddr = assertValidSmtpEnvelopeAddress(message.to, 'RCPT TO');
     const subject = sanitizeHeaderValue(message.subject);
     const msgId = `<gb-${Date.now()}-${Math.random().toString(36).slice(2, 10)}@grantbound.local>`;
 

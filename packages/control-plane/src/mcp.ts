@@ -2492,7 +2492,8 @@ export async function executeWorkforceMcpTool(
         maxDailyUsd: typeof args.maxDailyUsd === 'number' ? args.maxDailyUsd : undefined,
         enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
       });
-      return { routine };
+      const { webhookSecret: _secret, ...safeRoutine } = routine;
+      return { routine: safeRoutine };
     }
 
     case 'workforce_delete_routine': {

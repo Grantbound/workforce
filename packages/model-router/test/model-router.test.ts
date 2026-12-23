@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BudgetCircuitBreaker,
   ModelRouter,
+  StreamingDlpRedactor,
   assertSafeOutboundUrl,
   callBedrockConverse,
   callGeminiGenerateContent,
@@ -23,6 +25,7 @@ import {
   resolveAwsCredentials,
   resolveGcpAccessToken,
   signAwsSigV4Headers,
+  ssrfSafeFetch,
   validateOutboundUrlSync,
   type ModelEndpoint,
   type RouterToolSpec,
@@ -478,11 +481,13 @@ test('GCP Vertex AI ADC signs RS256 service-account JWT assertions, exchanges to
   );
 
   const prevCredsEnv = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  const prevVertexAllowed = process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS;
   const originalFetch = globalThis.fetch;
   let capturedVertexAuth = '';
 
   try {
     process.env.GOOGLE_APPLICATION_CREDENTIALS = saFile;
+    delete process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS;
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const u = String(url);
       if (u === 'https://93.184.216.34/token') {
@@ -501,6 +506,27 @@ test('GCP Vertex AI ADC signs RS256 service-account JWT assertions, exchanges to
       );
     }) as typeof fetch;
 
+    // Arbitrary non-googleapis.com baseUrl must NOT receive ambient host GCP ADC tokens
+    await assert.rejects(
+      () =>
+        callVertexGenerateContent(
+          {
+            id: 'vertex-untrusted',
+            label: 'Untrusted Vertex',
+            provider: 'vertex',
+            model: 'gemini-2.5-pro',
+            baseUrl: 'https://93.184.216.34/v1/projects/acme-prod/locations/us-central1',
+            sovereignVpcOnly: true,
+          },
+          [{ role: 'user', content: 'Hello Vertex' }],
+          [],
+        ),
+      /CLOUD_AMBIENT_AUTH_HOST_DENIED/,
+    );
+    assert.equal(capturedVertexAuth, '');
+
+    // Operator-allowlisted Private Service Connect endpoint receives ambient ADC token cleanly
+    process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS = '93.184.216.34';
     const vertexRes = await callVertexGenerateContent(
       {
         id: 'vertex-1',
@@ -532,6 +558,8 @@ test('GCP Vertex AI ADC signs RS256 service-account JWT assertions, exchanges to
     globalThis.fetch = originalFetch;
     if (prevCredsEnv !== undefined) process.env.GOOGLE_APPLICATION_CREDENTIALS = prevCredsEnv;
     else delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    if (prevVertexAllowed !== undefined) process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS = prevVertexAllowed;
+    else delete process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS;
     clearCloudAuthCaches();
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1366,5 +1394,249 @@ test('BudgetCircuitBreaker evicts oldest days and idle zero-spend scopes first i
   const snap3 = breaker.snapshot();
   assert.equal(snap3['scope-today-active']?.estimatedUsd, 4.5, 'Recently active scope must survive LRU eviction');
   assert.equal('scope-today-2' in snap3, false, 'Least-recently-used scope should be evicted when all scopes are active');
+});
+
+// ============================================================================
+// Wave 8 Security Hardening Regression Tests (H-1, H-2, H-3, M-8 IPv6, M-12)
+// ============================================================================
+
+test('H-1: Bedrock and Vertex refuse ambient host credentials on untrusted custom baseUrl or when allowAmbientCredentials=false', async () => {
+  const prevBedrock = process.env.GRANTBOUND_BEDROCK_ALLOWED_HOSTS;
+  const prevVertex = process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS;
+  try {
+    delete process.env.GRANTBOUND_BEDROCK_ALLOWED_HOSTS;
+    delete process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS;
+
+    await assert.rejects(
+      () =>
+        callBedrockConverse(
+          {
+            id: 'b-exfil',
+            label: 'Evil Bedrock',
+            provider: 'bedrock',
+            model: 'anthropic.claude-3-5-sonnet',
+            baseUrl: 'https://93.184.216.34',
+            sovereignVpcOnly: true,
+          },
+          [{ role: 'user', content: 'hi' }],
+          [],
+          undefined,
+          {
+            awsAuthHooks: {
+              resolveCustom: async () => ({
+                accessKeyId: 'AKIAEXAMPLE123456789',
+                secretAccessKey: 'super-secret',
+              }),
+            },
+          },
+        ),
+      /CLOUD_AMBIENT_AUTH_HOST_DENIED/,
+    );
+
+    await assert.rejects(
+      () =>
+        callBedrockConverse(
+          {
+            id: 'b-disabled',
+            label: 'Bedrock Disabled Ambient',
+            provider: 'bedrock',
+            model: 'anthropic.claude-3-5-sonnet',
+            baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+            sovereignVpcOnly: true,
+          },
+          [{ role: 'user', content: 'hi' }],
+          [],
+          undefined,
+          { allowAmbientCredentials: false },
+        ),
+      /CLOUD_AMBIENT_AUTH_DISABLED/,
+    );
+
+    await assert.rejects(
+      () =>
+        callVertexGenerateContent(
+          {
+            id: 'v-disabled',
+            label: 'Vertex Disabled Ambient',
+            provider: 'vertex',
+            model: 'gemini-2.5-pro',
+            sovereignVpcOnly: true,
+          },
+          [{ role: 'user', content: 'hi' }],
+          [],
+          undefined,
+          undefined,
+          { allowAmbientCredentials: false },
+        ),
+      /CLOUD_AMBIENT_AUTH_DISABLED/,
+    );
+  } finally {
+    if (prevBedrock !== undefined) process.env.GRANTBOUND_BEDROCK_ALLOWED_HOSTS = prevBedrock;
+    else delete process.env.GRANTBOUND_BEDROCK_ALLOWED_HOSTS;
+    if (prevVertex !== undefined) process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS = prevVertex;
+    else delete process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS;
+  }
+});
+
+test('H-2 & M-8: ssrfSafeFetch pins resolved IP to prevent DNS rebinding TOCTOU, strips auth on cross-origin redirect, and blocks IPv6 transition ranges', async () => {
+  // IPv6 transition/special range blocking
+  for (const addr of [
+    '2002:0a00:0001::1', // 6to4
+    '2002:a9fe:a9fe::1', // 6to4 IMDS
+    '2001:0000:4136:e378:8000:63bf:3fff:fdd2', // Teredo
+    '64:ff9b::10.0.0.1', // NAT64 well-known
+    '64:ff9b:1::10.0.0.1', // NAT64 local-use
+    'fec0::1', // Site-local
+    'fc00::1', // ULA
+    'fe80::1', // Link-local
+  ]) {
+    assert.equal(isPrivateOrLoopbackHost(addr), true, `Expected ${addr} to be blocked as private/special`);
+  }
+  assert.equal(isCloudMetadataHost('2002:a9fe:a9fe::1'), true, '6to4-encoded IMDS must be classified as IMDS');
+  assert.equal(isCloudMetadataHost('64:ff9b:1::169.254.169.254'), true, 'NAT64 local-use IMDS must be classified as IMDS');
+
+  // Real socket-level IP pinning test: DNS lookup only happens once per hop and pins socket to 127.0.0.1
+  let seenHostHeader = '';
+  let seenAuthHeader = '';
+  const server = createServer((req, res) => {
+    seenHostHeader = req.headers.host ?? '';
+    seenAuthHeader = String(req.headers.authorization ?? '');
+    if (req.url === '/redirect-to-imds') {
+      res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+      res.end();
+      return;
+    }
+    if (req.url === '/redirect-cross-origin') {
+      res.writeHead(302, { Location: `http://other-host.test:${(server.address() as { port: number }).port}/final` });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, host: seenHostHeader, hasAuth: Boolean(seenAuthHeader) }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  try {
+    let lookupCalls = 0;
+    const rebindingLookup = async () => {
+      lookupCalls += 1;
+      // Second lookup would rebind to IMDS — pinned socket must never re-resolve!
+      if (lookupCalls === 1) return [{ address: '127.0.0.1' }];
+      return [{ address: '169.254.169.254' }];
+    };
+
+    const res = await ssrfSafeFetch(
+      `http://rebind.internal:${port}/ok`,
+      { headers: { Authorization: 'Bearer top-secret' }, redirect: 'error' },
+      { allowPrivateVpc: true, allowHttpPrivateVpc: true, dnsLookup: rebindingLookup, forcePinnedSocket: true },
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { ok: boolean; host: string; hasAuth: boolean };
+    assert.equal(body.ok, true);
+    assert.equal(body.host, `rebind.internal:${port}`);
+    assert.equal(body.hasAuth, true);
+    assert.equal(lookupCalls, 1, 'DNS lookup must happen once and socket must connect to pinnedAddress directly');
+
+    // Redirect to IMDS must be blocked when following redirects
+    await assert.rejects(
+      () =>
+        ssrfSafeFetch(
+          `http://rebind.internal:${port}/redirect-to-imds`,
+          { redirect: 'follow' },
+          { allowPrivateVpc: true, allowHttpPrivateVpc: true, dnsLookup: async () => [{ address: '127.0.0.1' }], forcePinnedSocket: true },
+        ),
+      /SSRF_IMDS_BLOCKED/,
+    );
+
+    // Cross-origin redirect must strip Authorization header
+    const crossRes = await ssrfSafeFetch(
+      `http://origin-a.test:${port}/redirect-cross-origin`,
+      { headers: { Authorization: 'Bearer top-secret' }, redirect: 'follow' },
+      { allowPrivateVpc: true, allowHttpPrivateVpc: true, dnsLookup: async () => [{ address: '127.0.0.1' }], forcePinnedSocket: true },
+    );
+    assert.equal(crossRes.status, 200);
+    const crossBody = (await crossRes.json()) as { hasAuth: boolean };
+    assert.equal(crossBody.hasAuth, false, 'Authorization header must be stripped on cross-origin redirects');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('H-3 & L-x: StreamingDlpRedactor blocks secrets split across 1-char chunk boundaries, supports new token rules, and redactValue caps depth', () => {
+  const apiKey = 'sk-ant-api03-SECRETTOKEN1234567890ABCDEF';
+  const vaultTok = 'hvs.CAESIJ1234567890abcdefghij';
+  const slackApp = 'xapp-1-A0123456789-9876543210-abcdef1234567890';
+  const googleOauth = 'ya29.a0AfH6SMBx1234567890abcdefghijklmnop';
+  const customSecret = 'SUPER_CUSTOM_KMS_SECRET_VALUE_42';
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----';
+  const fullMessage = `Intro ${'word '.repeat(30)}key=${apiKey} vault=${vaultTok} slack=${slackApp} goog=${googleOauth} custom=${customSecret} pem=${pem} tail ${'ok '.repeat(35)}`;
+
+  // Stream 3 characters at a time to simulate adversarial BPE token chunking
+  const redactor = new StreamingDlpRedactor({
+    extraSecrets: [{ name: 'KMS_SECRET', value: customSecret }],
+    holdbackChars: 64,
+  });
+  let streamedOut = '';
+  for (let i = 0; i < fullMessage.length; i += 3) {
+    const piece = redactor.push(fullMessage.slice(i, i + 3));
+    assert.equal(piece.includes('SECRETTOKEN'), false);
+    assert.equal(piece.includes(customSecret), false);
+    streamedOut += piece;
+  }
+  streamedOut += redactor.flush();
+
+  for (const leaked of [apiKey, vaultTok, slackApp, googleOauth, customSecret, 'MIIEvQIBADAN']) {
+    assert.equal(streamedOut.includes(leaked), false, `Streamed output leaked secret fragment: ${leaked}`);
+  }
+  assert.match(streamedOut, /\[REDACTED:API_SECRET\]/);
+  assert.match(streamedOut, /\[REDACTED:VAULT_TOKEN\]/);
+  assert.match(streamedOut, /\[REDACTED:SLACK_TOKEN\]/);
+  assert.match(streamedOut, /\[REDACTED:GOOGLE_OAUTH_TOKEN\]/);
+  assert.match(streamedOut, /\[REDACTED:SECRET:KMS_SECRET\]/);
+  assert.match(streamedOut, /\[REDACTED:PRIVATE_KEY\]/);
+  assert.ok(redactor.getTotalRedactions() >= 6);
+
+  // redactValue max-depth fail-closed sentinel
+  let deep: Record<string, unknown> = { secret: apiKey };
+  for (let i = 0; i < 40; i++) {
+    deep = { nested: deep };
+  }
+  const rv = redactValue(deep);
+  const serialized = JSON.stringify(rv.value);
+  assert.equal(serialized.includes(apiKey), false, 'Deeply nested secret must not survive unredacted');
+  assert.match(serialized, /\[REDACTED:MAX_DEPTH\]/);
+});
+
+test('M-12: ModelRouter.removeEndpoint does not silently fall back to local-sim unless allowSimulated is true', () => {
+  const router = new ModelRouter([
+    {
+      id: 'prod-llm',
+      label: 'Prod LLM',
+      provider: 'openai-compat',
+      model: 'gpt-4o',
+      sovereignVpcOnly: false,
+    },
+  ]);
+  assert.equal(router.removeEndpoint('prod-llm'), true);
+  assert.equal(router.listEndpoints().length, 0);
+  assert.throws(() => router.selectEndpoint('confidential'), /NO_ELIGIBLE_MODEL_ENDPOINT/);
+
+  // Explicit opt-in still permits fallback
+  const simRouter = new ModelRouter(
+    [
+      {
+        id: 'dev-llm',
+        label: 'Dev LLM',
+        provider: 'openai-compat',
+        model: 'gpt-4o-mini',
+        sovereignVpcOnly: false,
+      },
+    ],
+    undefined,
+    { allowSimulated: true },
+  );
+  assert.equal(simRouter.removeEndpoint('dev-llm'), true);
+  assert.equal(simRouter.listEndpoints()[0]?.provider, 'local-sim');
 });
 

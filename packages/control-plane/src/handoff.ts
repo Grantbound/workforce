@@ -178,8 +178,12 @@ export async function executeTypedBotHandoff(
 
   const fromSub = engine.kernel.botSubject(fromBot, actor);
   const toSub = engine.kernel.botSubject(targetBot, actor);
-  // Strictly attenuate: ONLY delegate a capability BOTH bots already hold (never escalate targetBot)
-  const sharedCap = fromBot.allowedCapabilities.find((c) => targetBot.allowedCapabilities.includes(c));
+  // H-8: Strictly attenuate capabilities to the intersection of sourceBot ∩ targetBot
+  // so targetBot can NEVER exercise capabilities the initiating sourceBot lacked.
+  const fromExpanded = new Set(engine.kernel.expandBotCapabilityIds(fromBot));
+  const targetExpanded = engine.kernel.expandBotCapabilityIds(targetBot);
+  const attenuatedCapabilities = targetExpanded.filter((c) => fromExpanded.has(c));
+  const sharedCap = attenuatedCapabilities[0];
   if (!sharedCap) {
     engine.store.appendAuditEvent({
       orgId: engine.orgId,
@@ -259,6 +263,7 @@ export async function executeTypedBotHandoff(
       credentialKind: 'system',
       handoffDepth: nextDepth,
       originBotId: fromBot.id,
+      attenuatedCapabilities,
     });
 
     engine.store.appendAuditEvent({

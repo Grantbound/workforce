@@ -9,7 +9,35 @@ import { createHash, createHmac, createSign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import type { ModelEndpoint, RouterMessage, RouterToolCall, RouterToolSpec } from './index.js';
-import { assertSafeOutboundUrl, sanitizeUpstreamErrorBody } from './ssrf.js';
+import { ssrfSafeFetch, sanitizeUpstreamErrorBody, validateOutboundUrlSync } from './ssrf.js';
+
+function matchesAllowedHostList(hostname: string, envList?: string): boolean {
+  if (!envList) return false;
+  const h = hostname.toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  for (const rawEntry of envList.split(',')) {
+    const entry = rawEntry.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!entry) continue;
+    if (entry.startsWith('*.')) {
+      const suffix = entry.slice(1);
+      if (h.endsWith(suffix) && h.length > suffix.length) return true;
+    } else if (h === entry) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isAllowedAmbientAwsHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (h.endsWith('.amazonaws.com') || h.endsWith('.amazonaws.com.cn')) return true;
+  return matchesAllowedHostList(h, process.env.GRANTBOUND_BEDROCK_ALLOWED_HOSTS);
+}
+
+export function isAllowedAmbientGcpHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (h === 'googleapis.com' || h.endsWith('.googleapis.com')) return true;
+  return matchesAllowedHostList(h, process.env.GRANTBOUND_VERTEX_ALLOWED_HOSTS);
+}
 
 export interface CloudTurnResult {
   text: string;
@@ -274,7 +302,6 @@ export async function resolveAwsCredentials(options: {
     } else {
       const jwt = (await readFile(tokenFile, 'utf8')).trim();
       const stsUrl = `https://sts.${encodeURIComponent(region)}.amazonaws.com/`;
-      await assertSafeOutboundUrl(stsUrl, { allowHttpLoopback: false, allowPrivateVpc: true });
       const form = new URLSearchParams({
         Action: 'AssumeRoleWithWebIdentity',
         Version: '2011-06-15',
@@ -282,13 +309,17 @@ export async function resolveAwsCredentials(options: {
         RoleSessionName: roleSessionName,
         WebIdentityToken: jwt,
       });
-      const res = await fetch(stsUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: form.toString(),
-        redirect: 'error',
-        signal: options.signal ?? AbortSignal.timeout(5000),
-      });
+      const res = await ssrfSafeFetch(
+        stsUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: form.toString(),
+          redirect: 'error',
+          signal: options.signal ?? AbortSignal.timeout(5000),
+        },
+        { allowHttpLoopback: false, allowPrivateVpc: true },
+      );
       if (res.ok) {
         const xml = await res.text();
         const accessKeyId = extractXmlTag(xml, 'AccessKeyId');
@@ -511,7 +542,6 @@ export async function resolveGcpAccessToken(options: {
           return saCached;
         }
         const tokenUri = parsed.token_uri || 'https://oauth2.googleapis.com/token';
-        await assertSafeOutboundUrl(tokenUri, { allowHttpLoopback: false, allowPrivateVpc: true });
         const assertion = createServiceAccountJwtAssertion(
           { client_email: parsed.client_email, private_key: parsed.private_key, token_uri: tokenUri },
           scope,
@@ -520,13 +550,17 @@ export async function resolveGcpAccessToken(options: {
           grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
           assertion,
         });
-        const res = await fetch(tokenUri, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: form.toString(),
-          redirect: 'error',
-          signal: options.signal ?? AbortSignal.timeout(10_000),
-        });
+        const res = await ssrfSafeFetch(
+          tokenUri,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: form.toString(),
+            redirect: 'error',
+            signal: options.signal ?? AbortSignal.timeout(10_000),
+          },
+          { allowHttpLoopback: false, allowPrivateVpc: true },
+        );
         if (!res.ok) {
           throw new Error(`GCP_ADC_TOKEN_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
         }
@@ -542,20 +576,23 @@ export async function resolveGcpAccessToken(options: {
         }
       } else if (parsed.type === 'authorized_user' && parsed.client_id && parsed.client_secret && parsed.refresh_token) {
         const tokenUri = parsed.token_uri || 'https://oauth2.googleapis.com/token';
-        await assertSafeOutboundUrl(tokenUri, { allowHttpLoopback: false, allowPrivateVpc: true });
         const form = new URLSearchParams({
           grant_type: 'refresh_token',
           client_id: parsed.client_id,
           client_secret: parsed.client_secret,
           refresh_token: parsed.refresh_token,
         });
-        const res = await fetch(tokenUri, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: form.toString(),
-          redirect: 'error',
-          signal: options.signal ?? AbortSignal.timeout(10_000),
-        });
+        const res = await ssrfSafeFetch(
+          tokenUri,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: form.toString(),
+            redirect: 'error',
+            signal: options.signal ?? AbortSignal.timeout(10_000),
+          },
+          { allowHttpLoopback: false, allowPrivateVpc: true },
+        );
         if (!res.ok) {
           throw new Error(`GCP_ADC_REFRESH_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
         }
@@ -1131,6 +1168,8 @@ export interface BedrockConverseOptions {
   awsAuthHooks?: AwsCredentialResolutionHooks;
   onTextDelta?: (delta: string) => void;
   maxTokens?: number;
+  /** Set false to refuse ambient host AWS credentials (e.g. unauthenticated setup bootstrap probes). */
+  allowAmbientCredentials?: boolean;
 }
 
 /**
@@ -1144,7 +1183,11 @@ export async function callBedrockConverse(
   tools: RouterToolSpec[],
   signal?: AbortSignal,
   onTextDeltaOrOptions?: ((delta: string) => void) | BedrockConverseOptions,
-  extraOptions?: { awsAuthHooks?: AwsCredentialResolutionHooks; maxTokens?: number },
+  extraOptions?: {
+    awsAuthHooks?: AwsCredentialResolutionHooks;
+    maxTokens?: number;
+    allowAmbientCredentials?: boolean;
+  },
 ): Promise<CloudTurnResult> {
   const onTextDelta =
     typeof onTextDeltaOrOptions === 'function' ? onTextDeltaOrOptions : onTextDeltaOrOptions?.onTextDelta;
@@ -1156,6 +1199,10 @@ export async function callBedrockConverse(
     typeof onTextDeltaOrOptions === 'function'
       ? extraOptions?.maxTokens
       : (onTextDeltaOrOptions?.maxTokens ?? extraOptions?.maxTokens);
+  const allowAmbientCredentials =
+    typeof onTextDeltaOrOptions === 'function'
+      ? extraOptions?.allowAmbientCredentials
+      : (onTextDeltaOrOptions?.allowAmbientCredentials ?? extraOptions?.allowAmbientCredentials);
   const resolvedMaxTokens =
     typeof maxTokens === 'number' && Number.isInteger(maxTokens) && maxTokens > 0
       ? maxTokens
@@ -1167,7 +1214,7 @@ export async function callBedrockConverse(
   const base = (endpoint.baseUrl ?? 'https://bedrock-runtime.us-east-1.amazonaws.com').replace(/\/$/, '');
   const actionPath = wantStream ? 'converse-stream' : 'converse';
   const targetUrl = `${base}/model/${awsUriEncode(endpoint.model)}/${actionPath}`;
-  await assertSafeOutboundUrl(targetUrl, {
+  const parsedTarget = validateOutboundUrlSync(targetUrl, {
     allowHttpLoopback: false,
     allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
   });
@@ -1197,6 +1244,16 @@ export async function callBedrockConverse(
   if (endpoint.apiKey && !endpoint.apiKey.startsWith('sigv4:')) {
     headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
   } else {
+    if (allowAmbientCredentials === false) {
+      throw new Error(
+        'CLOUD_AMBIENT_AUTH_DISABLED: Ambient host AWS credentials are not permitted in this context; supply an explicit API key.',
+      );
+    }
+    if (!isAllowedAmbientAwsHost(parsedTarget.hostname)) {
+      throw new Error(
+        `CLOUD_AMBIENT_AUTH_HOST_DENIED: Refusing to sign ambient AWS credentials for non-official host "${parsedTarget.hostname}". Configure GRANTBOUND_BEDROCK_ALLOWED_HOSTS for custom VPC PrivateLink endpoints or supply an explicit API key.`,
+      );
+    }
     const region = inferAwsRegion(targetUrl);
     const awsCreds = await resolveAwsCredentials({ region, endpoint: base, signal, hooks: awsAuthHooks });
     if (awsCreds) {
@@ -1213,13 +1270,20 @@ export async function callBedrockConverse(
     }
   }
 
-  const res = await fetch(targetUrl, {
-    method: 'POST',
-    headers,
-    body: bodyStr,
-    redirect: 'error',
-    signal,
-  });
+  const res = await ssrfSafeFetch(
+    targetUrl,
+    {
+      method: 'POST',
+      headers,
+      body: bodyStr,
+      redirect: 'error',
+      signal,
+    },
+    {
+      allowHttpLoopback: false,
+      allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+    },
+  );
   if (!res.ok) throw new Error(`BEDROCK_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
 
   const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
@@ -1260,7 +1324,8 @@ export async function callBedrockConverse(
 /**
  * Calls Google Vertex AI GenerateContent / StreamGenerateContent over Private Service Connect (PSC).
  * Uses explicit Bearer `apiKey` if supplied, or automatically resolves GCP ADC (`GOOGLE_APPLICATION_CREDENTIALS`
- * service-account JWT exchange / GCE metadata token fallback).
+ * service-account JWT exchange / GCE metadata token fallback) ONLY for official `*.googleapis.com` hosts
+ * or operator-allowlisted `GRANTBOUND_VERTEX_ALLOWED_HOSTS` PSC endpoints.
  */
 export async function callVertexGenerateContent(
   endpoint: ModelEndpoint,
@@ -1268,7 +1333,11 @@ export async function callVertexGenerateContent(
   tools: RouterToolSpec[],
   signal?: AbortSignal,
   onTextDelta?: (delta: string) => void,
-  options?: { gcpAuthHooks?: GcpAuthResolutionHooks; maxTokens?: number },
+  options?: {
+    gcpAuthHooks?: GcpAuthResolutionHooks;
+    maxTokens?: number;
+    allowAmbientCredentials?: boolean;
+  },
 ): Promise<CloudTurnResult> {
   const defaultLoc = process.env.VERTEX_LOCATION ?? process.env.GOOGLE_CLOUD_REGION ?? 'us-central1';
   const defaultProj = process.env.VERTEX_PROJECT ?? process.env.GOOGLE_CLOUD_PROJECT;
@@ -1281,7 +1350,7 @@ export async function callVertexGenerateContent(
     ? `${base}/publishers/google/models/${encodeURIComponent(endpoint.model)}:streamGenerateContent?alt=sse`
     : `${base}/publishers/google/models/${encodeURIComponent(endpoint.model)}:generateContent`;
 
-  await assertSafeOutboundUrl(targetUrl, {
+  const parsedTarget = validateOutboundUrlSync(targetUrl, {
     allowHttpLoopback: false,
     allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
   });
@@ -1321,19 +1390,36 @@ export async function callVertexGenerateContent(
   if (endpoint.apiKey) {
     headers['Authorization'] = `Bearer ${endpoint.apiKey}`;
   } else {
+    if (options?.allowAmbientCredentials === false) {
+      throw new Error(
+        'CLOUD_AMBIENT_AUTH_DISABLED: Ambient host GCP credentials are not permitted in this context; supply an explicit access token.',
+      );
+    }
+    if (!isAllowedAmbientGcpHost(parsedTarget.hostname)) {
+      throw new Error(
+        `CLOUD_AMBIENT_AUTH_HOST_DENIED: Refusing to attach ambient GCP credentials to non-official host "${parsedTarget.hostname}". Configure GRANTBOUND_VERTEX_ALLOWED_HOSTS for Private Service Connect endpoints or supply an explicit access token.`,
+      );
+    }
     const adcToken = await resolveGcpAccessToken({ endpoint: base, signal, hooks: options?.gcpAuthHooks });
     if (adcToken?.accessToken) {
       headers['Authorization'] = `Bearer ${adcToken.accessToken}`;
     }
   }
 
-  const res = await fetch(targetUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    redirect: 'error',
-    signal,
-  });
+  const res = await ssrfSafeFetch(
+    targetUrl,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal,
+    },
+    {
+      allowHttpLoopback: false,
+      allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+    },
+  );
   if (!res.ok) throw new Error(`VERTEX_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
 
   const contentType = res.headers.get('content-type') ?? '';
@@ -1385,10 +1471,6 @@ export async function callGeminiGenerateContent(
   const targetUrl = wantStream
     ? `${base}/models/${encodeURIComponent(endpoint.model)}:streamGenerateContent?alt=sse`
     : `${base}/models/${encodeURIComponent(endpoint.model)}:generateContent`;
-  await assertSafeOutboundUrl(targetUrl, {
-    allowHttpLoopback: false,
-    allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
-  });
 
   const systemInstruction = messages
     .filter((m) => m.role === 'system')
@@ -1424,13 +1506,20 @@ export async function callGeminiGenerateContent(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (endpoint.apiKey) headers['x-goog-api-key'] = endpoint.apiKey;
 
-  const res = await fetch(targetUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    redirect: 'error',
-    signal,
-  });
+  const res = await ssrfSafeFetch(
+    targetUrl,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal,
+    },
+    {
+      allowHttpLoopback: false,
+      allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+    },
+  );
   if (!res.ok) throw new Error(`GEMINI_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
 
   const contentType = res.headers.get('content-type') ?? '';

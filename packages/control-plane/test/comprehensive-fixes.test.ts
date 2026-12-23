@@ -1214,7 +1214,14 @@ test('11. OIDC RS256 JWKS verification (verifyJwtWithJwks) & Live Custom MCP JSO
   const mcpPort = (mcpServer.address() as { port: number }).port;
   const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp`;
 
+  const prevLocalMcp = process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP;
   try {
+    // H-10: Loopback HTTP MCP servers must be rejected by default
+    delete process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP;
+    await assert.rejects(() => discoverCustomMcpTools(mcpUrl, 'mcp-secret-123'), /MCP_HTTPS_REQUIRED|SSRF_/);
+
+    // Explicit opt-in enables local loopback MCP development servers
+    process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP = 'true';
     const discovered = await discoverCustomMcpTools(mcpUrl, 'mcp-secret-123');
     assert.equal(discovered.length, 2);
     assert.equal(discovered[0]?.name, 'ticket_search');
@@ -1236,6 +1243,8 @@ test('11. OIDC RS256 JWKS verification (verifyJwtWithJwks) & Live Custom MCP JSO
     assert.equal(callRes.echoedTool, 'ticket_search');
     assert.equal(callRes.query, 'SSO login');
   } finally {
+    if (prevLocalMcp === undefined) delete process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP;
+    else process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP = prevLocalMcp;
     await new Promise<void>((resolve) => {
       mcpServer.closeAllConnections?.();
       mcpServer.close(() => resolve());

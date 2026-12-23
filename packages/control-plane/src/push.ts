@@ -8,7 +8,7 @@ import {
   randomBytes,
   sign as cryptoSign,
 } from 'node:crypto';
-import { assertSafeOutboundUrl } from '@grantbound/workforce-model-router';
+import { assertSafeOutboundUrl, ssrfSafeFetch } from '@grantbound/workforce-model-router';
 
 export interface PushSubscriptionRecord {
   id: string;
@@ -163,14 +163,14 @@ export class WebPushService {
   private readonly loadVapid?: () => VapidKeyPair | undefined;
   private readonly saveVapid?: (vapid: VapidKeyPair) => void;
   private readonly subject: string;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl?: typeof fetch;
   private readonly allowHttpLoopback: boolean;
 
   constructor(options: WebPushServiceOptions = {}) {
     this.loadVapid = options.loadVapid;
     this.saveVapid = options.saveVapid;
     this.subject = options.subject ?? process.env.GRANTBOUND_VAPID_SUBJECT ?? 'mailto:security@grantbound.local';
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = options.fetchImpl;
     this.allowHttpLoopback = options.allowHttpLoopback ?? false;
   }
 
@@ -205,10 +205,6 @@ export class WebPushService {
     ttlSeconds = 300,
   ): Promise<PushDeliveryResult> {
     try {
-      await assertSafeOutboundUrl(subscription.endpoint, {
-        allowHttpLoopback: this.allowHttpLoopback,
-        allowPrivateVpc: false,
-      });
       const vapid = this.getVapidKeys();
       const { authorization } = buildVapidAuthHeader({
         endpoint: subscription.endpoint,
@@ -220,7 +216,7 @@ export class WebPushService {
         p256dh: subscription.p256dh,
         auth: subscription.auth,
       });
-      const res = await this.fetchImpl(subscription.endpoint, {
+      const init: RequestInit = {
         method: 'POST',
         headers: {
           Authorization: authorization,
@@ -232,7 +228,21 @@ export class WebPushService {
         body: new Uint8Array(encryptedBody),
         redirect: 'error',
         signal: AbortSignal.timeout(8_000),
-      });
+      };
+      let res: Response;
+      if (this.fetchImpl) {
+        await assertSafeOutboundUrl(subscription.endpoint, {
+          allowHttpLoopback: this.allowHttpLoopback,
+          allowPrivateVpc: false,
+        });
+        res = await this.fetchImpl(subscription.endpoint, init);
+      } else {
+        res = await ssrfSafeFetch(subscription.endpoint, init, {
+          allowHttpLoopback: this.allowHttpLoopback,
+          allowPrivateVpc: false,
+          maxRedirects: 0,
+        });
+      }
       if (res.status === 404 || res.status === 410) {
         return { endpoint: subscription.endpoint, ok: false, status: res.status, expired: true };
       }

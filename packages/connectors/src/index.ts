@@ -4,7 +4,9 @@ import { isIP } from 'node:net';
 import {
   isCloudMetadataHost,
   isLoopbackHost,
+  isMulticastOrReservedHost,
   isPrivateOrLoopbackHost,
+  ssrfSafeFetch,
   type OutboundUrlValidationOptions,
 } from '@grantbound/workforce-model-router';
 import type { KmsSecretBroker } from './vault.js';
@@ -185,6 +187,10 @@ export interface StartOAuthFlowParams {
   tokenEndpoint: string;
   scope?: string;
   instanceUrl?: string;
+  /** Optional expected public origin for the Workforce callback URL (H-11 redirectUri validation). */
+  expectedRedirectOrigin?: string;
+  /** Optional operator-approved OAuth host allowlist patterns (e.g. self-hosted IdP/SaaS). */
+  allowedOAuthHosts?: string[];
   nowMs?: number;
   ttlMs?: number;
 }
@@ -425,8 +431,305 @@ function decryptTokenMap<T>(blob: EncryptedTokenBlob, encryptionKey: string, aad
   }
 }
 
+function isLocalhostMcpAllowed(explicit?: boolean): boolean {
+  if (typeof explicit === 'boolean') return explicit;
+  return process.env.GRANTBOUND_ALLOW_LOCALHOST_MCP === 'true';
+}
+
+const BUILTIN_OAUTH_HOST_PATTERNS: Record<string, readonly string[]> = {
+  m365: ['login.microsoftonline.com', 'login.microsoftonline.us', 'login.chinacloudapi.cn', 'login.windows.net'],
+  google_workspace: ['accounts.google.com', 'oauth2.googleapis.com', 'www.googleapis.com'],
+  slack: ['slack.com', '*.slack.com'],
+  salesforce: ['login.salesforce.com', 'test.salesforce.com', '*.salesforce.com', '*.force.com'],
+  jira: ['auth.atlassian.com', 'api.atlassian.com', '*.atlassian.com', '*.atlassian.net'],
+  github: ['github.com', '*.github.com'],
+  snowflake: ['*.snowflakecomputing.com'],
+};
+
+function hostMatchesPattern(host: string, pattern: string): boolean {
+  const h = normalizeHost(host);
+  const p = normalizeHost(pattern);
+  if (!h || !p || p === '*') return false;
+  if (p.startsWith('*.')) {
+    const suffix = p.slice(1); // '.example.com'
+    return h.endsWith(suffix) && h.length > suffix.length;
+  }
+  return h === p;
+}
+
+export function assertAllowedConnectorOAuthHost(
+  connectorId: string,
+  hostname: string,
+  extraAllowedHosts: string[] = [],
+): void {
+  const host = normalizeHost(hostname);
+  const patterns: string[] = [];
+  const builtin = BUILTIN_OAUTH_HOST_PATTERNS[connectorId];
+  if (builtin) patterns.push(...builtin);
+  for (const extra of extraAllowedHosts) {
+    if (extra && extra.trim()) patterns.push(extra.trim());
+  }
+  const envAllowed = (process.env.GRANTBOUND_OAUTH_ALLOWED_HOSTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  patterns.push(...envAllowed);
+
+  if (patterns.length === 0) {
+    throw new Error(
+      `OAUTH_ENDPOINT_HOST_DENIED: No trusted OAuth host allowlist is configured for connector "${connectorId}".`,
+    );
+  }
+  if (!patterns.some((pat) => hostMatchesPattern(host, pat))) {
+    throw new Error(
+      `OAUTH_ENDPOINT_HOST_DENIED: OAuth endpoint host "${host}" is not permitted for connector "${connectorId}".`,
+    );
+  }
+}
+
+const SNOWFLAKE_FORBIDDEN_SQL_KEYWORDS = new Set([
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'MERGE',
+  'UPSERT',
+  'DROP',
+  'ALTER',
+  'CREATE',
+  'TRUNCATE',
+  'GRANT',
+  'REVOKE',
+  'COPY',
+  'PUT',
+  'CALL',
+  'EXEC',
+  'EXECUTE',
+  'UNDROP',
+  'BEGIN',
+  'COMMIT',
+  'ROLLBACK',
+  'REMOVE',
+  'RM',
+  'UNSET',
+]);
+
+const SNOWFLAKE_ALLOWED_LEADING_KEYWORDS = new Set([
+  'SELECT',
+  'WITH',
+  'EXPLAIN',
+  'SHOW',
+  'DESCRIBE',
+  'DESC',
+]);
+
+/**
+ * Validates that a Snowflake SQL query is strictly a single read-only statement
+ * (SELECT/WITH/EXPLAIN/SHOW/DESCRIBE), strips comments safely, blocks statement chaining
+ * and DML/DDL/procedure execution, and enforces a bounded row limit.
+ */
+export function assertReadOnlySnowflakeSql(rawStatement: string, rowLimit = 500): string {
+  const trimmed = rawStatement.trim();
+  if (!trimmed) {
+    throw new Error('SNOWFLAKE_SQL_EMPTY: SQL statement must not be empty.');
+  }
+  if (trimmed.length > 32_768) {
+    throw new Error('SNOWFLAKE_SQL_TOO_LARGE: SQL statement exceeds maximum permitted length.');
+  }
+
+  // Lexer pass: strip comments, neutralize string literals, reject dollar-quoting, nested/unterminated comments,
+  // unterminated strings, and multi-statement semicolons.
+  let cleaned = '';
+  let strippedOriginal = '';
+  let i = 0;
+  const n = trimmed.length;
+  let seenSemicolon = false;
+
+  while (i < n) {
+    const ch = trimmed[i]!;
+    const next = i + 1 < n ? trimmed[i + 1] : '';
+
+    // Line comments: -- ... or // ...
+    if ((ch === '-' && next === '-') || (ch === '/' && next === '/')) {
+      i += 2;
+      while (i < n && trimmed[i] !== '\n') i++;
+      cleaned += ' ';
+      strippedOriginal += ' ';
+      continue;
+    }
+
+    // Block comments: /* ... */ (reject nested or unterminated)
+    if (ch === '/' && next === '*') {
+      i += 2;
+      let closed = false;
+      while (i < n) {
+        if (trimmed[i] === '/' && trimmed[i + 1] === '*') {
+          throw new Error('SNOWFLAKE_SQL_FORBIDDEN: Nested block comments are not permitted.');
+        }
+        if (trimmed[i] === '*' && trimmed[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error('SNOWFLAKE_SQL_FORBIDDEN: Unterminated block comment.');
+      }
+      cleaned += ' ';
+      strippedOriginal += ' ';
+      continue;
+    }
+
+    // Dollar-quoted strings/blocks (used in stored procedures & anonymous Snowflake Scripting blocks)
+    if (ch === '$' && next === '$') {
+      throw new Error('SNOWFLAKE_SQL_FORBIDDEN: Dollar-quoted SQL blocks are not permitted in read-only queries.');
+    }
+
+    // Single-quoted string literal
+    if (ch === "'") {
+      if (seenSemicolon) {
+        throw new Error('SNOWFLAKE_SQL_MULTI_STATEMENT_DENIED: Multiple SQL statements are forbidden.');
+      }
+      let literal = "'";
+      i++;
+      let closed = false;
+      while (i < n) {
+        const c = trimmed[i]!;
+        literal += c;
+        if (c === '\\' && i + 1 < n) {
+          i++;
+          literal += trimmed[i]!;
+          i++;
+          continue;
+        }
+        if (c === "'") {
+          if (trimmed[i + 1] === "'") {
+            literal += "'";
+            i += 2;
+            continue;
+          }
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error('SNOWFLAKE_SQL_FORBIDDEN: Unterminated string literal.');
+      }
+      cleaned += " '' ";
+      strippedOriginal += literal;
+      continue;
+    }
+
+    // Double-quoted identifier
+    if (ch === '"') {
+      if (seenSemicolon) {
+        throw new Error('SNOWFLAKE_SQL_MULTI_STATEMENT_DENIED: Multiple SQL statements are forbidden.');
+      }
+      let ident = '"';
+      i++;
+      let closed = false;
+      while (i < n) {
+        const c = trimmed[i]!;
+        ident += c;
+        if (c === '"') {
+          if (trimmed[i + 1] === '"') {
+            ident += '"';
+            i += 2;
+            continue;
+          }
+          i++;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error('SNOWFLAKE_SQL_FORBIDDEN: Unterminated quoted identifier.');
+      }
+      cleaned += ' "ident" ';
+      strippedOriginal += ident;
+      continue;
+    }
+
+    if (ch === ';') {
+      if (seenSemicolon) {
+        throw new Error('SNOWFLAKE_SQL_MULTI_STATEMENT_DENIED: Multiple SQL statements are forbidden.');
+      }
+      seenSemicolon = true;
+      i++;
+      continue;
+    }
+
+    if (!/\s/.test(ch) && seenSemicolon) {
+      throw new Error('SNOWFLAKE_SQL_MULTI_STATEMENT_DENIED: Multiple SQL statements are forbidden.');
+    }
+
+    cleaned += ch;
+    strippedOriginal += ch;
+    i++;
+  }
+
+  const normalizedCleaned = cleaned.trim();
+  if (!normalizedCleaned) {
+    throw new Error('SNOWFLAKE_SQL_EMPTY: SQL statement contains no executable query.');
+  }
+
+  // Extract unquoted word tokens (including SYSTEM$ prefixed system functions)
+  const leadingStripped = normalizedCleaned.replace(/^\(+\s*/, '');
+  const firstWordMatch = leadingStripped.match(/^([A-Za-z_][A-Za-z0-9_$]*)/);
+  const leadingKeyword = firstWordMatch?.[1]?.toUpperCase() ?? '';
+  if (!SNOWFLAKE_ALLOWED_LEADING_KEYWORDS.has(leadingKeyword)) {
+    throw new Error(
+      `SNOWFLAKE_SQL_WRITE_DENIED: Only read-only SELECT/WITH/EXPLAIN/SHOW/DESCRIBE statements are permitted (got "${leadingKeyword || 'unknown'}").`,
+    );
+  }
+
+  // If EXPLAIN, verify the explained statement itself starts with SELECT or WITH
+  if (leadingKeyword === 'EXPLAIN') {
+    const afterExplain = leadingStripped
+      .slice('EXPLAIN'.length)
+      .replace(/^\s+USING\s+(?:TEXT|JSON|TABULAR)\b/i, '')
+      .trim()
+      .replace(/^\(+\s*/, '');
+    const innerKeyword = afterExplain.match(/^([A-Za-z_][A-Za-z0-9_$]*)/)?.[1]?.toUpperCase() ?? '';
+    if (innerKeyword !== 'SELECT' && innerKeyword !== 'WITH') {
+      throw new Error(
+        `SNOWFLAKE_SQL_WRITE_DENIED: EXPLAIN is only permitted on SELECT/WITH queries (got "${innerKeyword || 'unknown'}").`,
+      );
+    }
+  }
+
+  const tokens = normalizedCleaned.match(/[A-Za-z_][A-Za-z0-9_$]*/g) ?? [];
+  for (const tok of tokens) {
+    const upper = tok.toUpperCase();
+    if (SNOWFLAKE_FORBIDDEN_SQL_KEYWORDS.has(upper) || upper.startsWith('SYSTEM$')) {
+      throw new Error(
+        `SNOWFLAKE_SQL_WRITE_DENIED: Forbidden SQL keyword or system function "${upper}" in read-only query.`,
+      );
+    }
+  }
+
+  let safeStatement = strippedOriginal.trim();
+  const boundedLimit = Math.max(1, Math.min(Math.floor(rowLimit), 1000));
+  if (leadingKeyword === 'SELECT' || leadingKeyword === 'WITH') {
+    const limitMatch = safeStatement.match(/\bLIMIT\s+(\d+)\s*$/i);
+    if (limitMatch?.[1]) {
+      const existingLimit = Number.parseInt(limitMatch[1], 10);
+      if (Number.isFinite(existingLimit) && existingLimit > boundedLimit) {
+        safeStatement = safeStatement.replace(/\bLIMIT\s+\d+\s*$/i, `LIMIT ${boundedLimit}`);
+      }
+    } else if (!/\bTOP\s+\d+\b/i.test(normalizedCleaned) && !/\bFETCH\s+(?:FIRST|NEXT)\s+\d+\b/i.test(normalizedCleaned)) {
+      safeStatement = `${safeStatement} LIMIT ${boundedLimit}`;
+    }
+  }
+
+  return safeStatement;
+}
+
 export function assertSafeMcpUrl(rawUrl: string, opts: { allowHttpLoopback?: boolean } = {}): URL {
-  const allowHttpLoopback = opts.allowHttpLoopback ?? true;
+  const allowHttpLoopback = isLocalhostMcpAllowed(opts.allowHttpLoopback);
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -440,45 +743,20 @@ export function assertSafeMcpUrl(rawUrl: string, opts: { allowHttpLoopback?: boo
     throw new Error('MCP_CREDENTIALS_DENIED: Embedded credentials in MCP URLs are forbidden.');
   }
   const host = normalizeHost(parsed.hostname);
-  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host.startsWith('127.');
-  if (parsed.protocol !== 'https:' && !(allowHttpLoopback && isLoopback)) {
-    throw new Error('MCP_HTTPS_REQUIRED: Outbound endpoints must use HTTPS.');
+  if (!host) {
+    throw new Error('MCP_INVALID_URL: Missing hostname.');
   }
-  if (!allowHttpLoopback && isPrivateOrLoopbackHost(host)) {
-    throw new Error('MCP_SSRF_PRIVATE_BLOCKED: Private or loopback network addresses are not permitted.');
-  }
-  const mappedV4 = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)?.[1]
-    ?? (() => {
-      const m = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-      if (!m?.[1] || !m?.[2]) return undefined;
-      const hi = parseInt(m[1], 16);
-      const lo = parseInt(m[2], 16);
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    })();
-  const checkHost = mappedV4 ?? host;
-  const isImds =
-    checkHost === '169.254.169.254' ||
-    checkHost === '169.254.170.2' ||
-    checkHost === '100.100.100.200' ||
-    checkHost.startsWith('169.254.') ||
-    host === 'fd00:ec2::254' ||
-    host === 'metadata.google.internal' ||
-    host === 'metadata.goog' ||
-    host === 'metadata.azure.internal' ||
-    host === 'instance-data';
-  if (isImds) {
+  if (isCloudMetadataHost(host)) {
     throw new Error('MCP_SSRF_IMDS_BLOCKED: Cloud metadata URLs are forbidden.');
   }
-  const isPrivateNonLoopback =
-    !isLoopback &&
-    (checkHost === '0.0.0.0' ||
-      checkHost === '::' ||
-      /^10\./.test(checkHost) ||
-      /^192\.168\./.test(checkHost) ||
-      /^172\.(?:1[6-9]|2\d|3[01])\./.test(checkHost) ||
-      /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(checkHost) ||
-      (host.includes(':') && (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host))));
-  if (isPrivateNonLoopback) {
+  const loopback = isLoopbackHost(host);
+  if (parsed.protocol !== 'https:' && !(allowHttpLoopback && loopback)) {
+    throw new Error('MCP_HTTPS_REQUIRED: Outbound endpoints must use HTTPS.');
+  }
+  if (!allowHttpLoopback && (isPrivateOrLoopbackHost(host) || isMulticastOrReservedHost(host))) {
+    throw new Error('MCP_SSRF_PRIVATE_BLOCKED: Private or loopback network addresses are not permitted.');
+  }
+  if (!loopback && (isPrivateOrLoopbackHost(host) || isMulticastOrReservedHost(host))) {
     throw new Error('MCP_SSRF_PRIVATE_BLOCKED: Private network addresses are not permitted for custom MCP servers.');
   }
   return parsed;
@@ -486,14 +764,15 @@ export function assertSafeMcpUrl(rawUrl: string, opts: { allowHttpLoopback?: boo
 
 /**
  * DNS-pinned SSRF guard for custom MCP servers, OAuth token endpoints, and tenant-specific SaaS URLs.
- * Blocks cloud metadata (IMDS), loopback (unless allowed), private RFC1918 networks (unless `allowPrivateVpc`),
+ * Blocks cloud metadata (IMDS), loopback (unless explicitly allowed), private RFC1918 networks (unless `allowPrivateVpc`),
+ * IPv6 special/transition ranges (6to4, Teredo, NAT64, ULA, link-local),
  * and FAILS CLOSED on DNS resolution errors instead of falling open.
  */
 export async function assertSafeMcpUrlWithDns(
   rawUrl: string,
   opts: AssertSafeMcpUrlOptions = {},
 ): Promise<URL> {
-  const allowHttpLoopback = opts.allowHttpLoopback ?? true;
+  const allowHttpLoopback = isLocalhostMcpAllowed(opts.allowHttpLoopback);
   const allowPrivateVpc = opts.allowPrivateVpc ?? false;
 
   let parsed: URL;
@@ -519,6 +798,9 @@ export async function assertSafeMcpUrlWithDns(
   if (parsed.protocol !== 'https:' && !(allowHttpLoopback && loopback)) {
     throw new Error('MCP_HTTPS_REQUIRED: Outbound endpoints must use HTTPS.');
   }
+  if (isMulticastOrReservedHost(host)) {
+    throw new Error('MCP_SSRF_PRIVATE_BLOCKED: Reserved or multicast network addresses are not permitted.');
+  }
   if (!allowPrivateVpc && isPrivateOrLoopbackHost(host) && !(allowHttpLoopback && loopback)) {
     throw new Error('MCP_SSRF_PRIVATE_BLOCKED: Private or loopback network addresses are not permitted.');
   }
@@ -539,6 +821,9 @@ export async function assertSafeMcpUrlWithDns(
     for (const rec of records) {
       if (isCloudMetadataHost(rec.address)) {
         throw new Error('MCP_SSRF_DNS_IMDS_BLOCKED: Hostname resolved to a cloud metadata address.');
+      }
+      if (isMulticastOrReservedHost(rec.address)) {
+        throw new Error('MCP_SSRF_DNS_PRIVATE_BLOCKED: Hostname resolved to a reserved or multicast IP address.');
       }
       if (!allowPrivateVpc && isPrivateOrLoopbackHost(rec.address)) {
         throw new Error('MCP_SSRF_DNS_PRIVATE_BLOCKED: Hostname resolved to a private or loopback IP address.');
@@ -597,6 +882,32 @@ function resolveTenantBaseUrl(
   return raw.replace(/\/+$/, '');
 }
 
+async function executePinnedConnectorFetch(
+  url: string,
+  init: RequestInit,
+  opts: {
+    allowHttpLoopback?: boolean;
+    allowPrivateVpc?: boolean;
+    fetchImpl?: typeof fetch;
+    dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
+  },
+): Promise<Response> {
+  const validated = await assertSafeMcpUrlWithDns(url, {
+    allowHttpLoopback: opts.allowHttpLoopback,
+    allowPrivateVpc: opts.allowPrivateVpc,
+    dnsLookup: opts.dnsLookup,
+  });
+  if (opts.fetchImpl) {
+    return opts.fetchImpl(validated.toString(), init);
+  }
+  return ssrfSafeFetch(validated.toString(), init, {
+    allowHttpLoopback: isLocalhostMcpAllowed(opts.allowHttpLoopback),
+    allowPrivateVpc: opts.allowPrivateVpc ?? false,
+    dnsLookup: opts.dnsLookup,
+    maxRedirects: 0,
+  });
+}
+
 async function executeUpstreamJsonRequest(params: {
   connectorId: string;
   toolName: string;
@@ -608,12 +919,6 @@ async function executeUpstreamJsonRequest(params: {
   fetchImpl?: typeof fetch;
   dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
 }): Promise<BuiltInConnectorInvokeResult> {
-  const validated = await assertSafeMcpUrlWithDns(params.url, {
-    allowHttpLoopback: false,
-    allowPrivateVpc: params.allowPrivateVpc ?? false,
-    dnsLookup: params.dnsLookup,
-  });
-  const doFetch = params.fetchImpl ?? fetch;
   const init: RequestInit = {
     method: params.method,
     headers: params.headers,
@@ -623,7 +928,12 @@ async function executeUpstreamJsonRequest(params: {
   if (params.body !== undefined) {
     init.body = typeof params.body === 'string' ? params.body : JSON.stringify(params.body);
   }
-  const res = await doFetch(validated.toString(), init);
+  const res = await executePinnedConnectorFetch(params.url, init, {
+    allowHttpLoopback: false,
+    allowPrivateVpc: params.allowPrivateVpc ?? false,
+    fetchImpl: params.fetchImpl,
+    dnsLookup: params.dnsLookup,
+  });
   const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
   let data: unknown = null;
   if (res.status !== 204) {
@@ -1266,10 +1576,14 @@ export async function invokeBuiltInConnector(
       'User-Agent': 'Grantbound-Workforce-Connectors/0.2',
     };
 
+    const rowLimit = asPositiveInt(args.limit ?? args.maxRows ?? args.rowsPerResultSet, 500, 1000);
     const buildStatementBody = (statement: string): Record<string, unknown> => {
       const body: Record<string, unknown> = {
         statement,
         timeout: asPositiveInt(args.timeout, 60, 600),
+        parameters: {
+          ROWS_PER_RESULTSET: String(rowLimit),
+        },
       };
       if (asString(args.database)) body.database = asString(args.database);
       if (asString(args.schema)) body.schema = asString(args.schema);
@@ -1283,12 +1597,13 @@ export async function invokeBuiltInConnector(
       if (!statement) {
         throw new Error('CONNECTOR_INVALID_ARGS: snowflake run_query requires statement (or sql).');
       }
+      const safeStatement = assertReadOnlySnowflakeSql(statement, rowLimit);
       return executeUpstreamJsonRequest({
         ...common,
         method: 'POST',
         url: `${base}/api/v2/statements`,
         headers,
-        body: buildStatementBody(statement),
+        body: buildStatementBody(safeStatement),
       });
     }
 
@@ -1324,19 +1639,29 @@ export async function invokeBuiltInConnector(
 export async function discoverCustomMcpTools(
   rawUrl: string,
   bearerToken?: string,
-  options?: { fetchImpl?: typeof fetch; dnsLookup?: (host: string) => Promise<Array<{ address: string }>> },
+  options?: {
+    allowHttpLoopback?: boolean;
+    fetchImpl?: typeof fetch;
+    dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
+  },
 ): Promise<Array<{ name: string; description: string; effect: 'read' | 'write' }>> {
-  const parsed = await assertSafeMcpUrlWithDns(rawUrl, { dnsLookup: options?.dnsLookup });
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
-  const doFetch = options?.fetchImpl ?? fetch;
-  const res = await doFetch(parsed.toString(), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-    redirect: 'error',
-    signal: AbortSignal.timeout(15_000),
-  });
+  const res = await executePinnedConnectorFetch(
+    rawUrl,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    },
+    {
+      allowHttpLoopback: options?.allowHttpLoopback,
+      fetchImpl: options?.fetchImpl,
+      dnsLookup: options?.dnsLookup,
+    },
+  );
   if (!res.ok) {
     throw new Error(`MCP_DISCOVER_HTTP_${res.status}`);
   }
@@ -1362,25 +1687,32 @@ export async function invokeCustomMcpTool(params: {
   toolName: string;
   args?: Record<string, unknown>;
   bearerToken?: string;
+  allowHttpLoopback?: boolean;
   fetchImpl?: typeof fetch;
   dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
 }): Promise<Record<string, unknown>> {
-  const parsed = await assertSafeMcpUrlWithDns(params.url, { dnsLookup: params.dnsLookup });
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (params.bearerToken) headers['Authorization'] = `Bearer ${params.bearerToken}`;
-  const doFetch = params.fetchImpl ?? fetch;
-  const res = await doFetch(parsed.toString(), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: `call_${Date.now()}`,
-      method: 'tools/call',
-      params: { name: params.toolName, arguments: params.args ?? {} },
-    }),
-    redirect: 'error',
-    signal: AbortSignal.timeout(30_000),
-  });
+  const res = await executePinnedConnectorFetch(
+    params.url,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: `call_${Date.now()}`,
+        method: 'tools/call',
+        params: { name: params.toolName, arguments: params.args ?? {} },
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
+    },
+    {
+      allowHttpLoopback: params.allowHttpLoopback,
+      fetchImpl: params.fetchImpl,
+      dnsLookup: params.dnsLookup,
+    },
+  );
   if (!res.ok) {
     throw new Error(`MCP_TOOL_HTTP_${res.status}`);
   }
@@ -1404,7 +1736,7 @@ export class ConnectorRegistry {
   private readonly accessRequests = new Map<string, AccessRequest>();
   private readonly allowSimulated: boolean;
   private readonly strictCredentials: boolean;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl?: typeof fetch;
   private readonly dnsLookup?: (host: string) => Promise<Array<{ address: string }>>;
   private readonly vault?: KmsSecretBroker;
   private readonly secretResolver?: ConnectorSecretResolver;
@@ -1417,7 +1749,7 @@ export class ConnectorRegistry {
     for (const c of initial) this.connectors.set(c.id, { ...c, tools: [...c.tools] });
     this.strictCredentials = Boolean(options.strictCredentials);
     this.allowSimulated = this.strictCredentials ? false : Boolean(options.allowSimulated);
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = options.fetchImpl;
     this.dnsLookup = options.dnsLookup;
     this.vault = options.vault;
     this.secretResolver = options.secretResolver;
@@ -1438,9 +1770,9 @@ export class ConnectorRegistry {
   setConnectorConfig(connectorId: string, config: ConnectorInstanceConfig): void {
     const def = this.connectors.get(connectorId);
     if (!def) throw new Error(`CONNECTOR_NOT_FOUND: ${connectorId}`);
-    if (config.instanceUrl) assertSafeMcpUrl(config.instanceUrl);
-    if (config.accountUrl) assertSafeMcpUrl(config.accountUrl);
-    if (config.apiBaseUrl) assertSafeMcpUrl(config.apiBaseUrl);
+    if (config.instanceUrl) assertSafeMcpUrl(config.instanceUrl, { allowHttpLoopback: false });
+    if (config.accountUrl) assertSafeMcpUrl(config.accountUrl, { allowHttpLoopback: false });
+    if (config.apiBaseUrl) assertSafeMcpUrl(config.apiBaseUrl, { allowHttpLoopback: false });
     this.connectorConfigs.set(connectorId, { ...config });
     if (config.instanceUrl) def.instanceUrl = config.instanceUrl;
   }
@@ -1457,9 +1789,9 @@ export class ConnectorRegistry {
     if (!this.connectors.has(connectorId)) {
       throw new Error(`CONNECTOR_NOT_FOUND: ${connectorId}`);
     }
-    if (credential.instanceUrl) assertSafeMcpUrl(credential.instanceUrl);
-    if (credential.accountUrl) assertSafeMcpUrl(credential.accountUrl);
-    if (credential.apiBaseUrl) assertSafeMcpUrl(credential.apiBaseUrl);
+    if (credential.instanceUrl) assertSafeMcpUrl(credential.instanceUrl, { allowHttpLoopback: false });
+    if (credential.accountUrl) assertSafeMcpUrl(credential.accountUrl, { allowHttpLoopback: false });
+    if (credential.apiBaseUrl) assertSafeMcpUrl(credential.apiBaseUrl, { allowHttpLoopback: false });
     this.sharedCredentials.set(connectorId, {
       ...credential,
       updatedAt: credential.updatedAt ?? new Date().toISOString(),
@@ -1470,8 +1802,14 @@ export class ConnectorRegistry {
     return this.sharedCredentials.delete(connectorId);
   }
 
-  registerCustomMcpServer(input: { id: string; name: string; url: string; tools: EnterpriseConnectorDef['tools'] }): EnterpriseConnectorDef {
-    const parsed = assertSafeMcpUrl(input.url);
+  registerCustomMcpServer(input: {
+    id: string;
+    name: string;
+    url: string;
+    tools: EnterpriseConnectorDef['tools'];
+    allowHttpLoopback?: boolean;
+  }): EnterpriseConnectorDef {
+    const parsed = assertSafeMcpUrl(input.url, { allowHttpLoopback: input.allowHttpLoopback });
     // Fail-safe: unknown custom MCP tools default to 'write' unless positively classified as 'read'
     const normalizedTools = input.tools.map((t) => ({
       ...t,
@@ -1528,19 +1866,63 @@ export class ConnectorRegistry {
    * Generates cryptographically random `codeVerifier`/`codeChallenge` and `state` with a 10-minute TTL.
    */
   startOAuthFlow(params: StartOAuthFlowParams): StartOAuthFlowResult {
-    if (!this.connectors.has(params.connectorId)) {
+    const connDef = this.connectors.get(params.connectorId);
+    if (!connDef) {
       throw new Error(`CONNECTOR_NOT_FOUND: ${params.connectorId}`);
     }
     const authUrl = assertSafeMcpUrl(params.authorizationEndpoint, { allowHttpLoopback: false });
     const tokenUrl = assertSafeMcpUrl(params.tokenEndpoint, { allowHttpLoopback: false });
+
+    // H-11: Restrict OAuth authorization & token endpoints to the connector's known vendor hosts
+    // or admin-configured tenant hosts (never forward stored client_secret to arbitrary attacker endpoints).
+    const extraAllowedHosts: string[] = [...(params.allowedOAuthHosts ?? [])];
+    const cfg = this.connectorConfigs.get(params.connectorId);
+    for (const tenantUrl of [cfg?.instanceUrl, cfg?.accountUrl, cfg?.apiBaseUrl, connDef.instanceUrl, connDef.url]) {
+      if (!tenantUrl) continue;
+      try {
+        extraAllowedHosts.push(new URL(tenantUrl).hostname);
+      } catch {
+        // Ignore unparseable config URL
+      }
+    }
+    assertAllowedConnectorOAuthHost(params.connectorId, authUrl.hostname, extraAllowedHosts);
+    assertAllowedConnectorOAuthHost(params.connectorId, tokenUrl.hostname, extraAllowedHosts);
+
     let parsedRedirect: URL;
     try {
       parsedRedirect = new URL(params.redirectUri);
       if (parsedRedirect.protocol !== 'https:' && parsedRedirect.protocol !== 'http:') {
         throw new Error('bad protocol');
       }
+      if (parsedRedirect.username || parsedRedirect.password) {
+        throw new Error('credentials in redirectUri');
+      }
+      if (parsedRedirect.protocol === 'http:' && !isLoopbackHost(parsedRedirect.hostname)) {
+        throw new Error('non-https redirectUri');
+      }
     } catch {
-      throw new Error('OAUTH_INVALID_REDIRECT_URI: redirectUri must be a valid HTTP(S) URL.');
+      throw new Error('OAUTH_INVALID_REDIRECT_URI: redirectUri must be a valid HTTPS (or loopback HTTP) URL.');
+    }
+    if (params.expectedRedirectOrigin) {
+      let expectedOrigin: string;
+      try {
+        expectedOrigin = new URL(params.expectedRedirectOrigin).origin;
+      } catch {
+        throw new Error('OAUTH_INVALID_REDIRECT_URI: Invalid expectedRedirectOrigin.');
+      }
+      if (parsedRedirect.origin !== expectedOrigin) {
+        throw new Error(
+          `OAUTH_REDIRECT_URI_MISMATCH: redirectUri origin "${parsedRedirect.origin}" does not match Workforce origin "${expectedOrigin}".`,
+        );
+      }
+      if (
+        !parsedRedirect.pathname.endsWith('/connectors/oauth/callback') &&
+        !parsedRedirect.pathname.endsWith('/oauth/callback')
+      ) {
+        throw new Error(
+          `OAUTH_REDIRECT_URI_MISMATCH: redirectUri path "${parsedRedirect.pathname}" is not a valid OAuth callback path.`,
+        );
+      }
     }
     if (params.instanceUrl) {
       assertSafeMcpUrl(params.instanceUrl, { allowHttpLoopback: false });
@@ -1617,12 +1999,6 @@ export class ConnectorRegistry {
       throw new Error('OAUTH_CODE_MISSING: Authorization code is required.');
     }
 
-    const tokenUrl = await assertSafeMcpUrlWithDns(pending.tokenEndpoint, {
-      allowHttpLoopback: false,
-      allowPrivateVpc: false,
-      dnsLookup: params.dnsLookup ?? this.dnsLookup,
-    });
-
     const form = new URLSearchParams({
       grant_type: 'authorization_code',
       code: params.code,
@@ -1634,14 +2010,22 @@ export class ConnectorRegistry {
       form.set('client_secret', params.clientSecret);
     }
 
-    const doFetch = params.fetchImpl ?? this.fetchImpl;
-    const res = await doFetch(tokenUrl.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: form.toString(),
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    });
+    const res = await executePinnedConnectorFetch(
+      pending.tokenEndpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form.toString(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      },
+      {
+        allowHttpLoopback: false,
+        allowPrivateVpc: false,
+        fetchImpl: params.fetchImpl ?? this.fetchImpl,
+        dnsLookup: params.dnsLookup ?? this.dnsLookup,
+      },
+    );
     if (!res.ok) {
       throw new Error(
         `OAUTH_CALLBACK_FAILED: Token endpoint returned HTTP ${res.status} for "${pending.connectorId}".`,
@@ -1668,7 +2052,15 @@ export class ConnectorRegistry {
       : pending.scope
         ? pending.scope.split(/[\s,]+/).filter(Boolean)
         : [];
-    const instanceUrl = json.instance_url ?? pending.instanceUrl;
+    let instanceUrl = pending.instanceUrl;
+    if (json.instance_url) {
+      const validatedInstance = await assertSafeMcpUrlWithDns(json.instance_url, {
+        allowHttpLoopback: false,
+        allowPrivateVpc: false,
+        dnsLookup: params.dnsLookup ?? this.dnsLookup,
+      });
+      instanceUrl = validatedInstance.toString().replace(/\/+$/, '');
+    }
 
     this.storeUserOAuthToken(pending.userId, pending.connectorId, {
       accessToken: json.access_token,
@@ -1723,11 +2115,6 @@ export class ConnectorRegistry {
       );
     }
 
-    const tokenUrl = await assertSafeMcpUrlWithDns(rec.tokenEndpoint, {
-      allowHttpLoopback: false,
-      allowPrivateVpc: false,
-      dnsLookup: options?.dnsLookup ?? this.dnsLookup,
-    });
     const form = new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: rec.refreshToken,
@@ -1736,14 +2123,22 @@ export class ConnectorRegistry {
     if (rec.clientSecret) form.set('client_secret', rec.clientSecret);
     if (rec.scopes.length > 0) form.set('scope', rec.scopes.join(' '));
 
-    const doFetch = options?.fetchImpl ?? this.fetchImpl;
-    const res = await doFetch(tokenUrl.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: form.toString(),
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    });
+    const res = await executePinnedConnectorFetch(
+      rec.tokenEndpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form.toString(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      },
+      {
+        allowHttpLoopback: false,
+        allowPrivateVpc: false,
+        fetchImpl: options?.fetchImpl ?? this.fetchImpl,
+        dnsLookup: options?.dnsLookup ?? this.dnsLookup,
+      },
+    );
     if (!res.ok) {
       throw new Error(`OAUTH_REFRESH_FAILED: Token endpoint returned HTTP ${res.status} for "${connectorId}".`);
     }
@@ -1757,13 +2152,22 @@ export class ConnectorRegistry {
     if (!json.access_token) {
       throw new Error(`OAUTH_REFRESH_FAILED: Token endpoint response missing access_token for "${connectorId}".`);
     }
+    let validatedInstanceUrl = rec.instanceUrl;
+    if (json.instance_url) {
+      const checked = await assertSafeMcpUrlWithDns(json.instance_url, {
+        allowHttpLoopback: false,
+        allowPrivateVpc: false,
+        dnsLookup: options?.dnsLookup ?? this.dnsLookup,
+      });
+      validatedInstanceUrl = checked.toString().replace(/\/+$/, '');
+    }
     const expiresInSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 3600;
     const updated: ConnectorTokenRecord = {
       ...rec,
       accessToken: json.access_token,
       refreshToken: json.refresh_token ?? rec.refreshToken,
       expiresAt: nowMs + expiresInSec * 1000,
-      instanceUrl: json.instance_url ?? rec.instanceUrl,
+      instanceUrl: validatedInstanceUrl,
       scopes: json.scope ? json.scope.split(/\s+/).filter(Boolean) : [...rec.scopes],
       updatedAt: new Date(nowMs).toISOString(),
     };
@@ -1927,7 +2331,8 @@ export class ConnectorRegistry {
       this.hasVaultSecretForConnector(connectorId, options?.orgId);
 
     if (conn.authMode === 'user_oauth_obo') {
-      if (hasLiveUserToken || hasSharedOrBrokered) return 'ready';
+      // M-9: Never fall back to shared/vault org credentials for user_oauth_obo connectors.
+      if (hasLiveUserToken) return 'ready';
       if (canSimulate && this.userConnections.has(`${userId}:${connectorId}`)) return 'ready';
       return 'not_connected';
     }
@@ -1967,7 +2372,9 @@ export class ConnectorRegistry {
     const dnsLookup = params.dnsLookup ?? this.dnsLookup;
     const orgId = params.orgId ?? 'default';
 
-    let token = params.bearerToken;
+    // M-9: For user_oauth_obo connectors, ONLY the acting user's own OAuth2/OBO token may be used.
+    // Never fall back to org-wide sharedCredentials, vault secrets, or brokered org tokens.
+    let token = conn.authMode === 'user_oauth_obo' ? undefined : params.bearerToken;
     let credentialSource: ConnectorInvokeResult['credentialSource'] = token ? 'brokered_bearer' : 'none';
     let resolvedInstanceUrl = params.instanceUrl;
     let resolvedAccountUrl = params.accountUrl;
@@ -1990,8 +2397,8 @@ export class ConnectorRegistry {
       }
     }
 
-    // 2. Shared service account credential stored on registry
-    if (!token) {
+    // 2. Shared service account credential stored on registry (never for user_oauth_obo)
+    if (!token && conn.authMode !== 'user_oauth_obo') {
       const shared = this.sharedCredentials.get(conn.id);
       if (shared?.accessToken) {
         token = shared.accessToken;
@@ -2002,9 +2409,9 @@ export class ConnectorRegistry {
       }
     }
 
-    // 3. Pluggable secretResolver callback
+    // 3. Pluggable secretResolver callback (never for user_oauth_obo)
     const resolver = params.secretResolver ?? this.secretResolver;
-    if (!token && resolver) {
+    if (!token && resolver && conn.authMode !== 'user_oauth_obo') {
       const resolved = await resolver({
         orgId,
         connectorId: conn.id,
@@ -2022,9 +2429,9 @@ export class ConnectorRegistry {
       }
     }
 
-    // 4. Pluggable KmsSecretBroker vault resolution
+    // 4. Pluggable KmsSecretBroker vault resolution (never for user_oauth_obo)
     const vault = params.vault ?? this.vault;
-    if (!token && vault) {
+    if (!token && vault && conn.authMode !== 'user_oauth_obo') {
       const targetName = conn.id.startsWith('mcp:') ? conn.id : `mcp:${conn.id}`;
       const meta = vault.listMetadata(orgId);
       const match = meta.find((s) => s.allowTargets.includes(targetName) || s.allowTargets.includes(conn.id));

@@ -23,12 +23,13 @@ FROM node:22-alpine AS runner
 WORKDIR /app
 RUN apk add --no-cache bubblewrap \
   && addgroup -g 10001 -S grantbound && adduser -u 10001 -S grantbound -G grantbound \
-  && mkdir -p /data && chown 10001:10001 /data /app
-COPY --chown=10001:10001 --from=builder /build/package.json /build/package-lock.json ./
-COPY --chown=10001:10001 --from=builder /build/node_modules ./node_modules
-COPY --chown=10001:10001 --from=builder /build/vendor ./vendor
-COPY --chown=10001:10001 --from=builder /build/packages ./packages
-COPY --chown=10001:10001 --from=builder /build/apps/web/dist ./apps/web/dist
+  && mkdir -p /data && chown 10001:10001 /data && chown root:root /app && chmod 0555 /app
+COPY --chown=root:root --from=builder /build/package.json /build/package-lock.json ./
+COPY --chown=root:root --from=builder /build/node_modules ./node_modules
+COPY --chown=root:root --from=builder /build/vendor ./vendor
+COPY --chown=root:root --from=builder /build/packages ./packages
+COPY --chown=root:root --from=builder /build/apps/web/dist ./apps/web/dist
+RUN chmod -R a-w /app && chmod 0555 /app
 
 USER 10001
 ENV NODE_ENV=production

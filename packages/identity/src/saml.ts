@@ -274,6 +274,8 @@ function parseXmlDocument(xmlInput: string): XmlElementNode {
     }
 
     const attributes: XmlAttribute[] = [];
+    const seenAttrNames = new Set<string>();
+    let seenIdAttr = false;
     let selfClosing = false;
 
     while (pos < len) {
@@ -293,6 +295,16 @@ function parseXmlDocument(xmlInput: string): XmlElementNode {
       while (pos < len && !/[\s=/>]/.test(xml[pos]!)) pos++;
       const attrName = xml.slice(attrStart, pos);
       if (!attrName) throw new Error('SAML_XML_MALFORMED: Empty attribute name.');
+      if (seenAttrNames.has(attrName)) {
+        throw new Error(`SAML_XML_DUPLICATE_ATTR: Duplicate XML attribute "${attrName}" on <${tagName}>.`);
+      }
+      seenAttrNames.add(attrName);
+      if (attrName === 'ID' || attrName === 'Id' || attrName === 'id') {
+        if (seenIdAttr) {
+          throw new Error(`SAML_XML_DUPLICATE_ATTR: Multiple ID attributes on <${tagName}>.`);
+        }
+        seenIdAttr = true;
+      }
       while (pos < len && /\s/.test(xml[pos]!)) pos++;
       if (xml[pos] !== '=') throw new Error(`SAML_XML_MALFORMED: Missing "=" for attribute ${attrName}.`);
       pos++;
@@ -936,12 +948,12 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
   }
   const inResponseTo = subjIrt ?? respIrt;
 
-  // Issuer check
+  // Issuer check: NEVER fall back to an unsigned <Response><Issuer> when <Assertion> lacks <Issuer>
   const assertionIssuerEl = firstDirectChild(assertionEl, 'Issuer');
   const responseIssuerEl = responseEl ? firstDirectChild(responseEl, 'Issuer') : undefined;
   const issuer = assertionIssuerEl
     ? getSafeTextContent(assertionIssuerEl, true)
-    : responseIssuerEl
+    : responseSigResult && responseIssuerEl
       ? getSafeTextContent(responseIssuerEl, true)
       : '';
   if (options.expectedIssuer) {
@@ -969,13 +981,26 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
     throw new Error(`SAML_ASSERTION_EXPIRED: Assertion expired at ${notOnOrAfterStr}.`);
   }
 
+  let subjNotOnOrAfterStr: string | undefined;
+  let subjNotOnOrAfterMs: number | undefined;
   if (subjectConfDataEl) {
-    const subjNotOnOrAfterStr = getAttr(subjectConfDataEl, 'NotOnOrAfter');
-    const subjNotOnOrAfterMs = parseIsoTimestamp(subjNotOnOrAfterStr, 'SubjectConfirmationData/@NotOnOrAfter');
+    subjNotOnOrAfterStr = getAttr(subjectConfDataEl, 'NotOnOrAfter');
+    subjNotOnOrAfterMs = parseIsoTimestamp(subjNotOnOrAfterStr, 'SubjectConfirmationData/@NotOnOrAfter');
     if (subjNotOnOrAfterMs !== undefined && nowMs - skewMs >= subjNotOnOrAfterMs) {
       throw new Error(`SAML_ASSERTION_EXPIRED: SubjectConfirmationData expired at ${subjNotOnOrAfterStr}.`);
     }
   }
+
+  // Fail closed when neither Conditions/@NotOnOrAfter nor SubjectConfirmationData/@NotOnOrAfter is present
+  if (notOnOrAfterMs === undefined && subjNotOnOrAfterMs === undefined) {
+    throw new Error('SAML_NOT_ON_OR_AFTER_MISSING: Verified SAML assertion must include a NotOnOrAfter expiration timestamp.');
+  }
+  const effectiveNotOnOrAfterStr =
+    notOnOrAfterMs !== undefined && subjNotOnOrAfterMs !== undefined
+      ? notOnOrAfterMs <= subjNotOnOrAfterMs
+        ? notOnOrAfterStr
+        : subjNotOnOrAfterStr
+      : (notOnOrAfterStr ?? subjNotOnOrAfterStr);
 
   const audiences: string[] = [];
   if (conditionsEl) {
@@ -1066,7 +1091,10 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
 
   const authnStmtEl = firstDirectChild(assertionEl, 'AuthnStatement');
   const sessionIndex = authnStmtEl ? getAttr(authnStmtEl, 'SessionIndex') : undefined;
-  const assertionId = getAttr(assertionEl, 'ID') ?? getAttr(assertionEl, 'Id') ?? getAttr(assertionEl, 'id') ?? '';
+  const assertionId = (getAttr(assertionEl, 'ID') ?? getAttr(assertionEl, 'Id') ?? getAttr(assertionEl, 'id') ?? '').trim();
+  if (!assertionId) {
+    throw new Error('SAML_ASSERTION_ID_MISSING: Verified SAML assertion must contain a non-empty ID attribute.');
+  }
 
   return {
     sub: nameId,
@@ -1079,7 +1107,7 @@ export function verifySaml2Response(options: VerifySaml2Options): SamlVerifiedCl
     ...(inResponseTo ? { inResponseTo } : {}),
     sessionIndex,
     notBefore: notBeforeStr,
-    notOnOrAfter: notOnOrAfterStr,
+    notOnOrAfter: effectiveNotOnOrAfterStr,
     audiences,
     attributes,
     signedElement,

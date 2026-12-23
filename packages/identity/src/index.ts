@@ -54,6 +54,7 @@ import {
   assertSafeOidcRedirectUrl,
   assertSafeOidcUrl,
   isBlockedIpAddress,
+  oidcPinnedFetch,
   type DnsResolvedAddress,
   type OidcSsrfOptions,
   type SafeOidcUrlResult,
@@ -106,6 +107,7 @@ export {
   assertSafeOidcRedirectUrl,
   assertSafeOidcUrl,
   isBlockedIpAddress,
+  oidcPinnedFetch,
   type DnsResolvedAddress,
   type OidcSsrfOptions,
   type SafeOidcUrlResult,
@@ -143,8 +145,17 @@ export interface IdentityProviderRecord {
   samlAudience?: string;
   /** Expected SAML Assertion Consumer Service (ACS) Destination URL. */
   samlAcsUrl?: string;
+  /** Explicitly opt out of requiring OIDC `email_verified === true` (legacy IdP compatibility only; defaults to false). */
+  allowUnverifiedEmail?: boolean;
+  /** Explicitly opt in to falling back to mutable `preferred_username` when `email` is absent (defaults to false). */
+  allowPreferredUsernameFallback?: boolean;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface SamlReplayStore {
+  has(assertionId: string, nowMs: number): boolean;
+  markConsumed(assertionId: string, expiresAtMs: number): void;
 }
 
 export interface SamlAuthStartResult {
@@ -203,6 +214,18 @@ export interface EnterpriseIdentityManagerOptions {
    * Optional custom DNS resolver for OIDC SSRF verification (defaults to `node:dns/promises` `lookup`).
    */
   resolveDns?: (hostname: string) => Promise<DnsResolvedAddress[]>;
+  /**
+   * Optional persistent SAML assertion replay store (backed by WorkforceStore in Control Plane).
+   */
+  samlReplayStore?: SamlReplayStore;
+  /**
+   * Opt-out flag for legacy IdPs that omit OIDC `email_verified === true`. Defaults to false (strict).
+   */
+  allowUnverifiedEmail?: boolean;
+  /**
+   * Opt-in flag for legacy IdPs requiring `preferred_username` fallback when `email` is absent. Defaults to false (strict).
+   */
+  allowPreferredUsernameFallback?: boolean;
 }
 
 interface LegacyAuthCallOptions {
@@ -338,6 +361,9 @@ export class EnterpriseIdentityManager {
   private readonly strictAuthorize: boolean;
   private readonly allowLoopbackForTest: boolean;
   private readonly resolveDns?: (hostname: string) => Promise<DnsResolvedAddress[]>;
+  private readonly allowUnverifiedEmailDefault: boolean;
+  private readonly allowPreferredUsernameFallbackDefault: boolean;
+  private samlReplayStore?: SamlReplayStore;
   private readonly discoveryCache = new Map<string, { doc: OidcDiscoveryDocument; fetchedAt: number }>();
   private readonly jwksCache = new Map<string, { keys: Array<Record<string, unknown>>; fetchedAtMs: number }>();
   private readonly seenSamlAssertions = new Map<string, number>();
@@ -353,6 +379,14 @@ export class EnterpriseIdentityManager {
     this.strictAuthorize = Boolean(options.strictAuthorize);
     this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
     this.resolveDns = options.resolveDns;
+    this.samlReplayStore = options.samlReplayStore;
+    this.allowUnverifiedEmailDefault = Boolean(options.allowUnverifiedEmail);
+    this.allowPreferredUsernameFallbackDefault = Boolean(options.allowPreferredUsernameFallback);
+  }
+
+  /** Attaches a persistent SAML assertion replay store (e.g. backed by WorkforceStore). */
+  setSamlReplayStore(store: SamlReplayStore): void {
+    this.samlReplayStore = store;
   }
 
   private getSsrfOptions(override?: OidcSsrfOptions): OidcSsrfOptions {
@@ -460,6 +494,8 @@ export class EnterpriseIdentityManager {
     samlSsoUrl?: string;
     samlAudience?: string;
     samlAcsUrl?: string;
+    allowUnverifiedEmail?: boolean;
+    allowPreferredUsernameFallback?: boolean;
     authorize?: IdentityAuthorizeHook;
     /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
     actorIsAdmin?: boolean;
@@ -497,6 +533,10 @@ export class EnterpriseIdentityManager {
       ...(input.samlSsoUrl ? { samlSsoUrl: input.samlSsoUrl } : {}),
       ...(input.samlAudience ? { samlAudience: input.samlAudience } : {}),
       ...(input.samlAcsUrl ? { samlAcsUrl: input.samlAcsUrl } : {}),
+      ...(input.allowUnverifiedEmail !== undefined ? { allowUnverifiedEmail: input.allowUnverifiedEmail } : {}),
+      ...(input.allowPreferredUsernameFallback !== undefined
+        ? { allowPreferredUsernameFallback: input.allowPreferredUsernameFallback }
+        : {}),
       createdAt: new Date().toISOString(),
     };
     this.providers.set(rec.id, rec);
@@ -520,6 +560,8 @@ export class EnterpriseIdentityManager {
       samlSsoUrl?: string;
       samlAudience?: string;
       samlAcsUrl?: string;
+      allowUnverifiedEmail?: boolean;
+      allowPreferredUsernameFallback?: boolean;
       authorize?: IdentityAuthorizeHook;
       /** @deprecated Control Plane MUST pass a Grantbound Core `authorize` hook. */
       actorIsAdmin?: boolean;
@@ -569,6 +611,12 @@ export class EnterpriseIdentityManager {
       samlSsoUrl: patch.samlSsoUrl !== undefined ? patch.samlSsoUrl : existing.samlSsoUrl,
       samlAudience: patch.samlAudience !== undefined ? patch.samlAudience : existing.samlAudience,
       samlAcsUrl: patch.samlAcsUrl !== undefined ? patch.samlAcsUrl : existing.samlAcsUrl,
+      allowUnverifiedEmail:
+        patch.allowUnverifiedEmail !== undefined ? patch.allowUnverifiedEmail : existing.allowUnverifiedEmail,
+      allowPreferredUsernameFallback:
+        patch.allowPreferredUsernameFallback !== undefined
+          ? patch.allowPreferredUsernameFallback
+          : existing.allowPreferredUsernameFallback,
       updatedAt: new Date().toISOString(),
     };
 
@@ -689,10 +737,14 @@ export class EnterpriseIdentityManager {
       return cached.doc;
     }
 
-    const res = await fetch(discoveryUrl, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-    });
+    const res = await oidcPinnedFetch(
+      discoveryUrl,
+      {
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      },
+      ssrfOpts,
+    );
     if (!res.ok) throw new Error(`OIDC_DISCOVERY_FAILED_${res.status}`);
     const doc = (await res.json()) as OidcDiscoveryDocument;
     if (!doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
@@ -748,7 +800,7 @@ export class EnterpriseIdentityManager {
   }
 
   /**
-   * Fetches OIDC UserInfo claims from the provider's `userinfo_endpoint` with DNS-pinned SSRF validation.
+   * Fetches OIDC UserInfo claims from the provider's `userinfo_endpoint` with IP-pinned SSRF protection.
    */
   async fetchOidcUserInfo(
     providerId: string,
@@ -764,14 +816,17 @@ export class EnterpriseIdentityManager {
     if (!doc.userinfo_endpoint) {
       throw new Error('OIDC_USERINFO_ENDPOINT_MISSING');
     }
-    await assertSafeOidcUrl(doc.userinfo_endpoint, ssrfOpts);
 
-    const res = await fetch(doc.userinfo_endpoint, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${accessToken}` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-    });
+    const res = await oidcPinnedFetch(
+      doc.userinfo_endpoint,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      },
+      ssrfOpts,
+    );
     if (!res.ok) throw new Error(`OIDC_USERINFO_FAILED_${res.status}`);
     return (await res.json()) as Record<string, unknown>;
   }
@@ -791,10 +846,14 @@ export class EnterpriseIdentityManager {
       }
     }
 
-    const jwksRes = await fetch(jwksUri, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-    });
+    const jwksRes = await oidcPinnedFetch(
+      jwksUri,
+      {
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      },
+      ssrfOpts,
+    );
     if (!jwksRes.ok) throw new Error(`OIDC_JWKS_FETCH_FAILED_${jwksRes.status}`);
     const jwks = (await jwksRes.json()) as { keys?: Array<Record<string, unknown>> };
     if (!jwks || !Array.isArray(jwks.keys)) {
@@ -816,6 +875,8 @@ export class EnterpriseIdentityManager {
     codeVerifier: string;
     expectedNonce: string;
     ssrfOptions?: OidcSsrfOptions;
+    allowUnverifiedEmail?: boolean;
+    allowPreferredUsernameFallback?: boolean;
   }): Promise<OidcVerifiedClaims> {
     const provider = this.providers.get(params.providerId);
     if (!provider || provider.protocol !== 'oidc' || !provider.clientId) {
@@ -824,9 +885,6 @@ export class EnterpriseIdentityManager {
     const ssrfOpts = this.getSsrfOptions(params.ssrfOptions);
     const doc = await this.discoverOidc(provider.issuerUrl, ssrfOpts);
     const clientSecret = this.decryptProviderSecret(provider.id);
-
-    // Re-validate token_endpoint right before outbound fetch (DNS-pinned SSRF check)
-    await assertSafeOidcUrl(doc.token_endpoint, ssrfOpts);
 
     const form = new URLSearchParams({
       grant_type: 'authorization_code',
@@ -837,13 +895,17 @@ export class EnterpriseIdentityManager {
     });
     if (clientSecret) form.set('client_secret', clientSecret);
 
-    const tokenRes = await fetch(doc.token_endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: form.toString(),
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    });
+    const tokenRes = await oidcPinnedFetch(
+      doc.token_endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+      },
+      ssrfOpts,
+    );
     if (!tokenRes.ok) throw new Error(`OIDC_TOKEN_EXCHANGE_FAILED_${tokenRes.status}`);
     const tokenJson = (await tokenRes.json()) as { id_token?: string; access_token?: string };
     if (!tokenJson.id_token) throw new Error('OIDC_MISSING_ID_TOKEN');
@@ -869,24 +931,58 @@ export class EnterpriseIdentityManager {
       }
     }
 
+    const idTokenSub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
+    if (!idTokenSub) {
+      throw new Error('OIDC_MISSING_SUB: ID token is missing required sub claim.');
+    }
+
+    const allowUnverifiedEmail =
+      params.allowUnverifiedEmail ?? provider.allowUnverifiedEmail ?? this.allowUnverifiedEmailDefault;
+    const allowPreferredFallback =
+      params.allowPreferredUsernameFallback ??
+      provider.allowPreferredUsernameFallback ??
+      this.allowPreferredUsernameFallbackDefault;
+
     let mergedClaims = claims;
-    const rawEmail = String(claims.email ?? claims.preferred_username ?? '').trim().toLowerCase();
-    if ((!rawEmail || !rawEmail.includes('@')) && doc.userinfo_endpoint && tokenJson.access_token) {
-      await assertSafeOidcUrl(doc.userinfo_endpoint, ssrfOpts);
-      const uiRes = await fetch(doc.userinfo_endpoint, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000),
-      });
+    const idTokenEmail = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+    const needsUserInfo =
+      (!idTokenEmail || !idTokenEmail.includes('@') || (!allowUnverifiedEmail && claims.email_verified !== true)) &&
+      Boolean(doc.userinfo_endpoint && tokenJson.access_token);
+    if (needsUserInfo && doc.userinfo_endpoint && tokenJson.access_token) {
+      const uiRes = await oidcPinnedFetch(
+        doc.userinfo_endpoint,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000),
+        },
+        ssrfOpts,
+      );
       if (uiRes.ok) {
         const uiJson = (await uiRes.json()) as Record<string, unknown>;
-        mergedClaims = { ...uiJson, ...claims };
+        const uiSub = typeof uiJson.sub === 'string' ? uiJson.sub.trim() : '';
+        if (!uiSub || uiSub !== idTokenSub) {
+          throw new Error('OIDC_USERINFO_SUB_MISMATCH: UserInfo sub claim does not match ID token sub.');
+        }
+        // Merge UserInfo claims while never allowing UserInfo to override ID token identity anchors
+        mergedClaims = { ...uiJson, ...claims, sub: idTokenSub };
+        if (claims.email_verified === undefined && uiJson.email_verified === true && (!idTokenEmail || uiJson.email === claims.email)) {
+          mergedClaims.email_verified = true;
+        }
       }
     }
 
-    const email = String(mergedClaims.email ?? mergedClaims.preferred_username ?? '').trim().toLowerCase();
+    const primaryEmail = typeof mergedClaims.email === 'string' ? mergedClaims.email.trim().toLowerCase() : '';
+    const fallbackEmail =
+      allowPreferredFallback && typeof mergedClaims.preferred_username === 'string'
+        ? mergedClaims.preferred_username.trim().toLowerCase()
+        : '';
+    const email = primaryEmail && primaryEmail.includes('@') ? primaryEmail : fallbackEmail;
     if (!email || !email.includes('@')) throw new Error('OIDC_EMAIL_CLAIM_MISSING');
+    if (!allowUnverifiedEmail && mergedClaims.email_verified !== true) {
+      throw new Error('OIDC_EMAIL_NOT_VERIFIED: OIDC identity provider did not assert email_verified === true.');
+    }
     if (this.deniedEmails.has(email)) throw new Error(`USER_DEPROVISIONED: Access denied for ${email}`);
     const domain = email.split('@')[1] ?? '';
     if (provider.emailDomains.length > 0 && !provider.emailDomains.includes(domain)) {
@@ -894,7 +990,7 @@ export class EnterpriseIdentityManager {
     }
 
     return {
-      sub: String(mergedClaims.sub ?? email),
+      sub: idTokenSub,
       email,
       name: String(mergedClaims.name ?? mergedClaims.given_name ?? email.split('@')[0]),
       groups: Array.isArray(mergedClaims.groups) ? (mergedClaims.groups as string[]).map(String) : undefined,
@@ -982,8 +1078,9 @@ export class EnterpriseIdentityManager {
 
   /**
    * Cryptographically verifies a SAML 2.0 XML Response/Assertion for a registered SAML provider.
-   * Enforces IdP X.509 certificate signature & validity dates, replay prevention (`SAML_ASSERTION_REPLAY`),
-   * `InResponseTo` pending-request validation, domain allowlist, and deprovisioned user denial.
+   * Enforces IdP X.509 certificate signature & validity dates, replay prevention (`SAML_ASSERTION_REPLAY`)
+   * across both in-memory and persistent `SamlReplayStore`, strict `InResponseTo` pending-request
+   * validation (rejecting unknown/forged IDs), domain allowlist, and deprovisioned user denial.
    */
   verifySamlResponse(params: {
     providerId: string;
@@ -1002,21 +1099,10 @@ export class EnterpriseIdentityManager {
 
     const nowMs = params.nowMs ?? Date.now();
 
-    // Check pending AuthnRequest BEFORE pruning so expired requests fail with SAML_IN_RESPONSE_TO_EXPIRED
-    if (params.expectedInResponseTo) {
-      const pending = this.pendingSamlRequests.get(params.expectedInResponseTo);
-      if (pending) {
-        if (pending.providerId !== provider.id || pending.orgId !== provider.orgId) {
-          throw new Error(
-            `SAML_IN_RESPONSE_TO_MISMATCH: Pending request "${params.expectedInResponseTo}" does not belong to provider "${provider.id}".`,
-          );
-        }
-        if (pending.expiresAtMs <= nowMs) {
-          this.pendingSamlRequests.delete(params.expectedInResponseTo);
-          throw new Error(`SAML_IN_RESPONSE_TO_EXPIRED: AuthnRequest "${params.expectedInResponseTo}" has expired.`);
-        }
-      }
-    }
+    // Snapshot pending AuthnRequest BEFORE pruning so expired requests report SAML_IN_RESPONSE_TO_EXPIRED
+    const pendingBeforePrune = params.expectedInResponseTo
+      ? this.pendingSamlRequests.get(params.expectedInResponseTo)
+      : undefined;
 
     this.pruneSamlCaches(nowMs);
 
@@ -1033,10 +1119,27 @@ export class EnterpriseIdentityManager {
       skipCertExpiryCheck: params.skipCertExpiryCheck,
     });
 
-    if (claims.assertionId) {
-      const seenExpiry = this.seenSamlAssertions.get(claims.assertionId);
-      if (seenExpiry !== undefined && seenExpiry > nowMs) {
-        throw new Error(`SAML_ASSERTION_REPLAY: SAML assertion "${claims.assertionId}" has already been consumed.`);
+    // Check assertion replay FIRST (both in-memory and persistent SamlReplayStore)
+    const seenExpiry = this.seenSamlAssertions.get(claims.assertionId);
+    if ((seenExpiry !== undefined && seenExpiry > nowMs) || this.samlReplayStore?.has(claims.assertionId, nowMs)) {
+      throw new Error(`SAML_ASSERTION_REPLAY: SAML assertion "${claims.assertionId}" has already been consumed.`);
+    }
+
+    // Fail closed if expectedInResponseTo was supplied (never silently pass unknown/forged IDs)
+    if (params.expectedInResponseTo) {
+      if (!pendingBeforePrune) {
+        throw new Error(
+          `SAML_IN_RESPONSE_TO_UNKNOWN: AuthnRequest "${params.expectedInResponseTo}" is unrecognized or already consumed.`,
+        );
+      }
+      if (pendingBeforePrune.providerId !== provider.id || pendingBeforePrune.orgId !== provider.orgId) {
+        throw new Error(
+          `SAML_IN_RESPONSE_TO_MISMATCH: Pending request "${params.expectedInResponseTo}" does not belong to provider "${provider.id}".`,
+        );
+      }
+      if (pendingBeforePrune.expiresAtMs <= nowMs) {
+        this.pendingSamlRequests.delete(params.expectedInResponseTo);
+        throw new Error(`SAML_IN_RESPONSE_TO_EXPIRED: AuthnRequest "${params.expectedInResponseTo}" has expired.`);
       }
     }
 
@@ -1048,14 +1151,14 @@ export class EnterpriseIdentityManager {
       throw new Error(`SAML_DOMAIN_NOT_ALLOWED: ${domain}`);
     }
 
-    if (claims.assertionId) {
-      const skewMs = (params.clockSkewSec ?? 60) * 1000;
-      const parsedNotOnOrAfter = claims.notOnOrAfter ? Date.parse(claims.notOnOrAfter) : NaN;
-      const expiresAtMs = Number.isFinite(parsedNotOnOrAfter)
-        ? parsedNotOnOrAfter + skewMs
-        : nowMs + SAML_REQUEST_TTL_MS;
-      this.seenSamlAssertions.set(claims.assertionId, Math.max(expiresAtMs, nowMs + 1000));
-    }
+    const skewMs = (params.clockSkewSec ?? 60) * 1000;
+    const parsedNotOnOrAfter = claims.notOnOrAfter ? Date.parse(claims.notOnOrAfter) : NaN;
+    const expiresAtMs = Math.max(
+      Number.isFinite(parsedNotOnOrAfter) ? parsedNotOnOrAfter + skewMs : nowMs + SAML_REQUEST_TTL_MS,
+      nowMs + 1000,
+    );
+    this.seenSamlAssertions.set(claims.assertionId, expiresAtMs);
+    this.samlReplayStore?.markConsumed(claims.assertionId, expiresAtMs);
 
     const consumedRequestId = params.expectedInResponseTo ?? claims.inResponseTo;
     if (consumedRequestId) {

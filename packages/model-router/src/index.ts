@@ -18,8 +18,10 @@ import {
   isLoopbackUrl,
   isMulticastOrReservedHost,
   isPrivateOrLoopbackHost,
+  resolveSafeOutboundUrl,
   sanitizeUpstreamErrorBody,
   setDefaultDnsLookup,
+  ssrfSafeFetch,
   validateOutboundUrlSync,
 } from './ssrf.js';
 
@@ -39,6 +41,8 @@ export {
   createServiceAccountJwtAssertion,
   decodeAwsEventStreamFrame,
   encodeAwsEventStreamFrame,
+  isAllowedAmbientAwsHost,
+  isAllowedAmbientGcpHost,
   resolveAwsCredentials,
   resolveGcpAccessToken,
   signAwsSigV4Headers,
@@ -54,9 +58,11 @@ export {
 export {
   redactText,
   redactValue,
+  StreamingDlpRedactor,
   DEFAULT_DLP_RULES,
   type DlpRule,
   type RedactionResult,
+  type StreamingDlpRedactorOptions,
   type ValueRedactionResult,
 } from './dlp.js';
 export {
@@ -66,11 +72,15 @@ export {
   isLoopbackUrl,
   isMulticastOrReservedHost,
   isPrivateOrLoopbackHost,
+  resolveSafeOutboundUrl,
   sanitizeUpstreamErrorBody,
   setDefaultDnsLookup,
+  ssrfSafeFetch,
   validateOutboundUrlSync,
   type DnsLookupFn,
   type OutboundUrlValidationOptions,
+  type ResolvedOutboundUrl,
+  type SsrfSafeFetchOptions,
 } from './ssrf.js';
 
 export type ModelProviderKind = 'ollama' | 'mlx' | 'vllm' | 'openai-compat' | 'anthropic' | 'gemini' | 'bedrock' | 'vertex' | 'local-sim';
@@ -181,8 +191,11 @@ export async function detectLocalProviders(): Promise<LocalProviderDetection> {
 
   const probeOllama = async () => {
     try {
-      await assertSafeOutboundUrl(`${ollamaUrl}/api/tags`, { allowHttpLoopback: true, allowPrivateVpc: false });
-      const res = await fetch(`${ollamaUrl}/api/tags`, { redirect: 'error', signal: AbortSignal.timeout(1200) });
+      const res = await ssrfSafeFetch(
+        `${ollamaUrl}/api/tags`,
+        { redirect: 'error', signal: AbortSignal.timeout(1200) },
+        { allowHttpLoopback: true, allowPrivateVpc: false },
+      );
       if (!res.ok) return { reachable: false, baseUrl: ollamaUrl, models: [] };
       const json = (await res.json()) as { models?: Array<{ name?: string }> };
       const models = (json.models ?? []).map((m) => m.name).filter((n): n is string => Boolean(n));
@@ -194,8 +207,11 @@ export async function detectLocalProviders(): Promise<LocalProviderDetection> {
 
   const probeMlx = async () => {
     try {
-      await assertSafeOutboundUrl(`${mlxUrl}/models`, { allowHttpLoopback: true, allowPrivateVpc: false });
-      const res = await fetch(`${mlxUrl}/models`, { redirect: 'error', signal: AbortSignal.timeout(1200) });
+      const res = await ssrfSafeFetch(
+        `${mlxUrl}/models`,
+        { redirect: 'error', signal: AbortSignal.timeout(1200) },
+        { allowHttpLoopback: true, allowPrivateVpc: false },
+      );
       if (!res.ok) return { reachable: false, baseUrl: mlxUrl, models: [] };
       const json = (await res.json()) as { data?: Array<{ id?: string }> };
       const models = (json.data ?? []).map((m) => m.id).filter((n): n is string => Boolean(n));
@@ -209,19 +225,32 @@ export async function detectLocalProviders(): Promise<LocalProviderDetection> {
   return { ollama, mlx };
 }
 
+export interface ModelRouterOptions {
+  /** Permit fallback to offline local-sim when endpoints are empty or removed. Defaults to false. */
+  allowSimulated?: boolean;
+}
+
 export class ModelRouter {
   private readonly endpoints = new Map<string, ModelEndpoint>();
   private defaultEndpointId?: string;
   readonly circuitBreaker: BudgetCircuitBreaker;
   private dlpRedactionTotal = 0;
+  private readonly allowSimulated: boolean;
 
-  constructor(endpoints: ModelEndpoint[] = [], circuitBreaker = new BudgetCircuitBreaker()) {
+  constructor(
+    endpoints: ModelEndpoint[] = [],
+    circuitBreaker = new BudgetCircuitBreaker(),
+    options?: ModelRouterOptions,
+  ) {
     this.circuitBreaker = circuitBreaker;
+    this.allowSimulated = Boolean(options?.allowSimulated);
     for (const ep of endpoints) {
       this.endpoints.set(ep.id, ep);
     }
     if (this.endpoints.size === 0) {
-      this.ensureFallbackSim();
+      if (options?.allowSimulated !== false && process.env.GRANTBOUND_ALLOW_SIMULATED !== 'false') {
+        this.ensureFallbackSim();
+      }
     } else {
       this.defaultEndpointId = endpoints[0]?.id;
     }
@@ -257,12 +286,14 @@ export class ModelRouter {
     }
   }
 
-  removeEndpoint(id: string): boolean {
+  removeEndpoint(id: string, options?: { allowSimulated?: boolean }): boolean {
     const existed = this.endpoints.delete(id);
     if (this.defaultEndpointId === id) {
       this.defaultEndpointId = [...this.endpoints.keys()][0];
     }
-    this.ensureFallbackSim();
+    if (options?.allowSimulated === true || this.allowSimulated) {
+      this.ensureFallbackSim();
+    }
     return existed;
   }
 
@@ -353,7 +384,10 @@ export class ModelRouter {
     return eligible[0]!;
   }
 
-  async testEndpoint(endpoint: ModelEndpoint): Promise<EndpointTestResult> {
+  async testEndpoint(
+    endpoint: ModelEndpoint,
+    options?: { allowAmbientCredentials?: boolean },
+  ): Promise<EndpointTestResult> {
     const started = Date.now();
     try {
       if (endpoint.provider === 'local-sim') {
@@ -377,10 +411,14 @@ export class ModelRouter {
         const res = await callGeminiGenerateContent(endpoint, pingMessages, [], signal);
         outText = res.text;
       } else if (endpoint.provider === 'bedrock') {
-        const res = await callBedrockConverse(endpoint, pingMessages, [], signal);
+        const res = await callBedrockConverse(endpoint, pingMessages, [], signal, {
+          allowAmbientCredentials: options?.allowAmbientCredentials,
+        });
         outText = res.text;
       } else if (endpoint.provider === 'vertex') {
-        const res = await callVertexGenerateContent(endpoint, pingMessages, [], signal);
+        const res = await callVertexGenerateContent(endpoint, pingMessages, [], signal, undefined, {
+          allowAmbientCredentials: options?.allowAmbientCredentials,
+        });
         outText = res.text;
       } else {
         const res = await this.callOpenAiCompat(endpoint, pingMessages, [], signal);
@@ -639,11 +677,11 @@ export class ModelRouter {
       endpoint.provider === 'mlx' ||
       endpoint.provider === 'vllm' ||
       (endpoint.provider === 'openai-compat' && Boolean(endpoint.sovereignVpcOnly));
-    await assertSafeOutboundUrl(targetUrl, {
+    const ssrfOpts = {
       allowHttpLoopback: isLocalOrVpcProvider,
       allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
       allowHttpPrivateVpc: isLocalOrVpcProvider && Boolean(endpoint.sovereignVpcOnly),
-    });
+    };
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (endpoint.apiKey) {
@@ -714,13 +752,17 @@ export class ModelRouter {
       }));
     }
 
-    const res = await fetch(targetUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      redirect: 'error',
-      signal,
-    });
+    const res = await ssrfSafeFetch(
+      targetUrl,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal,
+      },
+      ssrfOpts,
+    );
     if (!res.ok) {
       throw new Error(`MODEL_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
     }
@@ -887,10 +929,6 @@ export class ModelRouter {
   }> {
     const base = (endpoint.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
     const targetUrl = `${base}/v1/messages`;
-    await assertSafeOutboundUrl(targetUrl, {
-      allowHttpLoopback: false,
-      allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
-    });
 
     const systemPrompt = messages
       .filter((m) => m.role === 'system')
@@ -979,17 +1017,24 @@ export class ModelRouter {
       }));
     }
 
-    const res = await fetch(targetUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        ...(endpoint.apiKey ? { 'x-api-key': endpoint.apiKey } : {}),
+    const res = await ssrfSafeFetch(
+      targetUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'anthropic-version': '2023-06-01',
+          ...(endpoint.apiKey ? { 'x-api-key': endpoint.apiKey } : {}),
+        },
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal,
       },
-      body: JSON.stringify(body),
-      redirect: 'error',
-      signal,
-    });
+      {
+        allowHttpLoopback: false,
+        allowPrivateVpc: Boolean(endpoint.sovereignVpcOnly),
+      },
+    );
     if (!res.ok) {
       throw new Error(`ANTHROPIC_HTTP_${res.status}: ${sanitizeUpstreamErrorBody(await res.text())}`);
     }

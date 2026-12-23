@@ -1,6 +1,7 @@
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect as netConnect, isIP, type AddressInfo, type Socket } from 'node:net';
+import { Readable } from 'node:stream';
 
 /**
  * Outbound Egress Filter & SSRF / Cloud IMDS Blocker for isolated Bot Computers.
@@ -44,6 +45,8 @@ export interface EgressFilterProxyOptions {
   port?: number;
   dnsLookup?: DnsLookupFn;
   connectTimeoutMs?: number;
+  /** Ports permitted for HTTP CONNECT tunnels. Defaults to `[443]`. */
+  allowedConnectPorts?: number[];
 }
 
 const CLOUD_IMDS_HOSTS = new Set([
@@ -56,6 +59,40 @@ const CLOUD_IMDS_HOSTS = new Set([
   'fd00:ec2::254',
   'instance-data',
 ]);
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'upgrade',
+]);
+
+function stripHopByHopHeaders(
+  rawHeaders: Record<string, string | string[] | undefined>,
+): Record<string, string | string[] | undefined> {
+  const out: Record<string, string | string[] | undefined> = {};
+  const dynamicHopHeaders = new Set<string>();
+  const connHeader = rawHeaders['connection'];
+  const connValues = Array.isArray(connHeader) ? connHeader : connHeader ? [connHeader] : [];
+  for (const val of connValues) {
+    for (const token of val.split(',')) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized) dynamicHopHeaders.add(normalized);
+    }
+  }
+  for (const [key, val] of Object.entries(rawHeaders)) {
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower) || dynamicHopHeaders.has(lower)) {
+      continue;
+    }
+    out[key] = val;
+  }
+  return out;
+}
 
 function normalizeHostLiteral(host: string): string {
   return host
@@ -130,9 +167,14 @@ export function normalizeIpv6(ip6: string): string | undefined {
   return groups.map((g) => g.toString(16).padStart(4, '0')).join(':');
 }
 
+function groupsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 /**
  * Extracts an embedded IPv4 address from IPv4-mapped (`::ffff:0:0/96`),
- * IPv4-compatible (`::/96`, excluding `::` and `::1`), or NAT64 (`64:ff9b::/96`) IPv6 literals.
+ * IPv4-compatible (`::/96`, excluding `::` and `::1`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`),
+ * 6to4 (`2002::/16`), or Teredo (`2001::/32`) IPv6 literals.
  */
 function extractMappedIpv4FromGroups(
   groups: [number, number, number, number, number, number, number, number],
@@ -141,10 +183,42 @@ function extractMappedIpv4FromGroups(
   const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
   const isIpv4Compat = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && (g6 !== 0 || g7 > 1);
   const isNat64WellKnown = g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
-  if (isIpv4Mapped || isIpv4Compat || isNat64WellKnown) {
-    return `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+  const isNat64Local = g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001;
+  if (isIpv4Mapped || isIpv4Compat || isNat64WellKnown || isNat64Local) {
+    return groupsToIpv4(g6, g7);
+  }
+  if (g0 === 0x2002) {
+    return groupsToIpv4(g1, g2);
+  }
+  if (g0 === 0x2001 && g1 === 0x0000) {
+    return groupsToIpv4(g6 ^ 0xffff, g7 ^ 0xffff);
   }
   return undefined;
+}
+
+function isIpv6SpecialOrTransitionRange(
+  groups: [number, number, number, number, number, number, number, number],
+): boolean {
+  const [g0, g1, g2, g3, g4, g5] = groups;
+  // IPv6 ULA fc00::/7
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  // IPv6 link-local fe80::/10
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // IPv6 site-local fec0::/10 (deprecated)
+  if ((g0 & 0xffc0) === 0xfec0) return true;
+  // IPv6 multicast ff00::/8
+  if ((g0 & 0xff00) === 0xff00) return true;
+  // 6to4 transition prefix 2002::/16
+  if (g0 === 0x2002) return true;
+  // Teredo tunneling prefix 2001::/32
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  // NAT64 well-known prefix 64:ff9b::/96
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+  // NAT64 local-use prefix 64:ff9b:1::/48
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
+  // Discard prefix 100::/64
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  return false;
 }
 
 function isIpv4Imds(ip4: string): boolean {
@@ -199,23 +273,16 @@ export function isPrivateOrLoopbackIp(host: string): boolean {
   if (ipVer === 4) {
     return isIpv4PrivateOrLoopback(h);
   }
-  const groups = ipVer === 6 ? expandIpv6(h) : expandIpv6(h);
+  const groups = expandIpv6(h);
   if (groups) {
     const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
     // :: (unspecified) and ::1 (loopback)
     if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
       return true;
     }
+    if (isIpv6SpecialOrTransitionRange(groups)) return true;
     const mapped = extractMappedIpv4FromGroups(groups);
     if (mapped) return isIpv4PrivateOrLoopback(mapped);
-    // IPv6 ULA fc00::/7 (0xfc00..0xfdff)
-    if ((g0 & 0xfe00) === 0xfc00) return true;
-    // IPv6 link-local fe80::/10 (0xfe80..0xfebf)
-    if ((g0 & 0xffc0) === 0xfe80) return true;
-    // IPv6 site-local fec0::/10 (deprecated)
-    if ((g0 & 0xffc0) === 0xfec0) return true;
-    // IPv6 multicast ff00::/8 (0xff00..0xffff)
-    if ((g0 & 0xff00) === 0xff00) return true;
     return false;
   }
   return false;
@@ -230,6 +297,35 @@ function hostMatchesAllowlist(host: string, allowlist: readonly string[]): boole
       const suffix = p.slice(1); // ".salesforce.com"
       if (normalized === p.slice(2) || normalized.endsWith(suffix)) return true;
     } else if (normalized === p) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLoopbackOrLinkLocalIp(host: string): boolean {
+  const h = normalizeHostLiteral(host);
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
+  if (isIP(h) === 4) {
+    const parts = h.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts as [number, number, number, number];
+    return a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224;
+  }
+  const groups = expandIpv6(h);
+  if (groups) {
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+      return true;
+    }
+    const mapped = extractMappedIpv4FromGroups(groups);
+    if (mapped) return isLoopbackOrLinkLocalIp(mapped);
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    if ((g0 & 0xffc0) === 0xfec0) return true;
+    if ((g0 & 0xff00) === 0xff00) return true;
+    if (g0 === 0x2002) return true;
+    if (g0 === 0x2001 && g1 === 0x0000) return true;
+    if (g0 === 0x0064 && g1 === 0xff9b && ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 0x0001)) {
       return true;
     }
   }
@@ -273,35 +369,18 @@ export function evaluateEgressUrl(rawUrl: string, policy: EgressPolicyConfig): E
     return { allowed: true, reason: 'ALLOWLIST_MATCH', host };
   }
 
-  // internal_only: only explicitly allowlisted internal hosts
+  // internal_only: unconditionally block loopback/link-local/transition IP literals,
+  // and require allowPrivateTargets: true for RFC1918/ULA IP literals
+  if (isLoopbackOrLinkLocalIp(host)) {
+    return { allowed: false, reason: 'LOOPBACK_LINK_LOCAL_BLOCKED', host };
+  }
+  if (isIP(host) !== 0 && !policy.allowPrivateTargets && isPrivateOrLoopbackIp(host)) {
+    return { allowed: false, reason: 'PRIVATE_RFC1918_SSRF_BLOCKED', host };
+  }
   if (!hostMatchesAllowlist(host, policy.allowlistHosts)) {
     return { allowed: false, reason: 'INTERNAL_HOST_NOT_ALLOWED', host };
   }
   return { allowed: true, reason: 'INTERNAL_ALLOWLIST_MATCH', host };
-}
-
-function isLoopbackOrLinkLocalIp(host: string): boolean {
-  const h = normalizeHostLiteral(host);
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
-  if (isIP(h) === 4) {
-    const parts = h.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-    const [a, b] = parts as [number, number, number, number];
-    return a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224;
-  }
-  const groups = expandIpv6(h);
-  if (groups) {
-    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
-      return true;
-    }
-    const mapped = extractMappedIpv4FromGroups(groups);
-    if (mapped) return isLoopbackOrLinkLocalIp(mapped);
-    if ((g0 & 0xffc0) === 0xfe80) return true;
-    if ((g0 & 0xffc0) === 0xfec0) return true;
-    if ((g0 & 0xff00) === 0xff00) return true;
-  }
-  return false;
 }
 
 export async function evaluateEgressUrlWithDns(
@@ -312,7 +391,10 @@ export async function evaluateEgressUrlWithDns(
   const syncDecision = evaluateEgressUrl(rawUrl, policy);
   if (!syncDecision.allowed) return syncDecision;
   const host = syncDecision.host;
-  if (isIP(host) === 0 && (policy.mode === 'allowlist_only' || policy.mode === 'internal_only')) {
+  if (isIP(host) !== 0) {
+    return { ...syncDecision, resolvedIps: [host] };
+  }
+  if (policy.mode === 'allowlist_only' || policy.mode === 'internal_only') {
     let records: Array<{ address: string }>;
     try {
       if (options?.dnsLookup) {
@@ -344,6 +426,128 @@ export async function evaluateEgressUrlWithDns(
     return { ...syncDecision, resolvedIps };
   }
   return syncDecision;
+}
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Executes an HTTP(S) GET request pinned strictly to a pre-validated IP address
+ * (eliminating DNS-rebinding TOCTOU) while preserving TLS SNI and the original Host header.
+ * Redirects are refused (`redirect: 'error'`).
+ */
+export function pinnedEgressFetch(
+  rawUrl: string,
+  pinnedIp: string,
+  options: {
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {},
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const parsed = new URL(rawUrl);
+    const isHttps = parsed.protocol === 'https:';
+    const rawHost = normalizeHostLiteral(parsed.hostname);
+    const family: 4 | 6 = isIP(pinnedIp) === 6 ? 6 : 4;
+    const signal = options.signal;
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Request aborted'));
+      return;
+    }
+
+    const pinnedLookup = (
+      _hostname: string,
+      lookupOpts: unknown,
+      cb: (...args: unknown[]) => void,
+    ) => {
+      const wantsAll =
+        typeof lookupOpts === 'object' && lookupOpts !== null && Boolean((lookupOpts as { all?: boolean }).all);
+      if (wantsAll) {
+        cb(null, [{ address: pinnedIp, family }]);
+      } else {
+        cb(null, pinnedIp, family);
+      }
+    };
+
+    const reqFn = isHttps ? httpsRequest : httpRequest;
+    let settled = false;
+    const onAbort = () => {
+      const err = signal?.reason instanceof Error ? signal.reason : new Error('Request aborted');
+      req.destroy(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+
+    const req = reqFn(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'GET',
+        timeout: options.timeoutMs ?? 10_000,
+        headers: {
+          ...options.headers,
+          Host: parsed.host,
+        },
+        lookup: pinnedLookup as unknown as Parameters<typeof httpRequest>[0] extends infer O
+          ? O extends { lookup?: infer L }
+            ? L
+            : never
+          : never,
+        ...(isHttps && isIP(rawHost) === 0 ? { servername: rawHost } : {}),
+      },
+      (incoming) => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        const status = incoming.statusCode ?? 500;
+        if (REDIRECT_STATUSES.has(status) && incoming.headers.location) {
+          incoming.destroy();
+          if (!settled) {
+            settled = true;
+            reject(new Error(`EGRESS_REDIRECT_DENIED: Unexpected HTTP ${status} redirect.`));
+          }
+          return;
+        }
+        const resHeaders = new Headers();
+        for (const [k, v] of Object.entries(incoming.headers)) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) resHeaders.append(k, item);
+          } else {
+            resHeaders.append(k, v);
+          }
+        }
+        const body = NULL_BODY_STATUSES.has(status)
+          ? null
+          : (Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>);
+        if (body === null) incoming.resume();
+        if (!settled) {
+          settled = true;
+          resolve(new Response(body, { status, statusText: incoming.statusMessage ?? '', headers: resHeaders }));
+        }
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('EGRESS_FETCH_TIMEOUT'));
+    });
+
+    req.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.end();
+  });
 }
 
 function parseConnectAuthority(authority: string): { host: string; port: number; urlHost: string } | undefined {
@@ -392,6 +596,7 @@ export class EgressFilterProxyServer {
   private readonly bindPort: number;
   private readonly dnsLookup?: DnsLookupFn;
   private readonly connectTimeoutMs: number;
+  private readonly allowedConnectPorts: Set<number>;
   private server?: Server;
   private _proxyUrl?: string;
   private readonly activeSockets = new Set<Socket>();
@@ -402,6 +607,7 @@ export class EgressFilterProxyServer {
       this.bindHost = '127.0.0.1';
       this.bindPort = 0;
       this.connectTimeoutMs = 10_000;
+      this.allowedConnectPorts = new Set([443]);
     } else {
       this.policy = policyOrOptions.policy ?? { mode: 'deny_all', allowlistHosts: [] };
       this.getPolicyFn = policyOrOptions.getPolicy;
@@ -410,6 +616,11 @@ export class EgressFilterProxyServer {
       this.bindPort = policyOrOptions.port ?? 0;
       this.dnsLookup = policyOrOptions.dnsLookup;
       this.connectTimeoutMs = policyOrOptions.connectTimeoutMs ?? 10_000;
+      const ports =
+        policyOrOptions.allowedConnectPorts && policyOrOptions.allowedConnectPorts.length > 0
+          ? policyOrOptions.allowedConnectPorts
+          : [443];
+      this.allowedConnectPorts = new Set(ports);
     }
   }
 
@@ -533,13 +744,13 @@ export class EgressFilterProxyServer {
       return;
     }
 
-    const headers: Record<string, string | string[] | undefined> = { ...req.headers };
-    delete headers['proxy-connection'];
-    delete headers['proxy-authorization'];
+    // Strip RFC 9110 §7.6.1 hop-by-hop headers (plus any Connection-nominated headers)
+    const headers = stripHopByHopHeaders(req.headers);
     headers.host = parsed.host;
 
-    const pinnedIp = !this.dnsLookup && decision.resolvedIps?.[0] ? decision.resolvedIps[0] : undefined;
+    const pinnedIp = decision.resolvedIps?.[0];
     const requestFn = parsed.protocol === 'https:' ? httpsRequest : httpRequest;
+    const rawHost = normalizeHostLiteral(parsed.hostname);
     const upstreamReq = requestFn(
       {
         protocol: parsed.protocol,
@@ -549,16 +760,27 @@ export class EgressFilterProxyServer {
         method,
         headers,
         timeout: this.connectTimeoutMs,
+        ...(parsed.protocol === 'https:' && isIP(rawHost) === 0 ? { servername: rawHost } : {}),
         ...(pinnedIp
           ? {
-              lookup: (_hostname, _opts, cb) => {
-                cb(null, pinnedIp, isIP(pinnedIp) === 6 ? 6 : 4);
+              lookup: (_hostname, lookupOpts, cb) => {
+                const family = isIP(pinnedIp) === 6 ? 6 : 4;
+                const wantsAll =
+                  typeof lookupOpts === 'object' && lookupOpts !== null && Boolean((lookupOpts as { all?: boolean }).all);
+                if (wantsAll) {
+                  (cb as unknown as (err: null, addrs: Array<{ address: string; family: number }>) => void)(null, [
+                    { address: pinnedIp, family },
+                  ]);
+                } else {
+                  cb(null, pinnedIp, family);
+                }
               },
             }
           : {}),
       },
       (upstreamRes) => {
-        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        const cleanResHeaders = stripHopByHopHeaders(upstreamRes.headers);
+        res.writeHead(upstreamRes.statusCode ?? 502, cleanResHeaders);
         upstreamRes.pipe(res);
       },
     );
@@ -596,6 +818,25 @@ export class EgressFilterProxyServer {
     }
 
     const targetUrl = `https://${parsed.urlHost}:${parsed.port}/`;
+    if (!this.allowedConnectPorts.has(parsed.port)) {
+      const portDecision: EgressDecision = {
+        allowed: false,
+        reason: `CONNECT_PORT_DENIED:${parsed.port}`,
+        host: normalizeHostLiteral(parsed.host),
+      };
+      this.onAudit?.({
+        at: new Date().toISOString(),
+        method: 'CONNECT',
+        targetUrl,
+        decision: portDecision,
+      });
+      clientSocket.write(
+        `HTTP/1.1 403 Forbidden\r\nX-Grantbound-Egress-Reason: ${portDecision.reason}\r\nConnection: close\r\n\r\n`,
+      );
+      clientSocket.destroy();
+      return;
+    }
+
     const decision = await evaluateEgressUrlWithDns(targetUrl, this.currentPolicy(), {
       dnsLookup: this.dnsLookup,
     });
@@ -614,7 +855,7 @@ export class EgressFilterProxyServer {
       return;
     }
 
-    const connectHost = !this.dnsLookup && decision.resolvedIps?.[0] ? decision.resolvedIps[0] : parsed.host;
+    const connectHost = decision.resolvedIps?.[0] ?? parsed.host;
     const upstreamSocket = netConnect({
       host: connectHost,
       port: parsed.port,

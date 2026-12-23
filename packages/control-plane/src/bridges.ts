@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { verifyJwtWithJwks } from '@grantbound/workforce-identity';
+import { ssrfSafeFetch } from '@grantbound/workforce-model-router';
 import { loadSmtpConfigFromEnv, sendMailViaSmtp } from './mail.js';
 import type { WorkforceEngine } from './runtime.js';
 import type {
@@ -11,6 +12,14 @@ import type {
   PendingApproval,
   WorkforceUser,
 } from './types.js';
+
+function bridgePinnedFetch(url: string, init?: RequestInit): Promise<Response> {
+  return ssrfSafeFetch(url, init, {
+    allowHttpLoopback: false,
+    allowPrivateVpc: false,
+    maxRedirects: 0,
+  });
+}
 
 export interface CreateBridgeInput {
   id?: string;
@@ -342,11 +351,25 @@ export function buildTelegramInlineKeyboard(
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   for (const ap of approvals) {
     const binding = mintCardBinding(ap);
-    const shortBinding = binding.slice(0, 16);
-    const gbApprove = `gb:a:${ap.requestId}:${shortBinding}`;
-    const gbDeny = `gb:d:${ap.requestId}:${shortBinding}`;
-    const approveData = gbApprove.length <= 64 ? gbApprove : `a:${ap.requestId}:${shortBinding}`;
-    const denyData = gbDeny.length <= 64 ? gbDeny : `d:${ap.requestId}:${shortBinding}`;
+    // M-7: Always carry at least 128 bits of HMAC (32 hex chars, or 22 base64url chars if needed for Telegram's 64-byte cap)
+    const hex128 = binding.slice(0, 32);
+    const b64_128 = Buffer.from(hex128, 'hex').toString('base64url');
+    const gbApprove = `gb:a:${ap.requestId}:${hex128}`;
+    const gbDeny = `gb:d:${ap.requestId}:${hex128}`;
+    const shortApprove = `a:${ap.requestId}:${hex128}`;
+    const shortDeny = `d:${ap.requestId}:${hex128}`;
+    const approveData =
+      gbApprove.length <= 64
+        ? gbApprove
+        : shortApprove.length <= 64
+          ? shortApprove
+          : `a:${ap.requestId}:${b64_128}`;
+    const denyData =
+      gbDeny.length <= 64
+        ? gbDeny
+        : shortDeny.length <= 64
+          ? shortDeny
+          : `d:${ap.requestId}:${b64_128}`;
     rows.push([
       { text: `✓ Approve (${ap.capability.slice(0, 24)})`, callback_data: approveData },
       { text: '✕ Deny', callback_data: denyData },
@@ -764,10 +787,24 @@ export class MessagingBridgeManager {
     inputHash: string,
     candidate?: string,
   ): boolean {
-    if (!candidate || !/^[0-9a-f]+$/i.test(candidate)) return false;
-    const expected = this.mintCardBinding(bridgeId, requestId, inputHash);
-    if (candidate.length < 16 || candidate.length > expected.length) return false;
-    return timingSafeCompareUtf8(expected.slice(0, candidate.length), candidate.toLowerCase());
+    if (!candidate) return false;
+    const expectedHex = this.mintCardBinding(bridgeId, requestId, inputHash).toLowerCase();
+    // 1. Hex-encoded HMAC truncation: require >= 32 hex chars (>= 128 bits)
+    if (/^[0-9a-f]+$/i.test(candidate)) {
+      if (candidate.length < 32 || candidate.length > expectedHex.length) return false;
+      return timingSafeCompareUtf8(expectedHex.slice(0, candidate.length), candidate.toLowerCase());
+    }
+    // 2. Base64url-encoded 128-bit+ HMAC truncation (used by Telegram 64-byte callback_data): require >= 22 chars (>= 128 bits)
+    if (/^[A-Za-z0-9_-]+$/.test(candidate)) {
+      const expectedB64 = Buffer.from(expectedHex, 'hex').toString('base64url');
+      if (candidate.length < 22 || candidate.length > expectedB64.length) return false;
+      const expected128B64 = Buffer.from(expectedHex.slice(0, 32), 'hex').toString('base64url');
+      if (candidate.length === expected128B64.length) {
+        return timingSafeCompareUtf8(expected128B64, candidate);
+      }
+      return timingSafeCompareUtf8(expectedB64.slice(0, candidate.length), candidate);
+    }
+    return false;
   }
 
   private recordSlackDedup(key: string): boolean {
@@ -984,7 +1021,7 @@ export class MessagingBridgeManager {
       const botToken = await this.resolveSecretAsync(id, cfg.botTokenSecretName);
       if (!botToken) return { ok: false, provider: 'slack', detail: 'Missing Slack Bot Token (xoxb-...).' };
       try {
-        const res = await fetch('https://slack.com/api/auth.test', {
+        const res = await bridgePinnedFetch('https://slack.com/api/auth.test', {
           method: 'POST',
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
@@ -1032,7 +1069,7 @@ export class MessagingBridgeManager {
         return { ok: false, provider: 'telegram', detail: 'Missing or invalid Telegram Bot Token.' };
       }
       try {
-        const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
+        const res = await bridgePinnedFetch(`https://api.telegram.org/bot${botToken}/getMe`, {
           redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         });
@@ -1065,7 +1102,7 @@ export class MessagingBridgeManager {
         };
       }
       try {
-        const res = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(cfg.appId)}`, {
+        const res = await bridgePinnedFetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(cfg.appId)}`, {
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
           signal: AbortSignal.timeout(15_000),
@@ -1111,7 +1148,7 @@ export class MessagingBridgeManager {
     if (process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) return [];
     const botToken = await this.resolveSecretAsync(id, cfg.botTokenSecretName);
     if (!botToken) return [];
-    const res = await fetch(
+    const res = await bridgePinnedFetch(
       'https://slack.com/api/conversations.list?types=public_channel,private_channel&exclude_archived=true&limit=200',
       {
         headers: { Authorization: `Bearer ${botToken}` },
@@ -1201,7 +1238,7 @@ export class MessagingBridgeManager {
     const st = this.getStats(bridgeId);
     st.stopped = false;
     try {
-      const openRes = await fetch('https://slack.com/api/apps.connections.open', {
+      const openRes = await bridgePinnedFetch('https://slack.com/api/apps.connections.open', {
         method: 'POST',
         headers: { Authorization: `Bearer ${appToken}`, 'Content-Type': 'application/x-www-form-urlencoded' },
         redirect: 'error',
@@ -1311,9 +1348,12 @@ export class MessagingBridgeManager {
     externalChannelId: string,
     opts: { isExternal: boolean; isDirectMessage: boolean },
   ): string {
-    if (cfg.targetChannelId) {
+    // H-6: NEVER route external bridge senders into an existing internal targetChannelId
+    // (which contains internal channel history and memories). Isolate external senders into a
+    // dedicated guest bridge channel with memoryScope: 'none' and requireApprovalForAllWrites: true.
+    if (cfg.targetChannelId && !opts.isExternal) {
       const pinned = this.engine.store.getChannel(cfg.targetChannelId, this.engine.orgId);
-      if (pinned && !(opts.isExternal && pinned.kind === 'direct')) {
+      if (pinned) {
         return pinned.id;
       }
     }
@@ -1336,7 +1376,8 @@ export class MessagingBridgeManager {
 
     // Shared Slack/Teams/Email/Telegram/WhatsApp channels & external intake ALWAYS map to an isolated bridge room with memoryScope: 'none'
     const sanitizedExt = externalChannelId.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 40) || 'ext';
-    const bridgeRoomId = `ch_bridge_${cfg.id.slice(0, 24)}_${sanitizedExt}`;
+    const roomPrefix = cfg.targetChannelId && opts.isExternal ? 'ch_bridge_guest_' : 'ch_bridge_';
+    const bridgeRoomId = `${roomPrefix}${cfg.id.slice(0, 24)}_${sanitizedExt}`;
     const existingRoom = this.engine.store.getChannel(bridgeRoomId, this.engine.orgId);
     if (existingRoom) {
       if (!opts.isExternal && !existingRoom.memberUserIds.includes(actor.id)) {
@@ -1359,8 +1400,8 @@ export class MessagingBridgeManager {
       memberUserIds: [actor.id],
       botIds: [cfg.botId],
       permissions: {
-        approvalPolicy: 'any_member' as const,
-        allowBotHandoffs: true,
+        approvalPolicy: 'admins_only' as const,
+        allowBotHandoffs: false,
         memoryScope: 'none' as const,
         requireApprovalForAllWrites: true,
       },
@@ -1463,7 +1504,7 @@ export class MessagingBridgeManager {
       !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND
     ) {
       try {
-        const uRes = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(event.user)}`, {
+        const uRes = await bridgePinnedFetch(`https://slack.com/api/users.info?user=${encodeURIComponent(event.user)}`, {
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
           signal: AbortSignal.timeout(15_000),
@@ -1513,7 +1554,7 @@ export class MessagingBridgeManager {
     // Post back to Slack channel/thread when running with a live Slack Bot Token
     if (botToken && botToken.startsWith('xoxb-') && !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND) {
       try {
-        const postRes = await fetch('https://slack.com/api/chat.postMessage', {
+        const postRes = await bridgePinnedFetch('https://slack.com/api/chat.postMessage', {
           method: 'POST',
           headers: { Authorization: `Bearer ${botToken}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1622,7 +1663,7 @@ export class MessagingBridgeManager {
       !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND
     ) {
       try {
-        const uRes = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(userObj.id)}`, {
+        const uRes = await bridgePinnedFetch(`https://slack.com/api/users.info?user=${encodeURIComponent(userObj.id)}`, {
           headers: { Authorization: `Bearer ${botToken}` },
           redirect: 'error',
           signal: AbortSignal.timeout(15_000),
@@ -1682,7 +1723,7 @@ export class MessagingBridgeManager {
       !process.env.GRANTBOUND_DISABLE_BRIDGE_OUTBOUND
     ) {
       try {
-        await fetch(responseUrl, {
+        await bridgePinnedFetch(responseUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ replace_original: true, text: responseBody.text }),
@@ -1705,7 +1746,7 @@ export class MessagingBridgeManager {
     if (this.teamsJwksCache && Date.now() - this.teamsJwksCache.fetchedAtMs < 6 * 3600_000) {
       return this.teamsJwksCache.jwks;
     }
-    const oidcRes = await fetch('https://login.botframework.com/v1/.well-known/openidconfiguration', {
+    const oidcRes = await bridgePinnedFetch('https://login.botframework.com/v1/.well-known/openidconfiguration', {
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
@@ -1714,7 +1755,7 @@ export class MessagingBridgeManager {
     if (!oidc.jwks_uri || !oidc.jwks_uri.startsWith('https://')) {
       throw new Error('TEAMS_OIDC_MISSING_JWKS_URI');
     }
-    const jwksRes = await fetch(oidc.jwks_uri, {
+    const jwksRes = await bridgePinnedFetch(oidc.jwks_uri, {
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
@@ -1819,7 +1860,7 @@ export class MessagingBridgeManager {
     }
 
     const tenant = cfg.tenantId && /^[a-zA-Z0-9._-]+$/.test(cfg.tenantId) ? cfg.tenantId : 'botframework.com';
-    const tokenRes = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`, {
+    const tokenRes = await bridgePinnedFetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -1854,7 +1895,7 @@ export class MessagingBridgeManager {
       const token = await this.getTeamsAccessToken(cfg);
       if (!token) return undefined;
       const baseSvc = serviceUrl.replace(/\/$/, '');
-      const res = await fetch(
+      const res = await bridgePinnedFetch(
         `${baseSvc}/v3/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(memberId)}`,
         {
           headers: { Authorization: `Bearer ${token}` },
@@ -1881,7 +1922,7 @@ export class MessagingBridgeManager {
     const token = await this.getTeamsAccessToken(cfg);
     if (!token) return;
     const baseSvc = serviceUrl.replace(/\/$/, '');
-    const res = await fetch(`${baseSvc}/v3/conversations/${encodeURIComponent(conversationId)}/activities`, {
+    const res = await bridgePinnedFetch(`${baseSvc}/v3/conversations/${encodeURIComponent(conversationId)}/activities`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -2119,6 +2160,10 @@ export class MessagingBridgeManager {
       body?: string;
       messageId?: string;
       inReplyTo?: string;
+      dkim?: string;
+      spf?: string;
+      authResults?: { dkim?: string; spf?: string };
+      emailAuthVerified?: boolean;
     };
     try {
       payload = JSON.parse(rawBody) as typeof payload;
@@ -2153,16 +2198,27 @@ export class MessagingBridgeManager {
       return { status: 200, body: { ok: true, ignored: 'empty_message' } };
     }
 
-    const resolved = this.resolveSenderIdentity(cfg, senderEmail, fromRaw);
+    // H-6: Never trust an unverified email `From:` header to map into an internal user's private 1:1 DM.
+    // Require explicit cryptographic email authentication (`dkim === 'pass' && spf === 'pass'`) from the
+    // authenticated mail relay before treating the sender as a verified internal workspace user.
+    const dkimResult = String(payload.dkim ?? payload.authResults?.dkim ?? '').trim().toLowerCase();
+    const spfResult = String(payload.spf ?? payload.authResults?.spf ?? '').trim().toLowerCase();
+    const emailAuthPassed =
+      (dkimResult === 'pass' && spfResult === 'pass') || payload.emailAuthVerified === true;
+
+    const resolved = emailAuthPassed
+      ? this.resolveSenderIdentity(cfg, senderEmail, fromRaw)
+      : this.resolveSenderIdentity(cfg, undefined, fromRaw);
     if ('deniedReason' in resolved) {
       return { status: 403, body: { ok: false, error: 'sender_denied', detail: resolved.deniedReason } };
     }
 
+    const isExternalEmail = !emailAuthPassed || resolved.isExternal;
     const inReplyTo = typeof payload.inReplyTo === 'string' ? payload.inReplyTo.trim() : undefined;
     const externalRoomKey = inReplyTo ? `${senderEmail}_${inReplyTo}` : senderEmail;
     const targetChannelId = this.resolveTargetChannel(cfg, resolved.user, externalRoomKey, {
-      isExternal: resolved.isExternal,
-      isDirectMessage: !resolved.isExternal,
+      isExternal: isExternalEmail,
+      isDirectMessage: !isExternalEmail,
     });
     // Inbound email webhooks always carry untrusted external mail content (spoofable From/forwarded payloads)
     this.engine.armChannelGuardrail(
@@ -2227,7 +2283,7 @@ export class MessagingBridgeManager {
     if (!/^[0-9A-Za-z:_-]+$/.test(botToken)) {
       throw new Error('Invalid Telegram bot token format');
     }
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+    const res = await bridgePinnedFetch(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -2468,7 +2524,7 @@ export class MessagingBridgeManager {
     accessToken: string,
     payload: Record<string, unknown>,
   ): Promise<void> {
-    const res = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`, {
+    const res = await bridgePinnedFetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,

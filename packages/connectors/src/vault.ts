@@ -737,10 +737,31 @@ export class KmsSecretBroker {
     throw new Error('KMS_AUTH_FAILED: No AWS credentials available.');
   }
 
+  private validateAllowTargets(allowTargets: string[]): string[] {
+    if (!Array.isArray(allowTargets) || allowTargets.length === 0) {
+      throw new Error('KMS_INVALID_ALLOW_TARGET: allowTargets must be a non-empty array of explicit target identifiers.');
+    }
+    const cleaned: string[] = [];
+    for (const raw of allowTargets) {
+      const t = typeof raw === 'string' ? raw.trim() : '';
+      if (!t) {
+        throw new Error('KMS_INVALID_ALLOW_TARGET: allowTargets entries must be non-empty strings.');
+      }
+      if (t === '*' || t === ':*') {
+        throw new Error(
+          'KMS_INVALID_ALLOW_TARGET: Global wildcard "*" allowTargets is forbidden; scope secrets to explicit targets (e.g. "mcp:slack", "model:id").',
+        );
+      }
+      cleaned.push(t);
+    }
+    return cleaned;
+  }
+
   private assertTargetAuthorized(rec: SecretRecord, target: string): void {
     const permitted = rec.allowTargets.some((pattern) => {
-      if (pattern === '*' || pattern === target) return true;
-      if (pattern.endsWith(':*') && target.startsWith(pattern.slice(0, -1))) return true;
+      if (pattern === '*' || pattern === ':*') return false;
+      if (pattern === target) return true;
+      if (pattern.endsWith(':*') && pattern.length > 2 && target.startsWith(pattern.slice(0, -1))) return true;
       return false;
     });
     if (!permitted) {
@@ -776,11 +797,12 @@ export class KmsSecretBroker {
         `KMS_ASYNC_REQUIRED: Provider "${this.provider}" requires setSecretAsync() for remote KMS envelope encryption.`,
       );
     }
+    const validatedTargets = this.validateAllowTargets(allowTargets);
     const enc = this.encryptWithKey(this.keyMaterial, orgId, name, plaintextValue);
     const rec: SecretRecord = {
       name,
       orgId,
-      allowTargets: [...allowTargets],
+      allowTargets: validatedTargets,
       envelope: {
         provider: this.provider,
         keyId: this.keyId,
@@ -1131,6 +1153,7 @@ export class KmsSecretBroker {
     if (this.provider === 'local-aes256') {
       return this.setSecret(orgId, name, plaintextValue, allowTargets);
     }
+    const validatedTargets = this.validateAllowTargets(allowTargets);
     const { dek, wrappedDek, keyId } = await this.generateAndWrapDek(orgId, name);
     try {
       const enc = this.encryptWithKey(dek, orgId, name, plaintextValue);
@@ -1142,7 +1165,7 @@ export class KmsSecretBroker {
       const rec: SecretRecord = {
         name,
         orgId,
-        allowTargets: [...allowTargets],
+        allowTargets: validatedTargets,
         envelope: {
           provider: this.provider,
           keyId,

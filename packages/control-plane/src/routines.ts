@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { WorkforceEngine } from './runtime.js';
+import { assertSafeRegexPattern } from './sandbox.js';
 import type { RoutineMode, RoutineOnlyIfRule, RoutineThreadRouting } from './types.js';
 
 export type RoutineTriggerKind = 'interval' | 'cron' | 'webhook';
@@ -32,6 +33,8 @@ export interface RoutineDefinition {
   createdAt: string;
 }
 
+const FORBIDDEN_FIELD_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function extractFieldValue(payload: unknown, field: string): unknown {
   if (!field || field === '*') {
     return typeof payload === 'string' ? payload : JSON.stringify(payload ?? '');
@@ -48,7 +51,8 @@ function extractFieldValue(payload: unknown, field: string): unknown {
   const parts = field.split('.').filter(Boolean);
   let cur: unknown = obj;
   for (const part of parts) {
-    if (cur && typeof cur === 'object' && part in (cur as Record<string, unknown>)) {
+    if (FORBIDDEN_FIELD_SEGMENTS.has(part)) return undefined;
+    if (cur && typeof cur === 'object' && Object.prototype.hasOwnProperty.call(cur, part)) {
       cur = (cur as Record<string, unknown>)[part];
     } else {
       return undefined;
@@ -125,10 +129,10 @@ export async function evaluateRoutineOnlyIf(
     if (target.length > 160) {
       return { matched: false, reason: 'ONLY_IF_REGEX_TOO_LONG_FAIL_CLOSED' };
     }
-    // Reject catastrophic-backtracking patterns (nested quantifiers, backreferences, or quantified overlapping groups)
-    const isUnsafeRegex =
-      /(\([^)]*[+*?]\)[+*?{])|(\([^)]*\|[^)]*\)[+*?{])|(\\[1-9])|(\{[0-9]{3,})/.test(target);
-    if (isUnsafeRegex) {
+    // H-16: Share hardened ReDoS detector with workspace_grep
+    try {
+      assertSafeRegexPattern(target);
+    } catch {
       return { matched: false, reason: 'ONLY_IF_UNSAFE_REGEX_FAIL_CLOSED' };
     }
     try {
@@ -672,7 +676,11 @@ export class RoutineScheduler {
       let goalCompleted = false;
       if (r.untilCriteria) {
         const replyText = res.botReplies.map((m) => m.content).join('\n');
-        if (replyText.includes('[GOAL_MET]')) {
+        const isTainted =
+          r.triggerKind === 'webhook' ||
+          webhookPayload !== undefined ||
+          Boolean(this.engine.store.getChannelGuardrail(targetChannelId, r.orgId)?.armed);
+        if (replyText.includes('[GOAL_MET]') && !isTainted) {
           goalCompleted = true;
           r.goalCompletedAt = new Date().toISOString();
           r.enabled = false;

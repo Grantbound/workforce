@@ -46,6 +46,138 @@ const MAX_CHECKPOINT_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB RAM cap
  * - Captures pre-write checkpoints for every mutation (persisted when hook is provided).
  * - Routes deletions into versioned `.grantbound-trash/` (never irreversible bulk rm).
  */
+const PROTECTED_ALWAYS_SEGMENTS = new Set(['.grantbound-trash', '.harness']);
+const PROTECTED_WRITE_SEGMENTS = new Set([
+  '.grantbound',
+  '.grantbound-trash',
+  '.harness',
+  '.git',
+  'skills',
+  'agents.md',
+]);
+
+/**
+ * Validates that a user/agent-supplied regular expression cannot trigger
+ * catastrophic backtracking (ReDoS) in JavaScript's backtracking RegExp engine.
+ * Rejects nested quantifiers, quantified alternations `(a|aa)+`, repeated unbounded wildcards `.*.*`,
+ * backreferences, excessive quantifier counts, and large repetition bounds.
+ */
+export function assertSafeRegexPattern(pattern: string): void {
+  if (!pattern) throw new Error('GREP_EMPTY_QUERY: Search query must not be empty.');
+  if (pattern.length > 200) throw new Error('GREP_PATTERN_TOO_LONG: Search pattern must be <= 200 characters.');
+
+  // Track group stack to detect nested quantifiers, quantified alternations, and excessive nesting
+  const groupStack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  let totalQuantifiers = 0;
+  let lastTokenWasQuantifier = false;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      const next = pattern[i + 1] ?? '';
+      if (!inCharClass && /^[1-9]$/.test(next)) {
+        throw new Error('GREP_UNSAFE_REGEX: Regex backreferences are not allowed.');
+      }
+      lastTokenWasQuantifier = false;
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+    if (ch === '(') {
+      if (groupStack.length >= 4) {
+        throw new Error('GREP_UNSAFE_REGEX: Excessive regex group nesting depth.');
+      }
+      groupStack.push({ hasQuantifier: false, hasAlternation: false });
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+    if (ch === '|') {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasAlternation = true;
+      }
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+    if (ch === ')') {
+      const closed = groupStack.pop();
+      // Inspect if the closed group is immediately quantified (ignoring lazy `?` only if preceded by quantifier)
+      const next = pattern[i + 1] ?? '';
+      const isQuantified = next === '*' || next === '+' || next === '?' || next === '{';
+      if (closed && isQuantified) {
+        if (closed.hasQuantifier) {
+          throw new Error('GREP_UNSAFE_REGEX: Nested quantifiers are not allowed.');
+        }
+        if (closed.hasAlternation && next !== '?') {
+          throw new Error('GREP_UNSAFE_REGEX: Quantified alternation groups are not allowed.');
+        }
+      }
+      // Propagate inner quantifier/alternation status up to enclosing group
+      if (closed && groupStack.length > 0) {
+        const parent = groupStack[groupStack.length - 1]!;
+        if (closed.hasQuantifier || isQuantified) parent.hasQuantifier = true;
+        if (closed.hasAlternation) parent.hasAlternation = true;
+      }
+      lastTokenWasQuantifier = false;
+      continue;
+    }
+    if (ch === '*' || ch === '+' || ch === '?' || ch === '{') {
+      if (ch === '?' && lastTokenWasQuantifier) {
+        // Non-greedy modifier (e.g. `*?`, `+?`) on a single quantifier — ensure it isn't followed by another quantifier
+        const next = pattern[i + 1] ?? '';
+        if (next === '*' || next === '+' || next === '?' || next === '{') {
+          throw new Error('GREP_UNSAFE_REGEX: Nested quantifiers are not allowed.');
+        }
+        continue;
+      }
+      if (lastTokenWasQuantifier) {
+        throw new Error('GREP_UNSAFE_REGEX: Nested quantifiers are not allowed.');
+      }
+      if (ch === '{') {
+        const braceMatch = pattern.slice(i).match(/^\{(\d+)(?:,(\d*))?\}/);
+        if (braceMatch) {
+          const min = Number.parseInt(braceMatch[1]!, 10);
+          const hasComma = braceMatch[0]!.includes(',');
+          const max = braceMatch[2] ? Number.parseInt(braceMatch[2], 10) : undefined;
+          if (min > 50 || (max !== undefined && max > 100) || (hasComma && max === undefined && min > 10)) {
+            throw new Error('GREP_UNSAFE_REGEX: Repetition bounds are too large.');
+          }
+          i += braceMatch[0]!.length - 1;
+        }
+      }
+      totalQuantifiers++;
+      if (totalQuantifiers > 12) {
+        throw new Error('GREP_UNSAFE_REGEX: Excessive number of quantifiers in regex.');
+      }
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasQuantifier = true;
+      }
+      lastTokenWasQuantifier = true;
+      continue;
+    }
+    lastTokenWasQuantifier = false;
+  }
+
+  // Reject repeated unbounded wildcard/class quantifiers that cause quadratic/polynomial backtracking (e.g. `.*.*`, `.+.+`, `\w+.*\w+`)
+  const unboundedWildcard = String.raw`(?:\.|\\[sSwWdD]|\[[^\]]+\])(?:[+*]|\{\d+,\s*\d*\})\??`;
+  if (new RegExp(`${unboundedWildcard}[^()]{0,12}${unboundedWildcard}`).test(pattern)) {
+    throw new Error('GREP_UNSAFE_REGEX: Repeated unbounded wildcards are not allowed.');
+  }
+  if (/\{[0-9]{3,}\}/.test(pattern)) {
+    throw new Error('GREP_UNSAFE_REGEX: Unbounded or oversized repetition counts are not allowed.');
+  }
+}
+
 export class BotWorkspaceSandbox {
   private readonly baseDir: string;
   private readonly checkpoints = new Map<string, { cp: FileCheckpoint; bytes: number }>();
@@ -87,7 +219,7 @@ export class BotWorkspaceSandbox {
     return realpathSync(dir);
   }
 
-  private resolveSafePath(root: string, relPath: string): string {
+  private resolveSafePath(root: string, relPath: string, mode: 'read' | 'write' = 'read'): string {
     if (!relPath || relPath.startsWith('/') || relPath.startsWith('\\') || relPath.includes('\0') || relPath.includes('\\')) {
       throw new Error(`SANDBOX_PATH_DENIED: Invalid relative path "${relPath}"`);
     }
@@ -99,11 +231,21 @@ export class BotWorkspaceSandbox {
     }
 
     const segments = rel.split(sep).filter(Boolean);
-    if (segments[0] === '.grantbound-trash') {
+    const lowerSegments = segments.map((s) => s.toLowerCase());
+    if (lowerSegments[0] === '.grantbound-trash' || lowerSegments.includes('.grantbound-trash')) {
       throw new Error('SANDBOX_TRASH_DENIED: Direct access to .grantbound-trash is forbidden.');
     }
-    if (segments[0] === '.harness') {
+    if (lowerSegments[0] === '.harness' || lowerSegments.includes('.harness')) {
       throw new Error('SANDBOX_HARNESS_DENIED: Direct access to internal .harness runtime state is forbidden.');
+    }
+    if (mode === 'write') {
+      for (const segLower of lowerSegments) {
+        if (PROTECTED_WRITE_SEGMENTS.has(segLower)) {
+          throw new Error(
+            `SANDBOX_PROTECTED_PATH_DENIED: Modifying or deleting protected harness/config path "${relPath}" is forbidden.`,
+          );
+        }
+      }
     }
 
     // Walk every existing segment from root to target and reject any symlink or canonical escape
@@ -143,7 +285,7 @@ export class BotWorkspaceSandbox {
     maxEntries = 500,
   ): Array<{ path: string; sizeBytes: number; modifiedAt: string }> {
     const root = this.sandboxRoot(botId, scopeKey);
-    const startDir = relDir && relDir !== '.' ? this.resolveSafePath(root, relDir) : root;
+    const startDir = relDir && relDir !== '.' ? this.resolveSafePath(root, relDir, 'read') : root;
     if (!existsSync(startDir)) return [];
     const stStart = lstatSync(startDir);
     if (stStart.isSymbolicLink() || !stStart.isDirectory()) {
@@ -154,11 +296,13 @@ export class BotWorkspaceSandbox {
       if (out.length >= maxEntries) return;
       for (const entry of readdirSync(absDir, { withFileTypes: true })) {
         if (out.length >= maxEntries) return;
-        if (entry.name === '.grantbound-trash' || entry.name === '.harness') continue;
+        if (PROTECTED_ALWAYS_SEGMENTS.has(entry.name.toLowerCase())) continue;
         if (entry.isSymbolicLink()) continue;
         const absChild = resolve(absDir, entry.name);
         const rel = relative(root, absChild).split(sep).join('/');
-        if (!rel || rel.startsWith('..') || rel.startsWith('.grantbound-trash') || rel.startsWith('.harness')) continue;
+        if (!rel || rel.startsWith('..')) continue;
+        const relFirstLower = rel.split('/')[0]?.toLowerCase() ?? '';
+        if (PROTECTED_ALWAYS_SEGMENTS.has(relFirstLower)) continue;
         if (entry.isDirectory()) {
           walk(absChild);
         } else if (entry.isFile()) {
@@ -174,7 +318,7 @@ export class BotWorkspaceSandbox {
 
   readFile(botId: string, scopeKey: string, relPath: string): string {
     const root = this.sandboxRoot(botId, scopeKey);
-    const target = this.resolveSafePath(root, relPath);
+    const target = this.resolveSafePath(root, relPath, 'read');
     if (!existsSync(target)) {
       throw new Error(`FILE_NOT_FOUND: ${relPath}`);
     }
@@ -193,7 +337,7 @@ export class BotWorkspaceSandbox {
       throw new Error(`SANDBOX_FILE_TOO_LARGE: Content exceeds ${MAX_SANDBOX_FILE_BYTES} bytes limit.`);
     }
     const root = this.sandboxRoot(botId, scopeKey);
-    const target = this.resolveSafePath(root, relPath);
+    const target = this.resolveSafePath(root, relPath, 'write');
     const existedBefore = existsSync(target);
     let previousContent: string | undefined;
     if (existedBefore) {
@@ -218,7 +362,7 @@ export class BotWorkspaceSandbox {
 
     mkdirSync(dirname(target), { recursive: true });
     // Re-verify canonical parent after mkdirSync
-    this.resolveSafePath(root, relPath);
+    this.resolveSafePath(root, relPath, 'write');
     writeFileSync(target, content, 'utf8');
     return { path: relPath, checkpointId: checkpoint.id };
   }
@@ -232,7 +376,7 @@ export class BotWorkspaceSandbox {
     relPath: string,
   ): { path: string; trashedPath: string; checkpointId: string } {
     const root = this.sandboxRoot(botId, scopeKey);
-    const target = this.resolveSafePath(root, relPath);
+    const target = this.resolveSafePath(root, relPath, 'write');
     if (!existsSync(target)) {
       throw new Error(`FILE_NOT_FOUND: ${relPath}`);
     }
@@ -272,7 +416,7 @@ export class BotWorkspaceSandbox {
       throw new Error(`CHECKPOINT_NOT_FOUND: ${checkpointId}`);
     }
     const root = this.sandboxRoot(botId, scopeKey);
-    const target = this.resolveSafePath(root, cp.relPath);
+    const target = this.resolveSafePath(root, cp.relPath, 'write');
     if (cp.existedBefore && cp.previousContent !== undefined) {
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, cp.previousContent, 'utf8');
@@ -307,6 +451,9 @@ export class BotWorkspaceSandbox {
     if (!oldText) {
       throw new Error('EDIT_INVALID_TARGET: oldText must be a non-empty string.');
     }
+    // C-2: Validate write permission before reading so protected harness paths always fail immediately.
+    const root = this.sandboxRoot(botId, scopeKey);
+    this.resolveSafePath(root, relPath, 'write');
     const existing = this.readFile(botId, scopeKey, relPath);
     const occurrences = existing.split(oldText).length - 1;
     if (occurrences === 0) {
@@ -338,14 +485,12 @@ export class BotWorkspaceSandbox {
     const pattern = String(query ?? '');
     if (!pattern) throw new Error('GREP_EMPTY_QUERY: Search query must not be empty.');
     if (pattern.length > 200) throw new Error('GREP_PATTERN_TOO_LONG: Search pattern must be <= 200 characters.');
+    const MAX_GREP_LINE_CHARS = 4096;
     let matcher: (line: string) => boolean;
     if (options?.isRegex) {
-      // Reject catastrophic nested quantifiers (ReDoS protection)
-      if (/(\([^)]*[+*][^)]*\)|\[[^\]]+\][+*])[+*?]|\{[0-9]{3,}\}/.test(pattern)) {
-        throw new Error('GREP_UNSAFE_REGEX: Nested quantifiers or unbounded repetitions are not allowed.');
-      }
+      assertSafeRegexPattern(pattern);
       const re = new RegExp(pattern, options.caseSensitive ? '' : 'i');
-      matcher = (line) => re.test(line);
+      matcher = (line) => re.test(line.length > MAX_GREP_LINE_CHARS ? line.slice(0, MAX_GREP_LINE_CHARS) : line);
     } else if (options?.caseSensitive) {
       matcher = (line) => line.includes(pattern);
     } else {
@@ -565,7 +710,7 @@ export class BotWorkspaceSandbox {
     let restoredFiles = 0;
     let skippedFiles = 0;
     for (const entry of parsed.entries) {
-      const target = this.resolveSafePath(root, entry.path);
+      const target = this.resolveSafePath(root, entry.path, 'write');
       if (!options?.overwrite && existsSync(target)) {
         skippedFiles += 1;
         continue;
@@ -575,7 +720,7 @@ export class BotWorkspaceSandbox {
         this.writeFile(botId, scopeKey, entry.path, buf.toString('utf8'));
       } else {
         mkdirSync(dirname(target), { recursive: true });
-        this.resolveSafePath(root, entry.path);
+        this.resolveSafePath(root, entry.path, 'write');
         writeFileSync(target, buf);
       }
       restoredFiles += 1;

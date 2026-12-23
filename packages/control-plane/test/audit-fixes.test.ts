@@ -601,11 +601,26 @@ test('Audit-6: /readyz JSON probe, /state webhookSecret stripping, OAuth/push SS
       signingSecret: 'email-hook-secret-123',
       targetChannelId: ch.id,
     });
+    // H-6: Unverified From: admin@acme.test without DKIM/SPF pass MUST fail closed under deny policy (prevents email DM spoofing)
+    const spoofedEmail = await engine.bridges.handleEmailInbound(
+      emailBridge.id,
+      JSON.stringify({
+        from: 'admin@acme.test',
+        subject: 'Spoofed Incident',
+        text: 'Fake message without DKIM/SPF',
+        messageId: '<spoof-42@acme.test>',
+      }),
+      { 'x-grantbound-bridge-secret': 'email-hook-secret-123' },
+    );
+    assert.equal(spoofedEmail.status, 403);
+
     const emailPayload = JSON.stringify({
       from: 'admin@acme.test',
       subject: 'Incident #42',
       text: 'Database latency spike detected',
       messageId: '<msg-42@acme.test>',
+      dkim: 'pass',
+      spf: 'pass',
     });
     const firstEmail = await engine.bridges.handleEmailInbound(emailBridge.id, emailPayload, {
       'x-grantbound-bridge-secret': 'email-hook-secret-123',

@@ -163,8 +163,41 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
             return checkPermission(actor, 'cp.admin.users');
           }
           return checkPermission(actor, 'cp.member.write');
-        case 'update_bot':
-        case 'share_bot':
+        case 'update_bot': {
+          const bot = resolveBot(engine, p);
+          // H-9: Modifying rolePrompt, modelEndpointId, egressAllowlist, egressPolicy, or capabilities requires explicit human approval
+          if (
+            p.rolePrompt !== undefined ||
+            p.modelEndpointId !== undefined ||
+            p.egressAllowlist !== undefined ||
+            p.egressPolicy !== undefined ||
+            p.allowedCapabilities !== undefined
+          ) {
+            return {
+              allowed: false,
+              reason:
+                'USE_HIGH_RISK_ACTION: Modifying rolePrompt, modelEndpointId, egressAllowlist, egressPolicy, or allowedCapabilities requires explicit confirmation via workforce_admin_high_risk (update_bot_security).',
+            };
+          }
+          return checkPermission(actor, 'cp.owner.bot_manage', {
+            isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
+          });
+        }
+        case 'share_bot': {
+          const targetType = p.targetType === 'user' || p.targetType === 'group' ? p.targetType : 'org';
+          // H-9: Org-wide sharing requires explicit human approval
+          if (targetType === 'org') {
+            return {
+              allowed: false,
+              reason:
+                'USE_HIGH_RISK_ACTION: Org-wide bot sharing requires explicit confirmation via workforce_admin_high_risk (share_bot_org).',
+            };
+          }
+          const bot = resolveBot(engine, p);
+          return checkPermission(actor, 'cp.owner.bot_manage', {
+            isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
+          });
+        }
         case 'unshare_bot': {
           const bot = resolveBot(engine, p);
           return checkPermission(actor, 'cp.owner.bot_manage', {
@@ -189,20 +222,39 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
             isResourceOwner: Boolean(r && r.ownerUserId === actor.id),
           });
         }
-        case 'grant_connector':
+        case 'grant_connector': {
+          const bot = resolveBot(engine, p);
+          const connectorId = asString(p.connectorId);
+          const conn = connectorId ? engine.connectors.getConnector(connectorId) : undefined;
+          // H-9: Enabling a disabled workspace connector requires explicit confirmation via workforce_admin_high_risk
+          if (p.enableIfDisabled === true || (conn && !conn.enabled)) {
+            return {
+              allowed: false,
+              reason:
+                'USE_HIGH_RISK_ACTION: Enabling a disabled connector requires explicit confirmation via workforce_admin_high_risk (grant_connector_enable).',
+            };
+          }
+          return checkPermission(actor, 'cp.owner.connector_grant', {
+            isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
+          });
+        }
         case 'revoke_connector': {
           const bot = resolveBot(engine, p);
           return checkPermission(actor, 'cp.owner.connector_grant', {
             isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
           });
         }
-        case 'register_mcp':
-          return checkPermission(actor, 'cp.admin.connectors_mcp');
-        case 'configure_bridge':
         case 'toggle_bridge':
           return checkPermission(actor, 'cp.admin.bridges');
-        default:
+        default: {
+          if (input.action === 'register_mcp' || input.action === 'configure_bridge') {
+            return {
+              allowed: false,
+              reason: `USE_HIGH_RISK_ACTION: ${input.action} requires explicit confirmation via workforce_admin_high_risk.`,
+            };
+          }
           return { allowed: false, reason: `UNKNOWN_ROUTINE_ACTION:${input.action}` };
+        }
       }
     }
 
@@ -245,12 +297,19 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
       case 'delete_team':
         return checkPermission(actor, 'cp.admin.users');
       case 'update_bot_security':
+      case 'share_bot_org':
       case 'delete_bot': {
         const bot = resolveBot(engine, p);
         return checkPermission(actor, 'cp.owner.bot_manage', {
           isResourceOwner: Boolean(bot && bot.ownerUserId === actor.id),
         });
       }
+      case 'grant_connector_enable':
+        return checkPermission(actor, 'cp.admin.connectors_mcp');
+      case 'register_mcp':
+        return checkPermission(actor, 'cp.admin.connectors_mcp');
+      case 'configure_bridge':
+        return checkPermission(actor, 'cp.admin.bridges');
       case 'pause_bot':
       case 'resume_bot': {
         const bot = resolveBot(engine, p);
@@ -481,13 +540,11 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
         case 'update_bot': {
           const bot = resolveBot(engine, p);
           if (!bot) throw new Error('BOT_NOT_FOUND: Specify a valid botId or slug.');
-          // Routine tier only updates non-security metadata (capabilities/egress belong to update_bot_security)
+          // Routine tier only updates non-security metadata (rolePrompt/modelEndpointId/capabilities/egress belong to update_bot_security)
           const updated = engine.updateBot(bot.id, actor.id, {
             name: asString(p.name) || undefined,
-            rolePrompt: p.rolePrompt !== undefined ? String(p.rolePrompt) : undefined,
             kind: p.kind === 'specialist' || p.kind === 'personal' ? p.kind : undefined,
             dailyBudgetUsd: typeof p.dailyBudgetUsd === 'number' ? p.dailyBudgetUsd : undefined,
-            modelEndpointId: p.modelEndpointId !== undefined ? (p.modelEndpointId ? String(p.modelEndpointId) : null) : undefined,
           });
           return { ok: true, botId: updated.id, name: updated.name, kind: updated.kind, dailyBudgetUsd: updated.dailyBudgetUsd };
         }
@@ -495,7 +552,10 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
           const bot = resolveBot(engine, p);
           if (!bot) throw new Error('BOT_NOT_FOUND');
           const targetType = p.targetType === 'user' || p.targetType === 'group' ? p.targetType : 'org';
-          const targetId = targetType === 'org' ? engine.orgId : asString(p.targetId);
+          if (targetType === 'org') {
+            throw new Error('USE_HIGH_RISK_ACTION: Org-wide bot sharing requires workforce_admin_high_risk (share_bot_org).');
+          }
+          const targetId = asString(p.targetId);
           if (!targetId) throw new Error('VALIDATION_ERROR: targetId is required when sharing with a user or group.');
           const share = engine.shareBot({
             botId: bot.id,
@@ -583,7 +643,8 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
             maxDailyUsd: typeof p.maxDailyUsd === 'number' ? p.maxDailyUsd : undefined,
             enabled: typeof p.enabled === 'boolean' ? p.enabled : undefined,
           });
-          return { ok: true, routine: updated };
+          const { webhookSecret: _secret, ...safeRoutine } = updated;
+          return { ok: true, routine: safeRoutine };
         }
         case 'set_routine_enabled': {
           const rid = asString(p.routineId);
@@ -596,8 +657,9 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
           const bot = resolveBot(engine, p);
           const connectorId = asString(p.connectorId);
           if (!bot || !connectorId) throw new Error('VALIDATION_ERROR: botId and connectorId are required.');
+          // H-9: Routine tier NEVER enables a disabled connector (must use workforce_admin_high_risk:grant_connector_enable)
           engine.connectors.grantConnectorToBot(bot.id, connectorId, {
-            enableIfDisabled: engine.kernel.isOrgAdmin(actor),
+            enableIfDisabled: false,
             allowedTools: asStringArray(p.allowedTools),
           });
           engine.persistConnectorsState();
@@ -610,47 +672,6 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
           engine.connectors.revokeConnectorFromBot(bot.id, connectorId);
           engine.persistConnectorsState();
           return { ok: true, botId: bot.id, connectorId, granted: false };
-        }
-        case 'register_mcp': {
-          const id = asString(p.id);
-          const name = asString(p.name);
-          const url = asString(p.url) || asString(p.baseUrl);
-          if (!id || !name || !url) throw new Error('VALIDATION_ERROR: id, name, and url are required.');
-          const def = engine.connectors.registerCustomMcpServer({ id, name, url, tools: [] });
-          engine.persistConnectorsState();
-          return { ok: true, connectorId: def.id, name: def.name };
-        }
-        case 'configure_bridge': {
-          const bot = resolveBot(engine, p);
-          if (!bot) throw new Error('BOT_NOT_FOUND');
-          const rawProvider = asString(p.provider) || 'slack';
-          if (
-            rawProvider !== 'slack' &&
-            rawProvider !== 'teams' &&
-            rawProvider !== 'email' &&
-            rawProvider !== 'telegram' &&
-            rawProvider !== 'whatsapp'
-          ) {
-            throw new Error(`VALIDATION_ERROR: Unsupported bridge provider "${rawProvider}".`);
-          }
-          const snap = engine.bridges.configureBridge({
-            id: asString(p.bridgeId) || undefined,
-            provider: rawProvider,
-            botId: bot.id,
-            name: asString(p.name) || undefined,
-            mode:
-              p.mode === 'events_api' ||
-              p.mode === 'socket_mode' ||
-              p.mode === 'bot_framework' ||
-              p.mode === 'webhook'
-                ? p.mode
-                : undefined,
-            externalSenderPolicy: p.externalSenderPolicy === 'guardrail_p50' ? 'guardrail_p50' : 'deny',
-            externalChannelAllowlist: asStringArray(p.externalChannelAllowlist),
-            appId: asString(p.appId) || undefined,
-            tenantId: asString(p.tenantId) || undefined,
-          });
-          return { ok: true, bridge: snap };
         }
         case 'toggle_bridge': {
           const bridgeId = asString(p.bridgeId);
@@ -803,6 +824,9 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
               ? p.egressPolicy
               : undefined;
           const updated = engine.updateBot(bot.id, actor.id, {
+            rolePrompt: p.rolePrompt !== undefined ? String(p.rolePrompt) : undefined,
+            modelEndpointId:
+              p.modelEndpointId !== undefined ? (p.modelEndpointId ? String(p.modelEndpointId) : null) : undefined,
             allowedCapabilities: asStringArray(p.allowedCapabilities),
             egressPolicy,
             egressAllowlist: asStringArray(p.egressAllowlist),
@@ -814,6 +838,69 @@ export function createWorkforceAdminHandlers(engine: WorkforceEngine): Workforce
             egressPolicy: updated.egressPolicy,
             egressAllowlist: updated.egressAllowlist,
           };
+        }
+        case 'share_bot_org': {
+          const bot = resolveBot(engine, p);
+          if (!bot) throw new Error('BOT_NOT_FOUND');
+          const share = engine.shareBot({
+            botId: bot.id,
+            targetType: 'org',
+            targetId: engine.orgId,
+            grantedByUserId: actor.id,
+          });
+          return { ok: true, share };
+        }
+        case 'grant_connector_enable': {
+          const bot = resolveBot(engine, p);
+          const connectorId = asString(p.connectorId);
+          if (!bot || !connectorId) throw new Error('VALIDATION_ERROR: botId and connectorId are required.');
+          engine.connectors.grantConnectorToBot(bot.id, connectorId, {
+            enableIfDisabled: engine.kernel.isOrgAdmin(actor),
+            allowedTools: asStringArray(p.allowedTools),
+          });
+          engine.persistConnectorsState();
+          return { ok: true, botId: bot.id, connectorId, granted: true };
+        }
+        case 'register_mcp': {
+          const id = asString(p.id);
+          const name = asString(p.name);
+          const url = asString(p.url) || asString(p.baseUrl);
+          if (!id || !name || !url) throw new Error('VALIDATION_ERROR: id, name, and url are required.');
+          const def = engine.connectors.registerCustomMcpServer({ id, name, url, tools: [] });
+          engine.persistConnectorsState();
+          return { ok: true, connectorId: def.id, name: def.name };
+        }
+        case 'configure_bridge': {
+          const bot = resolveBot(engine, p);
+          if (!bot) throw new Error('BOT_NOT_FOUND');
+          const rawProvider = asString(p.provider) || 'slack';
+          if (
+            rawProvider !== 'slack' &&
+            rawProvider !== 'teams' &&
+            rawProvider !== 'email' &&
+            rawProvider !== 'telegram' &&
+            rawProvider !== 'whatsapp'
+          ) {
+            throw new Error(`VALIDATION_ERROR: Unsupported bridge provider "${rawProvider}".`);
+          }
+          const snap = engine.bridges.configureBridge({
+            id: asString(p.bridgeId) || undefined,
+            provider: rawProvider,
+            botId: bot.id,
+            name: asString(p.name) || undefined,
+            mode:
+              p.mode === 'events_api' ||
+              p.mode === 'socket_mode' ||
+              p.mode === 'bot_framework' ||
+              p.mode === 'webhook'
+                ? p.mode
+                : undefined,
+            externalSenderPolicy: p.externalSenderPolicy === 'guardrail_p50' ? 'guardrail_p50' : 'deny',
+            externalChannelAllowlist: asStringArray(p.externalChannelAllowlist),
+            appId: asString(p.appId) || undefined,
+            tenantId: asString(p.tenantId) || undefined,
+          });
+          return { ok: true, bridge: snap };
         }
         case 'pause_bot': {
           const bot = resolveBot(engine, p);

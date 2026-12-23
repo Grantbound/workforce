@@ -708,6 +708,7 @@ CREATE TABLE IF NOT EXISTS ws_run_checkpoints (
   provenance_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   initiator_kind TEXT NOT NULL DEFAULT 'person',
   credential_kind TEXT NOT NULL DEFAULT 'local_session',
+  metadata_json JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_run_checkpoints_run ON ws_run_checkpoints (org_id, run_id);
@@ -1131,7 +1132,18 @@ export class PostgresWorkforceStore {
     }));
   }
 
-  async deletePushSubscription(endpoint: string): Promise<void> {
+  async deletePushSubscription(endpoint: string, orgId?: string, userId?: string): Promise<void> {
+    if (orgId && userId) {
+      await this.pool.query(
+        'DELETE FROM ws_push_subscriptions WHERE endpoint = $1 AND org_id = $2 AND user_id = $3',
+        [endpoint, orgId, userId],
+      );
+      return;
+    }
+    if (orgId) {
+      await this.pool.query('DELETE FROM ws_push_subscriptions WHERE endpoint = $1 AND org_id = $2', [endpoint, orgId]);
+      return;
+    }
     await this.pool.query('DELETE FROM ws_push_subscriptions WHERE endpoint = $1', [endpoint]);
   }
 

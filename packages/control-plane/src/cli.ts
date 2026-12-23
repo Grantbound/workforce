@@ -1184,7 +1184,7 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     const env = engine.createEncryptedBackup(key);
-    writeFileSync(outFile, JSON.stringify(env, null, 2), 'utf8');
+    writeFileSync(outFile, JSON.stringify(env, null, 2), { encoding: 'utf8', mode: 0o600 });
     console.log(`Encrypted backup written to ${outFile}`);
     engine.close();
     return;

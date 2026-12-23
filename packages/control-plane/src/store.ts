@@ -838,6 +838,7 @@ export class WorkforceStore {
       this.ensureColumn('ws_pending_approvals', 'initiator_kind', "TEXT NOT NULL DEFAULT 'person'");
       this.ensureColumn('ws_pending_approvals', 'credential_kind', "TEXT NOT NULL DEFAULT 'local_session'");
       this.ensureColumn('ws_messages', 'attachments_json', 'TEXT');
+      this.ensureColumn('ws_run_checkpoints', 'metadata_json', 'TEXT');
 
       this.db.exec('PRAGMA user_version = 7');
     });
@@ -1725,12 +1726,23 @@ export class WorkforceStore {
     provenance?: string[];
     initiatorKind: string;
     credentialKind: string;
+    readOnlyMode?: boolean;
+    budgetPolicy?: { maxDailyUsd?: number; maxDailyTokens?: number };
+    attenuatedCapabilities?: string[];
     createdAt?: string;
   }): void {
+    const metadata =
+      cp.readOnlyMode !== undefined || cp.budgetPolicy !== undefined || cp.attenuatedCapabilities !== undefined
+        ? JSON.stringify({
+            ...(cp.readOnlyMode !== undefined ? { readOnlyMode: Boolean(cp.readOnlyMode) } : {}),
+            ...(cp.budgetPolicy !== undefined ? { budgetPolicy: cp.budgetPolicy } : {}),
+            ...(cp.attenuatedCapabilities !== undefined ? { attenuatedCapabilities: cp.attenuatedCapabilities } : {}),
+          })
+        : null;
     this.stmt(
       `INSERT OR REPLACE INTO ws_run_checkpoints
-       (request_id, run_id, org_id, channel_id, bot_id, actor_user_id, tool_call_id, messages_json, provenance_json, initiator_kind, credential_kind, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (request_id, run_id, org_id, channel_id, bot_id, actor_user_id, tool_call_id, messages_json, provenance_json, initiator_kind, credential_kind, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       cp.requestId,
       cp.runId,
@@ -1743,6 +1755,7 @@ export class WorkforceStore {
       JSON.stringify(cp.provenance ?? []),
       cp.initiatorKind,
       cp.credentialKind,
+      metadata,
       cp.createdAt ?? new Date().toISOString(),
     );
   }
@@ -1763,6 +1776,9 @@ export class WorkforceStore {
         provenance: string[];
         initiatorKind: string;
         credentialKind: string;
+        readOnlyMode?: boolean;
+        budgetPolicy?: { maxDailyUsd?: number; maxDailyTokens?: number };
+        attenuatedCapabilities?: string[];
         createdAt: string;
       }
     | undefined {
@@ -1771,6 +1787,18 @@ export class WorkforceStore {
       orgId,
     ) as Record<string, unknown> | undefined;
     if (!r) return undefined;
+    let meta: {
+      readOnlyMode?: boolean;
+      budgetPolicy?: { maxDailyUsd?: number; maxDailyTokens?: number };
+      attenuatedCapabilities?: string[];
+    } = {};
+    if (typeof r.metadata_json === 'string' && r.metadata_json.trim()) {
+      try {
+        meta = JSON.parse(r.metadata_json) as typeof meta;
+      } catch {
+        meta = {};
+      }
+    }
     return {
       requestId: String(r.request_id),
       runId: String(r.run_id),
@@ -1783,6 +1811,9 @@ export class WorkforceStore {
       provenance: JSON.parse(String(r.provenance_json ?? '[]')) as string[],
       initiatorKind: String(r.initiator_kind ?? 'person'),
       credentialKind: String(r.credential_kind ?? 'local_session'),
+      ...(meta.readOnlyMode !== undefined ? { readOnlyMode: Boolean(meta.readOnlyMode) } : {}),
+      ...(meta.budgetPolicy ? { budgetPolicy: meta.budgetPolicy } : {}),
+      ...(Array.isArray(meta.attenuatedCapabilities) ? { attenuatedCapabilities: meta.attenuatedCapabilities } : {}),
       createdAt: String(r.created_at),
     };
   }

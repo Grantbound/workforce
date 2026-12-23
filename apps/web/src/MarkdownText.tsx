@@ -13,13 +13,29 @@ function getHostname(url: string): string {
   }
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_ATTACHMENT_IMAGE_RE =
+  /^\/api\/v1\/orgs\/[A-Za-z0-9._-]+\/channels\/[A-Za-z0-9._-]+\/attachments\/[A-Za-z0-9._-]+$/;
+const SAFE_ICON_IMAGE_RE = /^\/icons\/[A-Za-z0-9._/-]+$/;
+
+export function isSafeAutoLoadImageSrc(src: string): boolean {
+  const trimmed = src.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.includes('..') || trimmed.includes('\\')) {
+    return false;
+  }
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) return true;
+  if (SAFE_ATTACHMENT_IMAGE_RE.test(trimmed)) return true;
+  if (SAFE_ICON_IMAGE_RE.test(trimmed)) return true;
+  return false;
+}
+
 function ExternalImageGate(props: { alt: string; src: string }) {
   const [loaded, setLoaded] = useState(false);
   const trimmed = props.src.trim();
-  const isDataOrRelative =
-    trimmed.startsWith('data:image/') || trimmed.startsWith('/') || trimmed.startsWith('./');
 
-  if (isDataOrRelative) {
+  // M-2: Only auto-load strictly allowlisted local attachment/icon paths and base64 raster data URIs.
+  // Protocol-relative `//evil.test/...`, `data:image/svg+xml`, and arbitrary relative paths are NEVER auto-loaded.
+  if (isSafeAutoLoadImageSrc(trimmed)) {
     return (
       <img
         src={trimmed}
@@ -28,7 +44,10 @@ function ExternalImageGate(props: { alt: string; src: string }) {
       />
     );
   }
-  if (!trimmed.toLowerCase().startsWith('https://') && !trimmed.toLowerCase().startsWith('http://')) {
+  if (
+    trimmed.startsWith('//') ||
+    (!trimmed.toLowerCase().startsWith('https://') && !trimmed.toLowerCase().startsWith('http://'))
+  ) {
     return <span>{props.alt}</span>;
   }
   if (!loaded) {
@@ -68,28 +87,67 @@ function isTableStart(lines: string[], i: number): boolean {
   );
 }
 
-function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
+/**
+ * H-16: Linear-time O(n) scanner for Markdown `![alt](url)` and `[label](url)` tokens
+ * supporting balanced parentheses inside URLs without nested-quantifier regex backtracking.
+ */
+function scanMarkdownLinkOrImage(
+  text: string,
+  start: number,
+): { isImage: boolean; label: string; url: string; end: number } | null {
+  const isImage = text[start] === '!' && text[start + 1] === '[';
+  const openBracket = isImage ? start + 1 : start;
+  if (text[openBracket] !== '[') return null;
+
+  const closeBracket = text.indexOf(']', openBracket + 1);
+  if (closeBracket === -1 || text[closeBracket + 1] !== '(') return null;
+  if (!isImage && closeBracket === openBracket + 1) return null; // empty link label
+
+  let pos = closeBracket + 2;
+  let parenDepth = 0;
+  while (pos < text.length) {
+    const ch = text[pos]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') return null;
+    if (ch === '(') {
+      parenDepth += 1;
+      if (parenDepth > 8) return null;
+    } else if (ch === ')') {
+      if (parenDepth === 0) {
+        if (pos === closeBracket + 2) return null; // empty URL
+        return {
+          isImage,
+          label: text.slice(openBracket + 1, closeBracket),
+          url: text.slice(closeBracket + 2, pos),
+          end: pos + 1,
+        };
+      }
+      parenDepth -= 1;
+    }
+    pos += 1;
+  }
+  return null;
+}
+
+// Non-link inline formatting tokens strictly free of nested quantifiers (O(n) linear matching)
+const INLINE_FORMAT_RE =
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?<![a-zA-Z0-9_])_[^_\n]+_(?![a-zA-Z0-9_]))/g;
+
+function renderInlineFormattingOnly(text: string, keyPrefix: string, depth: number): ReactNode[] {
+  if (!text) return [];
   if (depth > 4) return [text];
   const nodes: ReactNode[] = [];
-  // Matches: ![alt](url), `code`, **bold**, __bold__, ~~strike~~, *italic*, _italic_, [label](url)
-  const tokenRe =
-    /(!\[[^\]]*\]\((?:[^()\s]+|\([^()\s]*\))+\)|`[^`]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?<![a-zA-Z0-9_])_[^_\n]+_(?![a-zA-Z0-9_])|\[[^\]]+\]\((?:[^()\s]+|\([^()\s]*\))+\))/g;
+  INLINE_FORMAT_RE.lastIndex = 0;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
 
-  while ((match = tokenRe.exec(text)) !== null) {
+  while ((match = INLINE_FORMAT_RE.exec(text)) !== null) {
     if (match.index > lastIndex) {
       nodes.push(text.slice(lastIndex, match.index));
     }
     const tok = match[0];
-    const key = `${keyPrefix}-${idx++}`;
-    if (tok.startsWith('![')) {
-      const closeBracket = tok.indexOf('](');
-      const alt = tok.slice(2, closeBracket);
-      const src = tok.slice(closeBracket + 2, -1);
-      nodes.push(<ExternalImageGate key={key} alt={alt} src={src} />);
-    } else if (tok.startsWith('`') && tok.endsWith('`')) {
+    const key = `${keyPrefix}-f${idx++}`;
+    if (tok.startsWith('`') && tok.endsWith('`')) {
       nodes.push(
         <code key={key} className="md-inline-code">
           {tok.slice(1, -1)}
@@ -101,19 +159,6 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
       nodes.push(<del key={key}>{renderInline(tok.slice(2, -2), key, depth + 1)}</del>);
     } else if ((tok.startsWith('*') && tok.endsWith('*')) || (tok.startsWith('_') && tok.endsWith('_'))) {
       nodes.push(<em key={key}>{renderInline(tok.slice(1, -1), key, depth + 1)}</em>);
-    } else if (tok.startsWith('[')) {
-      const closeBracket = tok.indexOf('](');
-      const label = tok.slice(1, closeBracket);
-      const href = tok.slice(closeBracket + 2, -1);
-      if (isSafeHref(href)) {
-        nodes.push(
-          <a key={key} href={href} target="_blank" rel="noopener noreferrer" className="md-link">
-            {renderInline(label, key, depth + 1)}
-          </a>,
-        );
-      } else {
-        nodes.push(renderInline(label, key, depth + 1));
-      }
     } else {
       nodes.push(tok);
     }
@@ -122,6 +167,55 @@ function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
 
   if (lastIndex < text.length) {
     nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
+function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
+  if (depth > 4) return [text];
+  const nodes: ReactNode[] = [];
+  let i = 0;
+  let plainStart = 0;
+  let idx = 0;
+
+  while (i < text.length) {
+    const ch = text[i]!;
+    // Skip inline code spans so `[a](b)` inside backticks isn't parsed as a link
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', i + 1);
+      if (closeTick !== -1 && text.indexOf('\n', i + 1) === -1) {
+        i = closeTick + 1;
+        continue;
+      }
+    }
+    if ((ch === '!' && text[i + 1] === '[') || ch === '[') {
+      const parsed = scanMarkdownLinkOrImage(text, i);
+      if (parsed) {
+        if (i > plainStart) {
+          nodes.push(...renderInlineFormattingOnly(text.slice(plainStart, i), `${keyPrefix}-p${idx++}`, depth));
+        }
+        const key = `${keyPrefix}-l${idx++}`;
+        if (parsed.isImage) {
+          nodes.push(<ExternalImageGate key={key} alt={parsed.label} src={parsed.url} />);
+        } else if (isSafeHref(parsed.url)) {
+          nodes.push(
+            <a key={key} href={parsed.url} target="_blank" rel="noopener noreferrer" className="md-link">
+              {renderInline(parsed.label, key, depth + 1)}
+            </a>,
+          );
+        } else {
+          nodes.push(renderInline(parsed.label, key, depth + 1));
+        }
+        i = parsed.end;
+        plainStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  if (plainStart < text.length) {
+    nodes.push(...renderInlineFormattingOnly(text.slice(plainStart), `${keyPrefix}-t${idx++}`, depth));
   }
   return nodes;
 }

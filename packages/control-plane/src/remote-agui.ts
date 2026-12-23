@@ -11,63 +11,13 @@
  *   with Priority-50 guardrails, HMAC approvals, and immutable audit receipts.
  */
 
-import { isIP } from 'node:net';
-import { assertSafeOutboundUrl, isCloudMetadataHost } from '@grantbound/workforce-model-router';
+import {
+  isCloudMetadataHost,
+  isMulticastOrReservedHost,
+  isPrivateOrLoopbackHost,
+  ssrfSafeFetch,
+} from '@grantbound/workforce-model-router';
 import type { RemoteAguiConfig } from './types.js';
-
-const BLOCKED_METADATA_HOSTS = new Set([
-  '169.254.169.254',
-  '169.254.170.2',
-  'metadata.google.internal',
-  'metadata.goog',
-  'metadata',
-  '100.100.100.200',
-  'fd00:ec2::254',
-  '[fd00:ec2::254]',
-  '::ffff:169.254.169.254',
-  '::ffff:a9fe:a9fe',
-  '::ffff:169.254.170.2',
-  '::ffff:a9fe:aa02',
-  '::ffff:100.100.100.200',
-  '::ffff:6464:64c8',
-]);
-
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (lower === 'localhost' || lower.endsWith('.localhost') || lower === '::1' || lower === '0.0.0.0') {
-    return true;
-  }
-  const ipVer = isIP(lower);
-  if (ipVer === 4) {
-    const parts = lower.split('.').map(Number);
-    const [a, b] = parts;
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b !== undefined && b >= 16 && b <= 31) return true;
-    if (a === 100 && b !== undefined && b >= 64 && b <= 127) return true;
-  } else if (ipVer === 6) {
-    if (lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) {
-      return true;
-    }
-    if (lower.startsWith('::ffff:')) {
-      const rest = lower.slice('::ffff:'.length);
-      if (isIP(rest) === 4) return isPrivateOrLoopbackHost(rest);
-      // Handle hex-encoded IPv4-mapped IPv6 (e.g. ::ffff:a9fe:a9fe)
-      const hexParts = rest.split(':');
-      if (hexParts.length === 2) {
-        const hi = Number.parseInt(hexParts[0]!, 16);
-        const lo = Number.parseInt(hexParts[1]!, 16);
-        if (Number.isFinite(hi) && Number.isFinite(lo)) {
-          const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-          return isPrivateOrLoopbackHost(ipv4);
-        }
-      }
-      return true;
-    }
-  }
-  return false;
-}
 
 export interface RemoteAguiPreflightResult {
   allowed: boolean;
@@ -99,10 +49,16 @@ export function validateRemoteAguiUrl(
   if (!host) {
     return { allowed: false, reason: 'REMOTE_AGUI_INVALID_URL: Hostname is required.' };
   }
-  if (BLOCKED_METADATA_HOSTS.has(host) || host.startsWith('169.254.') || isCloudMetadataHost(host)) {
+  if (isCloudMetadataHost(host) || host.startsWith('169.254.')) {
     return {
       allowed: false,
       reason: `REMOTE_AGUI_SSRF_BLOCKED: Cloud metadata / link-local endpoint "${host}" is strictly forbidden.`,
+    };
+  }
+  if (isMulticastOrReservedHost(host)) {
+    return {
+      allowed: false,
+      reason: `REMOTE_AGUI_SSRF_BLOCKED: Reserved or multicast endpoint "${host}" is strictly forbidden.`,
     };
   }
   if (isPrivateOrLoopbackHost(host) && !opts?.allowPrivateLoopback) {
@@ -166,22 +122,10 @@ export async function invokeRemoteAguiAgent(input: InvokeRemoteAguiInput): Promi
   if (!preflight.allowed || !preflight.normalizedUrl) {
     throw new Error(preflight.reason ?? 'REMOTE_AGUI_SSRF_BLOCKED');
   }
-  // DNS-resolving SSRF/rebinding check before making outbound network request (skipped only for custom mock fetchFn)
-  if (!input.fetchFn) {
-    try {
-      await assertSafeOutboundUrl(preflight.normalizedUrl, {
-        allowHttpLoopback: allowPrivate,
-        allowPrivateVpc: allowPrivate,
-      });
-    } catch (err) {
-      throw new Error(`REMOTE_AGUI_SSRF_BLOCKED: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
 
   const timeoutMs = Math.max(1000, Math.min(60_000, input.config.timeoutMs ?? 20_000));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const fetchImpl = input.fetchFn ?? fetch;
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -192,30 +136,44 @@ export async function invokeRemoteAguiAgent(input: InvokeRemoteAguiInput): Promi
     headers.Authorization = `Bearer ${input.bearerToken}`;
   }
 
+  const requestInit: RequestInit = {
+    method: 'POST',
+    headers,
+    redirect: 'error',
+    signal: controller.signal,
+    body: JSON.stringify({
+      threadId: input.threadId,
+      runId: input.runId,
+      messages: input.messages.map((m, idx) => ({ id: `m_${idx}`, role: m.role, content: m.content })),
+      tools: input.availableTools,
+      state: {
+        grantboundManaged: true,
+        externalInputGuardrail: input.externalInputGuardrail,
+      },
+    }),
+  };
+
   let response: Response;
   try {
-    response = await fetchImpl(preflight.normalizedUrl, {
-      method: 'POST',
-      headers,
-      redirect: 'error',
-      signal: controller.signal,
-      body: JSON.stringify({
-        threadId: input.threadId,
-        runId: input.runId,
-        messages: input.messages.map((m, idx) => ({ id: `m_${idx}`, role: m.role, content: m.content })),
-        tools: input.availableTools,
-        state: {
-          grantboundManaged: true,
-          externalInputGuardrail: input.externalInputGuardrail,
-        },
-      }),
-    });
+    // H-2: Pin socket connection strictly to validated DNS IP via ssrfSafeFetch (eliminates DNS rebinding TOCTOU).
+    response = input.fetchFn
+      ? await input.fetchFn(preflight.normalizedUrl, requestInit)
+      : await ssrfSafeFetch(preflight.normalizedUrl, requestInit, {
+          allowHttpLoopback: allowPrivate,
+          allowPrivateVpc: allowPrivate,
+          allowHttpPrivateVpc: allowPrivate,
+          maxRedirects: 0,
+        });
   } catch (err) {
     clearTimeout(timer);
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error(`REMOTE_AGUI_TIMEOUT: Remote agent exceeded ${timeoutMs}ms timeout.`);
     }
-    throw new Error(`REMOTE_AGUI_UNREACHABLE: ${err instanceof Error ? err.message : String(err)}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('SSRF_') || msg.includes('OUTBOUND_URL_')) {
+      throw new Error(`REMOTE_AGUI_SSRF_BLOCKED: ${msg}`);
+    }
+    throw new Error(`REMOTE_AGUI_UNREACHABLE: ${msg}`);
   }
 
   if (!response.ok) {
