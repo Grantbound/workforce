@@ -2066,6 +2066,11 @@ export class WorkforceEngine {
       'mail_send',
       'computer_navigate',
       'computer_shell',
+      'computer_terminal_open',
+      'computer_terminal_write',
+      'computer_terminal_read',
+      'computer_terminal_list',
+      'computer_terminal_close',
       'computer_request_human',
       'connector_search_tools',
       'connector_invoke',
@@ -3354,8 +3359,13 @@ export class WorkforceEngine {
         if (toolName === 'computer_navigate' || toolName === 'external_inbox_read') return true;
         // H-7: ALL connector responses (read AND write, built-in AND custom mcp:*) arm Priority-50
         if (toolName === 'connector_invoke') return true;
-        // H-7: Shell commands when network egress is enabled can pull untrusted remote content
-        if (toolName === 'computer_shell' && bot.egressPolicy !== 'deny_all') return true;
+        // H-7: Shell & persistent terminal/REPL commands when network egress is enabled can pull untrusted remote content
+        if (
+          (toolName === 'computer_shell' || toolName === 'computer_terminal_open' || toolName === 'computer_terminal_write') &&
+          bot.egressPolicy !== 'deny_all'
+        ) {
+          return true;
+        }
         // H-7: Reading user-uploaded files in uploads/ may contain external indirect prompt injections
         if (toolName === 'workspace_read') {
           const normalizedPath = String(args.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
@@ -3945,7 +3955,11 @@ export class WorkforceEngine {
                             ? `Update connected app (${String(args.connectorId ?? 'app')})`
                             : capName === 'computer_shell'
                               ? 'Run a terminal command'
-                              : capName === 'workspace_delete'
+                              : capName === 'computer_terminal_open'
+                                ? `Open a persistent ${String(args.kind ?? 'shell')} terminal`
+                                : capName === 'computer_terminal_write'
+                                  ? 'Send input to a persistent terminal / REPL'
+                                  : capName === 'workspace_delete'
                                 ? 'Delete a file'
                                 : capName === 'workspace_write'
                                   ? 'Save a file'
@@ -4421,7 +4435,10 @@ export class WorkforceEngine {
         ap.capability === 'computer_navigate' ||
         ap.capability === 'external_inbox_read' ||
         ap.capability === 'connector_invoke' ||
-        (ap.capability === 'computer_shell' && bot.egressPolicy !== 'deny_all') ||
+        ((ap.capability === 'computer_shell' ||
+          ap.capability === 'computer_terminal_open' ||
+          ap.capability === 'computer_terminal_write') &&
+          bot.egressPolicy !== 'deny_all') ||
         approvedUploadRead
       ) {
         const triggerUri =

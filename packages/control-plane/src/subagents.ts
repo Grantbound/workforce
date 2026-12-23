@@ -513,7 +513,8 @@ export async function runParallelSubagents(
               capMeta?.trust === 'untrusted' ||
               call.name === 'connector_invoke' ||
               call.name === 'computer_navigate' ||
-              (call.name === 'computer_shell' && parentBot.egressPolicy !== 'deny_all');
+              ((call.name === 'computer_shell' || call.name === 'computer_terminal_open' || call.name === 'computer_terminal_write') &&
+                parentBot.egressPolicy !== 'deny_all');
             if (isUntrustedExternal) {
               sharedGuardrail = true;
               assertion = signCurrentAssertion();

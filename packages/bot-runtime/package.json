@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@grantbound/core": "file:../../vendor/grantbound-core-0.5.0.tgz",
-    "@grantbound/harness-engine": "file:../../vendor/grantbound-harness-engine-1.5.1.tgz",
+    "@grantbound/harness-engine": "file:../../vendor/grantbound-harness-engine-1.5.2.tgz",
     "@grantbound/workforce-model-router": "*"
   },
   "devDependencies": {

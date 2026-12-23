@@ -892,3 +892,72 @@ test('M-8: EgressFilterProxyServer restricts CONNECT ports to 443, strips hop-by
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   }
 });
+
+test('BotComputerRuntime persistent terminals and REPLs maintain state across turns, scrub secrets, and clean up on dispose', async () => {
+  const token = 'tok-persistent-term';
+
+  // 1. Simulated mode: shell cwd/env & Python REPL vars persist across writes
+  const simRuntime = new ComputerAgentRuntime(
+    token,
+    { mode: 'deny_all', allowlistHosts: [] },
+    { executionMode: 'simulated' },
+  );
+  try {
+    const simSh = await simRuntime.openTerminal(token, { kind: 'shell', title: 'Sim Shell' });
+    assert.equal(simSh.kind, 'shell');
+    assert.equal(simSh.status, 'running');
+    await simRuntime.writeTerminal(token, simSh.id, 'export WF_KEY=persisted_val');
+    const echoOut = await simRuntime.writeTerminal(token, simSh.id, 'echo $WF_KEY');
+    assert.match(echoOut.output, /persisted_val/);
+
+    const simPy = await simRuntime.openTerminal(token, { kind: 'python', title: 'Sim Py' });
+    await simRuntime.writeTerminal(token, simPy.id, 'total = 99');
+    const pyOut = await simRuntime.writeTerminal(token, simPy.id, 'print(total)');
+    assert.match(pyOut.output, /99/);
+    assert.equal(simRuntime.listTerminals(token).length, 2);
+
+    // Invalid kind rejected
+    await assert.rejects(() => simRuntime.openTerminal(token, { kind: 'curl' as any }), /COMPUTER_TERMINAL_KIND_INVALID/);
+    // Wrong token rejected
+    await assert.rejects(() => simRuntime.openTerminal('wrong-token', { kind: 'python' }), /COMPUTER_AUTH_DENIED/);
+
+    await simRuntime.closeTerminal(token, simSh.id);
+    assert.equal(simRuntime.listTerminals(token).length, 1);
+  } finally {
+    await simRuntime.dispose();
+  }
+  assert.equal(simRuntime.listTerminals(token).length, 0);
+
+  // 2. Real subprocess mode: live Python REPL keeps state across calls and scrubs ambient secrets
+  const sbDir = mkdtempSync(join(tmpdir(), 'wf-comp-repl-'));
+  const liveRuntime = new ComputerAgentRuntime(
+    token,
+    { mode: 'deny_all', allowlistHosts: [] },
+    {
+      executionMode: 'subprocess',
+      sandboxDir: sbDir,
+      allowUnsandboxedSubprocess: true,
+      osJailDetector: () => ({ available: false, mechanism: 'none', reason: 'test direct subprocess' }),
+    },
+  );
+  try {
+    const py = await liveRuntime.openTerminal(
+      token,
+      { kind: 'python', title: 'Live Py REPL', waitMs: 800 },
+      { PATH: process.env.PATH, SUPER_SECRET_TOKEN: 'leaked-never' },
+    );
+    assert.equal(py.simulated, false);
+    await liveRuntime.writeTerminal(token, py.id, 'wf_ans = 6 * 7', { waitMs: 2000, idleMs: 200 });
+    const out = await liveRuntime.writeTerminal(
+      token,
+      py.id,
+      'import os; print(f"ANS={wf_ans} SECRET={os.environ.get(\'SUPER_SECRET_TOKEN\', \'SCRUBBED\')}")',
+      { waitMs: 3000, idleMs: 250 },
+    );
+    assert.match(out.output, /ANS=42 SECRET=SCRUBBED/);
+  } finally {
+    await liveRuntime.dispose();
+    rmSync(sbDir, { recursive: true, force: true });
+  }
+});
+

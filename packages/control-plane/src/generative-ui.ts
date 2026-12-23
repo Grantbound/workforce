@@ -195,9 +195,13 @@ export function projectAuthorizedView(params: {
     };
   }
 
-  // 3. Incident triage view (kill switch, shell, or incident/alert payloads)
-  if (
+  // 3. Incident triage view (kill switch, shell, persistent terminal/REPL, or incident/alert payloads)
+  const isComputerExec =
     capability === 'computer_shell' ||
+    capability === 'computer_terminal_open' ||
+    capability === 'computer_terminal_write';
+  if (
+    isComputerExec ||
     capability === 'bot_handoff' ||
     /incident|alert|triage|pager/i.test(JSON.stringify(input))
   ) {
@@ -207,16 +211,22 @@ export function projectAuthorizedView(params: {
     return {
       id,
       kind: 'incident_triage',
-      title: capability === 'computer_shell' ? 'Isolated Sandbox Command' : `Operational Action · ${capability}`,
+      title: capability === 'computer_shell'
+        ? 'Isolated Sandbox Command'
+        : capability === 'computer_terminal_open'
+          ? 'Open Persistent Terminal / REPL'
+          : capability === 'computer_terminal_write'
+            ? 'Write to Persistent Terminal / REPL'
+            : `Operational Action · ${capability}`,
       subtitle: approval ? 'Human review required before execution' : 'Executed under Grantbound policy',
       capability,
-      risk: capability === 'computer_shell' ? 'high' : 'medium',
+      risk: isComputerExec ? 'high' : 'medium',
       projectedByGrantbound: true,
       redactedFields: redactedFields.length > 0 ? redactedFields : undefined,
-      severity: capability === 'computer_shell' ? 'high' : 'medium',
+      severity: isComputerExec ? 'high' : 'medium',
       service: String(input.service ?? input.targetBot ?? 'bot-computer'),
       status: approval ? 'open' : 'mitigated',
-      summary: String(input.command ?? input.objective ?? approval?.reason ?? capability),
+      summary: String(input.command ?? input.input ?? input.objective ?? approval?.reason ?? capability),
       signals,
       actions: approval
         ? [

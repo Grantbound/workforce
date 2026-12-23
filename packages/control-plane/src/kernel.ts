@@ -344,6 +344,11 @@ export const CORE_CAPABILITY_IDS = [
   'mail_send',
   'computer_navigate',
   'computer_shell',
+  'computer_terminal_open',
+  'computer_terminal_write',
+  'computer_terminal_read',
+  'computer_terminal_list',
+  'computer_terminal_close',
   'computer_request_human',
   'connector_search_tools',
   'connector_invoke',
@@ -399,6 +404,9 @@ const GUARDRAIL_ESCALATED_CAPS = new Set([
   'mail_send',
   'computer_navigate',
   'computer_shell',
+  'computer_terminal_open',
+  'computer_terminal_write',
+  'computer_terminal_close',
   'connector_invoke',
   'bot_handoff',
   'subagent_run',
@@ -1057,6 +1065,196 @@ export class GrantboundKernel {
           this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
           const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
           return entry.runtime.executeShell(token, command);
+        },
+      }),
+      defineCapability({
+        id: 'computer_terminal_open',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Open a persistent interactive terminal or REPL (shell, python, node, ruby, lua, sqlite, bun, deno, elixir, ghci, r, julia) inside the isolated bot sandbox with ambient secrets scrubbed. State persists across turns until closed.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            kind: {
+              type: 'string',
+              enum: ['shell', 'python', 'node', 'ruby', 'lua', 'sqlite', 'bun', 'deno', 'elixir', 'ghci', 'r', 'julia'],
+              description: 'Interactive runtime to launch (default: "shell").',
+            },
+            title: { type: 'string', description: 'Optional human-friendly title (e.g. "Python Data REPL").' },
+            cwd: { type: 'string', description: 'Optional sandbox-relative working directory.' },
+            waitMs: { type: 'number', description: 'Optional ms to wait for initial prompt (default: 500).' },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'reversible',
+        reverseCapability: 'computer_terminal_close',
+        handler: async (input, ctx) => {
+          const rec = (input ?? {}) as { kind?: string; title?: string; cwd?: string; waitMs?: number };
+          const orgId = String(ctx.orgId ?? 'default');
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          if (!this.supervisor) throw new Error('SUPERVISOR_UNAVAILABLE');
+          const entry = this.supervisor.getRuntime(orgId, botId, scopeKey);
+          if (!entry) throw new Error(`COMPUTER_NOT_PROVISIONED:${botId}:${scopeKey}`);
+          this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
+          const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
+          return entry.runtime.openTerminal(token, {
+            kind: rec.kind as any,
+            title: rec.title,
+            cwd: rec.cwd,
+            waitMs: rec.waitMs,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'computer_terminal_write',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description:
+          'Write input (shell command, REPL expression, or control key like "\\u0003") to a running persistent bot terminal/REPL and return the settled incremental output.',
+        inputSchema: {
+          type: 'object',
+          required: ['id', 'input'],
+          properties: {
+            id: { type: 'string', description: 'Persistent terminal/REPL ID.' },
+            input: { type: 'string', description: 'Command, REPL code, or control sequence to send.' },
+            appendNewline: { type: 'boolean', description: 'Auto-append newline (default: true unless single control char).' },
+            waitMs: { type: 'number', description: 'Max ms to wait for output (default: 3000, max: 30000).' },
+            idleMs: { type: 'number', description: 'Idle silence window before returning early (default: 250).' },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'high',
+        confirmation: 'explicit',
+        idempotency: 'none',
+        reversibility: 'irreversible',
+        handler: async (input, ctx) => {
+          const rec = (input ?? {}) as { id: string; input: string; appendNewline?: boolean; waitMs?: number; idleMs?: number };
+          const orgId = String(ctx.orgId ?? 'default');
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          if (!this.supervisor) throw new Error('SUPERVISOR_UNAVAILABLE');
+          const entry = this.supervisor.getRuntime(orgId, botId, scopeKey);
+          if (!entry) throw new Error(`COMPUTER_NOT_PROVISIONED:${botId}:${scopeKey}`);
+          this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
+          const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
+          return entry.runtime.writeTerminal(token, String(rec.id ?? ''), String(rec.input ?? ''), {
+            appendNewline: rec.appendNewline,
+            waitMs: rec.waitMs,
+            idleMs: rec.idleMs,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'computer_terminal_read',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Read incremental or recent output from a persistent bot terminal/REPL.',
+        inputSchema: {
+          type: 'object',
+          required: ['id'],
+          properties: {
+            id: { type: 'string', description: 'Persistent terminal/REPL ID.' },
+            offset: { type: 'number', description: 'Optional nextOffset from a previous read/write.' },
+            tailChars: { type: 'number', description: 'Optional max trailing chars.' },
+            waitMs: { type: 'number', description: 'Optional ms to wait for new output.' },
+          },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          const rec = (input ?? {}) as { id: string; offset?: number; tailChars?: number; waitMs?: number };
+          const orgId = String(ctx.orgId ?? 'default');
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          if (!this.supervisor) throw new Error('SUPERVISOR_UNAVAILABLE');
+          const entry = this.supervisor.getRuntime(orgId, botId, scopeKey);
+          if (!entry) throw new Error(`COMPUTER_NOT_PROVISIONED:${botId}:${scopeKey}`);
+          this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
+          const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
+          return entry.runtime.readTerminal(token, String(rec.id ?? ''), {
+            offset: rec.offset,
+            tailChars: rec.tailChars,
+            waitMs: rec.waitMs,
+          });
+        },
+      }),
+      defineCapability({
+        id: 'computer_terminal_list',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'List active and exited persistent terminals/REPLs on this bot computer.',
+        inputSchema: {
+          type: 'object',
+          properties: { id: { type: 'string', description: 'Optional terminal ID to inspect.' } },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: [],
+        risk: 'low',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'reversible',
+        handler: async (input, ctx) => {
+          const rec = (input ?? {}) as { id?: string };
+          const orgId = String(ctx.orgId ?? 'default');
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          if (!this.supervisor) throw new Error('SUPERVISOR_UNAVAILABLE');
+          const entry = this.supervisor.getRuntime(orgId, botId, scopeKey);
+          if (!entry) throw new Error(`COMPUTER_NOT_PROVISIONED:${botId}:${scopeKey}`);
+          this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
+          const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
+          const terminals = entry.runtime.listTerminals(token, rec.id);
+          return { count: terminals.length, terminals };
+        },
+      }),
+      defineCapability({
+        id: 'computer_terminal_close',
+        version: '1.0',
+        schema: { type: 'object' },
+        operation: 'execute',
+        description: 'Terminate and remove a persistent terminal/REPL on this bot computer.',
+        inputSchema: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', description: 'Persistent terminal/REPL ID to close.' } },
+        },
+        outputSchema: { type: 'object' },
+        sensitivity: 'confidential',
+        sideEffects: ['state_mutation'],
+        risk: 'medium',
+        confirmation: 'none',
+        idempotency: 'supported',
+        reversibility: 'irreversible',
+        handler: async (input, ctx) => {
+          const rec = (input ?? {}) as { id: string };
+          const orgId = String(ctx.orgId ?? 'default');
+          const botId = String(ctx.botId ?? 'default');
+          const scopeKey = String(ctx.sandboxScope ?? 'default');
+          if (!this.supervisor) throw new Error('SUPERVISOR_UNAVAILABLE');
+          const entry = this.supervisor.getRuntime(orgId, botId, scopeKey);
+          if (!entry) throw new Error(`COMPUTER_NOT_PROVISIONED:${botId}:${scopeKey}`);
+          this.supervisor.assertBotMayAct(orgId, botId, scopeKey);
+          const token = this.supervisor.tokenFor(orgId, botId, scopeKey);
+          return entry.runtime.closeTerminal(token, String(rec.id ?? ''));
         },
       }),
       defineCapability({
