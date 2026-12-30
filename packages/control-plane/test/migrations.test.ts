@@ -178,6 +178,15 @@ test('GrantboundKernel migrates legacy 0.3/0.4 grantbound.db to v0.5.0 with uniq
       .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='gb_receipts_seq_unique'")
       .get() as { name?: string } | undefined;
     assert.equal(idx1?.name, 'gb_receipts_seq_unique');
+    const quotasTable = verify1
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='gb_quotas'")
+      .get() as { name?: string } | undefined;
+    assert.equal(quotasTable?.name, 'gb_quotas');
+    const rcptCols = (verify1.prepare('PRAGMA table_info(gb_receipts)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    assert.ok(rcptCols.includes('confirmation'), 'gb_receipts must include v0.7 confirmation column');
+    assert.ok(rcptCols.includes('content_hash'), 'gb_receipts must include content_hash column');
     const row1 = verify1
       .prepare('SELECT id, operation FROM gb_receipts WHERE id = ?')
       .get('rcpt_old_1') as { id: string; operation: string };
@@ -225,6 +234,11 @@ test('GrantboundKernel migrates legacy 0.3/0.4 grantbound.db to v0.5.0 with uniq
     const verify2 = new DatabaseSync(dupPath, { readOnly: true });
     const countRow = verify2.prepare('SELECT COUNT(*) AS c FROM gb_receipts').get() as { c: number };
     assert.equal(countRow.c, 2);
+    const rcptCols2 = (verify2.prepare('PRAGMA table_info(gb_receipts)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    assert.ok(rcptCols2.includes('confirmation'), 'non-rebuild migration must add v0.7 confirmation column');
+    assert.ok(rcptCols2.includes('content_hash'), 'non-rebuild migration must add content_hash column');
     verify2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
