@@ -490,13 +490,18 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): GrantboundSql
           db.exec('alter table gb_delegation_grants add column to_subject_json text');
         }
         if (!delCols.has('obligations')) db.exec('alter table gb_delegation_grants add column obligations text');
+        if (!delCols.has('provenance_json')) db.exec('alter table gb_delegation_grants add column provenance_json text');
         db.exec(
           'create index if not exists gb_grants_recipient_expiry on gb_delegation_grants(to_subject_id, expires_at)',
+        );
+        db.exec(
+          'create index if not exists gb_grants_parent on gb_delegation_grants(parent_grant_id) where parent_grant_id is not null',
         );
       }
 
       if (hasTable('gb_policies')) {
         const polCols = tableColumns('gb_policies');
+        if (!polCols.has('resource_json')) db.exec('alter table gb_policies add column resource_json text');
         if (!polCols.has('system')) db.exec('alter table gb_policies add column system integer not null default 0');
         if (!polCols.has('valid_during_starts_at')) {
           db.exec('alter table gb_policies add column valid_during_starts_at text');
@@ -521,7 +526,8 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): GrantboundSql
             from gb_receipts;
           `);
           db.exec(`
-            create table gb_receipts__v5 (
+            drop table if exists gb_receipts__v7;
+            create table gb_receipts__v7 (
               id text primary key,
               request_id text not null,
               status text not null,
@@ -536,30 +542,32 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): GrantboundSql
               resource_refs text,
               input_hash text,
               decision text not null,
+              confirmation text,
               result_summary text,
               reversible_by text,
               reversed_at text,
               scrubbed integer not null default 0,
               seq integer,
               prev_hash text,
+              content_hash text,
               event_hash text,
               signature text,
               created_at text not null
             );
-            insert into gb_receipts__v5 (
+            insert into gb_receipts__v7 (
               id, request_id, status, actor_id, actor_type,
               on_behalf_of, delegation_chain, approved_by, provenance,
-              capability_id, operation, resource_refs, input_hash, decision, result_summary,
-              reversible_by, reversed_at, scrubbed, seq, prev_hash, event_hash, signature, created_at
+              capability_id, operation, resource_refs, input_hash, decision, confirmation, result_summary,
+              reversible_by, reversed_at, scrubbed, seq, prev_hash, content_hash, event_hash, signature, created_at
             )
             select
               id, request_id, status, actor_id, actor_type,
               ${col('on_behalf_of')}, ${col('delegation_chain')}, ${col('approved_by')}, ${col('provenance')},
-              capability_id, ${col('operation')}, ${col('resource_refs')}, input_hash, decision, result_summary,
-              ${col('reversible_by')}, ${col('reversed_at')}, ${col('scrubbed', '0')}, ${col('seq')}, ${col('prev_hash')}, ${col('event_hash')}, ${col('signature')}, created_at
+              capability_id, ${col('operation')}, ${col('resource_refs')}, input_hash, decision, ${col('confirmation')}, result_summary,
+              ${col('reversible_by')}, ${col('reversed_at')}, ${col('scrubbed', '0')}, ${col('seq')}, ${col('prev_hash')}, ${col('content_hash')}, ${col('event_hash')}, ${col('signature')}, created_at
             from gb_receipts;
             drop table gb_receipts;
-            alter table gb_receipts__v5 rename to gb_receipts;
+            alter table gb_receipts__v7 rename to gb_receipts;
           `);
         } else {
           if (!cols.has('operation')) db.exec('alter table gb_receipts add column operation text');
@@ -568,11 +576,13 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): GrantboundSql
           if (!cols.has('delegation_chain')) db.exec('alter table gb_receipts add column delegation_chain text');
           if (!cols.has('approved_by')) db.exec('alter table gb_receipts add column approved_by text');
           if (!cols.has('provenance')) db.exec('alter table gb_receipts add column provenance text');
+          if (!cols.has('confirmation')) db.exec('alter table gb_receipts add column confirmation text');
           if (!cols.has('reversible_by')) db.exec('alter table gb_receipts add column reversible_by text');
           if (!cols.has('reversed_at')) db.exec('alter table gb_receipts add column reversed_at text');
           if (!cols.has('scrubbed')) db.exec('alter table gb_receipts add column scrubbed integer not null default 0');
           if (!cols.has('seq')) db.exec('alter table gb_receipts add column seq integer');
           if (!cols.has('prev_hash')) db.exec('alter table gb_receipts add column prev_hash text');
+          if (!cols.has('content_hash')) db.exec('alter table gb_receipts add column content_hash text');
           if (!cols.has('event_hash')) db.exec('alter table gb_receipts add column event_hash text');
           if (!cols.has('signature')) db.exec('alter table gb_receipts add column signature text');
         }
@@ -598,7 +608,7 @@ export function migrateGrantboundSqliteSchemaSync(dbPath: string): GrantboundSql
         db.exec('create index if not exists gb_prepared_input_hash on gb_prepared_actions(input_hash)');
       }
 
-      // Apply any remaining v0.5.0 tables/indexes after legacy columns are in place.
+      // Apply any remaining v0.7 tables/indexes (including gb_quotas) after legacy columns are in place.
       db.exec(resolveGrantboundSqliteSchema(hasLegacyDuplicateReceiptSeq));
 
       db.exec('COMMIT');
